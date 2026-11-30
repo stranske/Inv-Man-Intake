@@ -11,7 +11,7 @@ import os
 import re
 import sqlite3
 import zipfile
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -28,6 +28,7 @@ from inv_man_intake.extraction.confidence import (
     load_threshold_config,
     select_threshold_profile,
 )
+from inv_man_intake.extraction.cross_check import CrossCheckReport, cross_check_extraction_results
 from inv_man_intake.extraction.doc_type import classify_doc_type
 from inv_man_intake.extraction.orchestrator import ExtractionOrchestrator
 from inv_man_intake.extraction.providers.base import ExtractedDocumentResult
@@ -186,8 +187,56 @@ class V1SmokeArtifacts:
     langsmith_fleet_records: list[dict[str, Any]]
     performance: dict[str, Any]
     queue_items: tuple[ValidationQueueItem, ...] = ()
+    document_dispositions: tuple[DocumentDisposition, ...] = ()
+    primary_extractions: tuple[ExtractedDocumentResult, ...] = ()
+    reconciliation: dict[str, Any] | None = None
     operator_confirmation: OperatorConfirmationRecord | None = None
     operator_confirmation_rejection: str | None = None
+
+
+@dataclass(frozen=True)
+class DocumentPlan:
+    """One registered document with its processing role and why it has that role."""
+
+    document: Document
+    role: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class DocumentDisposition:
+    """What the run did with one registered document (see ``docs/runbooks/headless_ingest.md``)."""
+
+    document_id: str
+    file_name: str
+    role: str
+    status: str
+    reason: str
+    field_count: int | None = None
+    queue_item_id: str | None = None
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "document_id": self.document_id,
+            "file_name": self.file_name,
+            "role": self.role,
+            "status": self.status,
+            "reason": self.reason,
+            "field_count": self.field_count,
+            "queue_item_id": self.queue_item_id,
+        }
+
+
+ROLE_PRIMARY = "primary"
+ROLE_PERFORMANCE_WORKBOOK = "performance_workbook"
+ROLE_SECONDARY = "secondary"
+STATUS_ANALYSED = "analysed"
+STATUS_REVIEW_REQUIRED = "review_required"
+STATUS_UNAVAILABLE = "unavailable"
+STATUS_NOT_PROCESSED = "not_processed"
+UNSUPPORTED_SECONDARY_REASON = "unsupported_secondary"
+EXTRA_WORKBOOK_REASON = "extra_workbook"
+PRIMARY_FIELD_CONFLICT_REASON = "primary_field_conflict"
 
 
 def run_v1_smoke_pipeline(
@@ -300,29 +349,56 @@ def _run_pipeline_core(
         tags={"stage": "extract"},
     )
 
-    primary_document, secondary_document = _select_extraction_documents(
+    document_plans = _select_extraction_documents(
         repository=core_repository, document_ids=record.document_ids, file_entries=file_entries
     )
-    primary_file_name = primary_document.file_name
-    primary_content = _pipeline_document_bytes(
-        document_id=primary_document.document_id,
-        fund_id=record.fund_id,
-        file_name=primary_file_name,
-        smoke_mode=smoke_mode,
-        fixture_root=fixture_root,
-        document_store=document_store,
-    )
-    extraction_result = _run_extraction_smoke(
-        tracer=tracer,
-        trace_context=extraction_context,
-        source_doc_id=primary_document.document_id,
-        primary_file_name=primary_file_name,
-        content=primary_content,
-        correlation_id=correlation_id,
-        smoke_mode=smoke_mode,
+    # Every supported primary is extracted in deterministic file-name order. The first one
+    # that extracts anchors thresholds and scoring; the others are reconciled against it
+    # (key numeric fields and MONTHLY_RETURN rows) rather than ranked by role.
+    primary_runs: list[tuple[DocumentPlan, bytes, ExtractedDocumentResult]] = []
+    primary_failures: list[tuple[DocumentPlan, ExtractionReviewRequiredError]] = []
+    for plan in document_plans:
+        if plan.role != ROLE_PRIMARY:
+            continue
+        plan_content = _pipeline_document_bytes(
+            document_id=plan.document.document_id,
+            fund_id=record.fund_id,
+            file_name=plan.document.file_name,
+            smoke_mode=smoke_mode,
+            fixture_root=fixture_root,
+            document_store=document_store,
+        )
+        try:
+            plan_result = _run_extraction_smoke(
+                tracer=tracer,
+                trace_context=extraction_context,
+                source_doc_id=plan.document.document_id,
+                primary_file_name=plan.document.file_name,
+                content=plan_content,
+                correlation_id=correlation_id,
+                smoke_mode=smoke_mode,
+            )
+        except ExtractionReviewRequiredError as failure:
+            primary_failures.append((plan, failure))
+            continue
+        primary_runs.append((plan, plan_content, plan_result))
+    if not primary_runs:
+        raise primary_failures[0][1]
+    primary_content = primary_runs[0][1]
+    extraction_result = primary_runs[0][2]
+    reconciliation = _primary_reconciliation(primary_runs)
+
+    # Smoke bundles name synthetic DOCX/EML secondaries that are not checked in, so only
+    # the workbook reaches the boundary there; production routes every non-primary.
+    boundary_plans = (
+        tuple(plan for plan in document_plans if plan.role == ROLE_PERFORMANCE_WORKBOOK)
+        if smoke_mode
+        else tuple(plan for plan in document_plans if plan.role != ROLE_PRIMARY)
     )
     secondary_extraction_result = None
-    if secondary_document is not None:
+    boundary_results: dict[str, Any] = {}
+    for plan in boundary_plans:
+        secondary_document = plan.document
         if smoke_mode:
             # Smoke bundles may name synthetic secondary files that are not checked in;
             # the boundary exercise only needs representative xlsx bytes.
@@ -339,13 +415,16 @@ def _run_pipeline_core(
                 fixture_root=fixture_root,
                 document_store=document_store,
             )
-        secondary_extraction_result = _run_secondary_extraction_boundary_smoke(
+        boundary_result = _run_secondary_extraction_boundary_smoke(
             tracer=tracer,
             trace_context=extraction_context,
             source_doc_id=secondary_document.document_id,
             content=secondary_content,
             correlation_id=correlation_id,
         )
+        boundary_results[secondary_document.document_id] = boundary_result
+        if plan.role == ROLE_PERFORMANCE_WORKBOOK:
+            secondary_extraction_result = boundary_result
     with tracer.start_span(
         name="v1_acceptance.threshold_handling",
         context=extraction_context,
@@ -404,19 +483,34 @@ def _run_pipeline_core(
             record=record,
             file_entries=file_entries,
         )
-        comparison_series, comparison = _document_comparison_series(
-            workbook_series=xlsx_series,
-            supplied_series=deck_series,
-            primary_document=primary_document,
-            primary_content=primary_content,
-            workbook_document=workbook_document,
+        # One comparison per extracted primary; each is reported and escalated separately.
+        primary_comparisons: list[
+            tuple[Document, PerformanceSeries | None, dict[str, Any], Any]
+        ] = []
+        for plan, plan_content, _ in primary_runs:
+            plan_series, plan_comparison = _document_comparison_series(
+                workbook_series=xlsx_series,
+                supplied_series=deck_series,
+                primary_document=plan.document,
+                primary_content=plan_content,
+                workbook_document=workbook_document,
+            )
+            plan_conflict = None
+            if xlsx_series is not None:
+                plan_conflict = resolve_source_conflicts(
+                    xlsx_series=xlsx_series,
+                    other_series=plan_series,
+                )
+                plan_comparison = _comparison_details(plan_comparison, plan_conflict)
+            primary_comparisons.append((plan.document, plan_series, plan_comparison, plan_conflict))
+        # ``comparison`` keeps its single-primary shape: the first comparable primary, else the
+        # anchor. Workbook precedence makes the resolved series identical for every primary.
+        _, comparison_series, comparison, conflict_result = next(
+            (entry for entry in primary_comparisons if entry[1] is not None),
+            primary_comparisons[0],
         )
         if xlsx_series is not None:
-            conflict_result = resolve_source_conflicts(
-                xlsx_series=xlsx_series,
-                other_series=comparison_series,
-            )
-            comparison = _comparison_details(comparison, conflict_result)
+            assert conflict_result is not None
             normalized = normalize_payload(
                 PerformancePayload(monthly=conflict_result.resolved_series)
             )
@@ -467,6 +561,7 @@ def _run_pipeline_core(
             "metrics": metrics.to_canonical_dict() if metrics is not None else None,
             "comparison_available": comparison_series is not None,
             "comparison": comparison,
+            "comparisons": [entry[2] for entry in primary_comparisons],
             "benchmark_available": benchmark_series is not None,
         }
 
@@ -483,8 +578,6 @@ def _run_pipeline_core(
     ):
         queue_items: tuple[ValidationQueueItem, ...] = ()
         queue_assignment: QueueAssignmentRecord | ValidationQueueItem | None
-        queue_reasons: list[str] = []
-        queue_details_by_reason: dict[str, dict[str, Any]] = {}
         if smoke_mode:
             queue_assignment = create_analyst_first_assignment(
                 item_id=f"{record.package_id}:validation:performance_conflict:{correlation_id}",
@@ -492,17 +585,14 @@ def _run_pipeline_core(
                 created_at=datetime(2026, 3, 4, 10, 0, tzinfo=UTC),
             )
         else:
-            if threshold_decision.escalate:
-                queue_reasons.append(
-                    threshold_decision.escalation_reason or "extraction_escalation"
-                )
-            if conflict_result is not None and conflict_result.escalate:
-                queue_reasons.append(_PERFORMANCE_CONFLICT_REASON)
-                queue_details_by_reason[_PERFORMANCE_CONFLICT_REASON] = comparison
-            queue_items = _assemble_queue_items(
+            queue_items = _production_queue_items(
                 package_id=record.package_id,
-                reasons=queue_reasons,
-                details_by_reason=queue_details_by_reason,
+                threshold_decision=threshold_decision,
+                primary_comparisons=primary_comparisons,
+                primary_failures=primary_failures,
+                boundary_plans=boundary_plans,
+                boundary_results=boundary_results,
+                reconciliation=reconciliation,
             )
             queue_assignment = queue_items[0] if queue_items else None
 
@@ -554,18 +644,26 @@ def _run_pipeline_core(
                         _OPERATOR_CONFIRMATION_REASON
                     )
                     assert series_evidence_hash is not None
-                    queue_reasons.append(_OPERATOR_CONFIRMATION_REASON)
-                    queue_details_by_reason[_OPERATOR_CONFIRMATION_REASON] = (
-                        _operator_confirmation_queue_details(
-                            characterization=characterization,
-                            evidence_hash=series_evidence_hash,
-                            workbook_document=workbook_document,
+                    # Package-scoped item added alongside the document-scoped ones.
+                    queue_items = tuple(
+                        sorted(
+                            (
+                                *queue_items,
+                                create_queue_item(
+                                    item_id=queue_replay_key(
+                                        record.package_id, _OPERATOR_CONFIRMATION_REASON
+                                    ),
+                                    package_id=record.package_id,
+                                    escalation_reason=_OPERATOR_CONFIRMATION_REASON,
+                                    details=_operator_confirmation_queue_details(
+                                        characterization=characterization,
+                                        evidence_hash=series_evidence_hash,
+                                        workbook_document=workbook_document,
+                                    ),
+                                ),
+                            ),
+                            key=lambda item: (item.escalation_reason, item.document_id or ""),
                         )
-                    )
-                    queue_items = _assemble_queue_items(
-                        package_id=record.package_id,
-                        reasons=queue_reasons,
-                        details_by_reason=queue_details_by_reason,
                     )
                     queue_assignment = queue_items[0] if queue_items else None
                 if production_submission is not None:
@@ -674,25 +772,18 @@ def _run_pipeline_core(
         langsmith_fleet_records=langsmith_fleet_records,
         performance=performance,
         queue_items=queue_items,
+        document_dispositions=_document_dispositions(
+            document_plans=document_plans,
+            primary_runs=primary_runs,
+            primary_failures=primary_failures,
+            boundary_results=boundary_results,
+            performance_available=performance["monthly"] is not None,
+            queue_items=queue_items,
+        ),
+        primary_extractions=tuple(result for _, _, result in primary_runs),
+        reconciliation=reconciliation,
         operator_confirmation=applied_operator_confirmation if score is not None else None,
         operator_confirmation_rejection=operator_confirmation_rejection,
-    )
-
-
-def _assemble_queue_items(
-    *,
-    package_id: str,
-    reasons: Iterable[str],
-    details_by_reason: Mapping[str, dict[str, Any]],
-) -> tuple[ValidationQueueItem, ...]:
-    return tuple(
-        create_queue_item(
-            item_id=queue_replay_key(package_id, reason),
-            package_id=package_id,
-            escalation_reason=reason,
-            details=details_by_reason.get(reason),
-        )
-        for reason in sorted(set(reasons))
     )
 
 
@@ -855,8 +946,13 @@ def _langsmith_context_tags() -> dict[str, str]:
 
 def _select_extraction_documents(
     *, repository: CoreRepository, document_ids: tuple[str, ...], file_entries: list[dict[str, Any]]
-) -> tuple[Document, Document | None]:
-    """Select registered document metadata, independently of submission order."""
+) -> tuple[DocumentPlan, ...]:
+    """Plan every registered document, independently of submission order.
+
+    Documents are ordered by file name (then ID). Supported PDF/PPTX files are primaries.
+    The declared ``performance_track_record`` workbook (else the first XLSX) is the
+    performance workbook. Every other document is a secondary for the review boundary.
+    """
     documents = []
     for document_id in document_ids:
         document = repository.get_document(document_id)
@@ -864,12 +960,7 @@ def _select_extraction_documents(
             raise ValueError(f"submitted document {document_id!r} is not registered")
         documents.append(document)
     documents.sort(key=lambda document: (document.file_name.casefold(), document.document_id))
-    primaries = [
-        document
-        for document in documents
-        if Path(document.file_name).suffix.lower().lstrip(".") in PRIMARY_EXTENSIONS
-    ]
-    if not primaries:
+    if not any(_is_primary_document(document) for document in documents):
         raise ValueError("intake bundle has no registered primary PDF or PPTX")
     workbooks = [
         document for document in documents if Path(document.file_name).suffix.lower() == ".xlsx"
@@ -879,7 +970,171 @@ def _select_extraction_documents(
         (document for document in workbooks if document.file_name == workbook_name),
         workbooks[0] if workbooks else None,
     )
-    return primaries[0], preferred
+    plans = []
+    for document in documents:
+        if _is_primary_document(document):
+            plans.append(DocumentPlan(document, ROLE_PRIMARY, "supported_primary_format"))
+        elif document is preferred:
+            reason = (
+                "performance_track_record"
+                if document.file_name == workbook_name
+                else "first_workbook_without_track_record_role"
+            )
+            plans.append(DocumentPlan(document, ROLE_PERFORMANCE_WORKBOOK, reason))
+        elif document in workbooks:
+            plans.append(DocumentPlan(document, ROLE_SECONDARY, EXTRA_WORKBOOK_REASON))
+        else:
+            plans.append(DocumentPlan(document, ROLE_SECONDARY, UNSUPPORTED_SECONDARY_REASON))
+    return tuple(plans)
+
+
+def _is_primary_document(document: Document) -> bool:
+    return Path(document.file_name).suffix.lower().lstrip(".") in PRIMARY_EXTENSIONS
+
+
+def _primary_reconciliation(
+    primary_runs: list[tuple[DocumentPlan, bytes, ExtractedDocumentResult]],
+) -> dict[str, Any]:
+    """Cross-check key numeric fields across extracted primaries without ranking them."""
+    document_ids = [plan.document.document_id for plan, _, _ in primary_runs]
+    if len(primary_runs) < 2:
+        return {
+            "status": "not_applicable",
+            "document_ids": document_ids,
+            "escalate": False,
+            "reasons": [],
+            "fields": [],
+        }
+    report: CrossCheckReport = cross_check_extraction_results(
+        [result for _, _, result in primary_runs]
+    )
+    return {
+        "status": "conflict" if report.escalate else "consistent",
+        "document_ids": document_ids,
+        "escalate": report.escalate,
+        "reasons": list(report.escalation_reasons),
+        "fields": [
+            {
+                "key": decision.key,
+                "escalate": decision.escalate,
+                "reason": decision.reason,
+                "observations": [
+                    {"value": observation.value, "source": observation.source}
+                    for observation in decision.observations
+                ],
+            }
+            for decision in report.fields
+        ],
+    }
+
+
+def _production_queue_items(
+    *,
+    package_id: str,
+    threshold_decision: Any,
+    primary_comparisons: list[tuple[Document, PerformanceSeries | None, dict[str, Any], Any]],
+    primary_failures: list[tuple[DocumentPlan, ExtractionReviewRequiredError]],
+    boundary_plans: tuple[DocumentPlan, ...],
+    boundary_results: dict[str, Any],
+    reconciliation: dict[str, Any],
+) -> tuple[ValidationQueueItem, ...]:
+    """Build one queue item per package-scoped reason and per document needing review."""
+    specs: list[tuple[str, str | None, dict[str, Any] | None]] = []
+    if threshold_decision.escalate:
+        specs.append((threshold_decision.escalation_reason or "extraction_escalation", None, None))
+    if reconciliation["escalate"]:
+        specs.append((PRIMARY_FIELD_CONFLICT_REASON, None, reconciliation))
+    for document, _, comparison, conflict in primary_comparisons:
+        if conflict is not None and conflict.escalate:
+            specs.append((_PERFORMANCE_CONFLICT_REASON, document.document_id, comparison))
+    for plan, failure in primary_failures:
+        specs.append(
+            (
+                INCOMPLETE_EXTRACTION_DISPOSITION,
+                plan.document.document_id,
+                {
+                    "file_name": plan.document.file_name,
+                    "role": plan.role,
+                    "escalation_route": failure.escalation_route,
+                    "escalation_reason": failure.escalation_reason,
+                    "errors": list(failure.errors),
+                },
+            )
+        )
+    for plan in boundary_plans:
+        if plan.role != ROLE_SECONDARY:
+            continue
+        boundary = boundary_results[plan.document.document_id]
+        specs.append(
+            (
+                plan.reason,
+                plan.document.document_id,
+                {
+                    "file_name": plan.document.file_name,
+                    "role": plan.role,
+                    "escalation_route": boundary.escalation_route,
+                    "boundary_reason": boundary.escalation_reason,
+                },
+            )
+        )
+    specs.sort(key=lambda spec: (spec[0], spec[1] or ""))
+    return tuple(
+        create_queue_item(
+            item_id=queue_replay_key(package_id, reason, document_id),
+            package_id=package_id,
+            escalation_reason=reason,
+            details=details,
+            document_id=document_id,
+        )
+        for reason, document_id, details in specs
+    )
+
+
+def _document_dispositions(
+    *,
+    document_plans: tuple[DocumentPlan, ...],
+    primary_runs: list[tuple[DocumentPlan, bytes, ExtractedDocumentResult]],
+    primary_failures: list[tuple[DocumentPlan, ExtractionReviewRequiredError]],
+    boundary_results: dict[str, Any],
+    performance_available: bool,
+    queue_items: tuple[ValidationQueueItem, ...],
+) -> tuple[DocumentDisposition, ...]:
+    """Give every registered document exactly one explicit disposition."""
+    extracted = {plan.document.document_id: result for plan, _, result in primary_runs}
+    failed = {plan.document.document_id for plan, _ in primary_failures}
+    queue_ids: dict[str, str] = {}
+    for item in queue_items:
+        if item.document_id is not None:
+            queue_ids.setdefault(item.document_id, item.item_id)
+    dispositions = []
+    for plan in document_plans:
+        document_id = plan.document.document_id
+        field_count = None
+        if plan.role == ROLE_PRIMARY and document_id in extracted:
+            status, reason = STATUS_ANALYSED, "primary_extracted"
+            field_count = len(extracted[document_id].fields)
+        elif plan.role == ROLE_PRIMARY and document_id in failed:
+            status, reason = STATUS_REVIEW_REQUIRED, INCOMPLETE_EXTRACTION_DISPOSITION
+        elif plan.role == ROLE_PERFORMANCE_WORKBOOK and performance_available:
+            status, reason = STATUS_ANALYSED, plan.reason
+        elif plan.role == ROLE_PERFORMANCE_WORKBOOK:
+            status, reason = STATUS_UNAVAILABLE, "performance_unavailable"
+        elif document_id in boundary_results:
+            status, reason = STATUS_REVIEW_REQUIRED, plan.reason
+        else:
+            status, reason = STATUS_NOT_PROCESSED, "synthetic_fixture_secondary"
+        dispositions.append(
+            DocumentDisposition(
+                document_id=document_id,
+                file_name=plan.document.file_name,
+                role=plan.role,
+                status=status,
+                reason=reason,
+                field_count=field_count,
+                queue_item_id=queue_ids.get(document_id),
+            )
+        )
+    return tuple(dispositions)
 
 
 class ExtractionReviewRequiredError(ValueError):

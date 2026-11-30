@@ -348,6 +348,7 @@ _SMOKE_MODE_MARKERS = (
 _AUDITED_SMOKE_BRANCHES = (
     ("_run_pipeline_core", "IfExp", "smoke_mode", "B02"),
     ("_run_pipeline_core", "If", "expected_document_ids is None", "B03"),
+    ("_run_pipeline_core", "IfExp", "smoke_mode", "B05"),
     ("_run_pipeline_core", "If", "smoke_mode", "B05"),
     ("_run_pipeline_core", "IfExp", "smoke_mode", "B07"),
     ("_run_pipeline_core", "If", "smoke_mode", "B10"),
@@ -754,9 +755,12 @@ def test_ingest_primary_only_pdf_and_pptx(tmp_path, monkeypatch, primary):
 
 @pytest.mark.parametrize("extension", ["docx", "eml", "txt", "md"])
 @pytest.mark.parametrize("reverse", [False, True])
-def test_ingest_primary_with_non_workbook_secondary(tmp_path, monkeypatch, extension, reverse):
-    """Supported attachments must not enter the XLSX-only secondary boundary."""
+def test_ingest_secondary_disposition_routes_attachment_to_review(
+    tmp_path, monkeypatch, extension, reverse
+):
+    """#1125: a non-workbook attachment enters the review boundary and gets a review item."""
     from inv_man_intake import v1_smoke
+    from inv_man_intake.workflow_validation import load_validation_queue
 
     bundle = _write_external_layout_bundle(tmp_path / "bundle")
     payload = json.loads(bundle.read_text())
@@ -766,18 +770,24 @@ def test_ingest_primary_with_non_workbook_secondary(tmp_path, monkeypatch, exten
         "role": "supporting_material",
         "source_ref": "email:test-optional-attachment",
     }
-    (bundle.parent / attachment_name).write_bytes(b"supported attachment; not a workbook")
+    attachment_bytes = b"supported attachment; not a workbook"
+    (bundle.parent / attachment_name).write_bytes(attachment_bytes)
     if reverse:
         payload["files"].reverse()
     bundle.write_text(json.dumps(payload))
+    attachment_id = f"{payload['package_id']}:doc:{0 if reverse else 1}"
+    observed: list[tuple[str, bytes]] = []
+    original = v1_smoke._run_secondary_extraction_boundary_smoke
 
-    def forbidden_secondary(**kwargs):
-        pytest.fail("a non-workbook attachment entered the workbook boundary")
+    def recording_secondary(**kwargs):
+        observed.append((kwargs["source_doc_id"], kwargs["content"]))
+        return original(**kwargs)
 
-    monkeypatch.setattr(v1_smoke, "_run_secondary_extraction_boundary_smoke", forbidden_secondary)
+    monkeypatch.setattr(v1_smoke, "_run_secondary_extraction_boundary_smoke", recording_secondary)
     output = tmp_path / "out"
     assert main([str(bundle), "--out", str(output)]) == 0
     result = json.loads((output / "run.json").read_text())
+    assert observed == [(attachment_id, attachment_bytes)]
     assert result["performance"]["monthly"] is None
     assert result["performance"]["status"] == "unavailable"
     assert result["fields"]
@@ -786,6 +796,19 @@ def test_ingest_primary_with_non_workbook_secondary(tmp_path, monkeypatch, exten
     assert {pointer["source_doc_id"] for pointer in result["provenance"]["evidence"].values()} == {
         expected_id
     }
+    dispositions = {row["document_id"]: row["disposition"] for row in result["documents"]}
+    assert dispositions[attachment_id]["role"] == "secondary"
+    assert dispositions[attachment_id]["status"] == "review_required"
+    assert dispositions[attachment_id]["reason"] == "unsupported_secondary"
+    items = [
+        item
+        for item in load_validation_queue(output / "validation-queue.json")
+        if item.document_id == attachment_id
+    ]
+    assert len(items) == 1
+    assert items[0].escalation_reason == "unsupported_secondary"
+    assert items[0].details["escalation_route"] == "ops_review"
+    assert dispositions[attachment_id]["queue_item_id"] == items[0].item_id
 
 
 def _compressed_two_page_pdf() -> bytes:
@@ -1116,7 +1139,20 @@ def test_ingest_multiple_workbooks_selects_track_record_by_role(
     run = _run_score(bundle_path, tmp_path / "out")
 
     assert run["inputs"]["file_count"] == 3
-    assert observed == [(workbook_id, (bundle_path.parent / workbook_name).read_bytes())]
+    decoy_index = next(
+        index for index, entry in enumerate(payload["files"]) if entry["file_name"] == decoy_name
+    )
+    decoy_id = f"{payload['package_id']}:doc:{decoy_index}"
+    # #1125: the extra workbook also reaches the review boundary, in file-name order.
+    assert observed == [
+        (decoy_id, (bundle_path.parent / decoy_name).read_bytes()),
+        (workbook_id, (bundle_path.parent / workbook_name).read_bytes()),
+    ]
+    dispositions = {row["document_id"]: row["disposition"] for row in run["documents"]}
+    assert dispositions[workbook_id]["role"] == "performance_workbook"
+    assert dispositions[workbook_id]["status"] == "analysed"
+    assert dispositions[decoy_id]["status"] == "review_required"
+    assert dispositions[decoy_id]["reason"] == "extra_workbook"
     assert run["performance"]["monthly"] == [
         {"as_of": as_of, "value": value} for as_of, value in _SCORE_ROWS
     ]
@@ -1681,6 +1717,39 @@ def test_ingest_score_nonstandard_series_requires_operator_confirmation(
     assert explainability_artifact == confirmed_run["explainability"]
     assert not any(w["code"] == "scoring:unavailable" for w in confirmed_run["warnings"])
     assert load_validation_queue(second_out / "validation-queue.json") == ()
+
+
+def test_ingest_operator_confirmation_keeps_document_scoped_queue_items(tmp_path: Path) -> None:
+    """#1125 + #1126: the package-scoped confirmation item joins, never replaces, document items."""
+    from inv_man_intake.workflow_validation import load_validation_queue, queue_replay_key
+
+    rows = [
+        ("2024-01-31", 0.12),
+        ("2024-03-31", 0.03),
+        ("2024-04-30", -0.02),
+        ("2024-05-31", 0.04),
+    ]
+    bundle_path = _write_score_bundle(tmp_path, name="bundle-gap-notes", rows=rows)
+    payload = json.loads(bundle_path.read_text())
+    (bundle_path.parent / "call_notes.txt").write_bytes(b"call notes")
+    payload["files"].append(
+        {"file_name": "call_notes.txt", "role": "supporting_material", "source_ref": "email:x"}
+    )
+    bundle_path.write_text(json.dumps(payload))
+
+    output = tmp_path / "out"
+    run = _run_score(bundle_path, output)
+    assert run["explainability"]["reason"] == "operator_confirmation_required"
+
+    queue_items = load_validation_queue(output / "validation-queue.json")
+    notes = next(row for row in run["documents"] if row["file_name"] == "call_notes.txt")
+    package_id = run["inputs"]["package_id"]
+    assert [(item.escalation_reason, item.document_id) for item in queue_items] == [
+        ("operator_confirmation_required", None),
+        ("unsupported_secondary", notes["document_id"]),
+    ]
+    assert queue_items[0].item_id == queue_replay_key(package_id, "operator_confirmation_required")
+    assert notes["disposition"]["queue_item_id"] == queue_items[1].item_id
 
 
 @pytest.mark.parametrize(
@@ -2474,3 +2543,322 @@ def test_production_bad_crc_presentation_part_leaves_comparison_unavailable(
     assert comparison["escalate"] is False and comparison["audit"] == []
     queue = load_validation_queue(output / "validation-queue.json")
     assert "performance_conflict" not in {item.escalation_reason for item in queue}
+
+
+# --- #1125: every supported primary is processed; every document gets a disposition ---
+
+_DECK_NAME = "summit_arc_strategy_deck.pptx"  # sorts after summit_arc_investment_update.pdf
+
+
+def _write_multi_primary_bundle(
+    tmp_path: Path, *, extra_files: dict[str, bytes] | None = None
+) -> Path:
+    """PDF + conflicting PPTX + XLSX; the PDF sorts first by file name."""
+    bundle_path = _write_external_layout_bundle(tmp_path / "bundle")
+    payload = json.loads(bundle_path.read_text())
+    _write_pptx_with_slide_lines(
+        _FIXTURE_EXTRACTION / "harborline_strategy_review.pptx",
+        bundle_path.parent / _DECK_NAME,
+        _monthly_return_lines(2),
+        layout="run",
+    )
+    _write_performance_workbook(
+        bundle_path.parent / "summit_arc_track_record.xlsx",
+        list(zip(_CONFLICT_WORKBOOK_DATES, _CONFLICT_WORKBOOK_VALUES, strict=True)),
+    )
+    payload["files"].append(
+        {"file_name": _DECK_NAME, "role": "investment_deck", "source_ref": "email:deck"}
+    )
+    for name, content in (extra_files or {}).items():
+        (bundle_path.parent / name).write_bytes(content)
+        payload["files"].append(
+            {"file_name": name, "role": "supporting_material", "source_ref": "email:extra"}
+        )
+    bundle_path.write_text(json.dumps(payload))
+    return bundle_path
+
+
+def _ids_by_file_name(run: dict) -> dict[str, str]:
+    return {row["file_name"]: row["document_id"] for row in run["documents"]}
+
+
+def test_ingest_multi_primary_pdf_first_conflicting_pptx_reaches_queue(tmp_path: Path) -> None:
+    """#1125: the PPTX's >5% MONTHLY_RETURN conflict is queued even though the PDF sorts first."""
+    from inv_man_intake.workflow_validation import load_validation_queue
+
+    bundle_path = _write_multi_primary_bundle(tmp_path)
+    output = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output)]) == 0
+    run = json.loads((output / "run.json").read_text())
+    metadata = json.loads((output / "metadata.json").read_text())
+    ids = _ids_by_file_name(run)
+    pdf_id, deck_id = ids["summit_arc_investment_update.pdf"], ids[_DECK_NAME]
+
+    dispositions = {row["document_id"]: row["disposition"] for row in run["documents"]}
+    assert len(dispositions) == 3 == len(run["inputs"]["document_ids"])
+    for primary_id in (pdf_id, deck_id):
+        assert dispositions[primary_id]["role"] == "primary"
+        assert dispositions[primary_id]["status"] == "analysed"
+        assert dispositions[primary_id]["field_count"] > 0
+    assert {row["document_id"]: row["disposition"] for row in metadata["documents"]} == (
+        dispositions
+    )
+    # Both primaries have written extraction evidence.
+    evidence = [json.loads(path.read_text()) for path in output.glob("*.json")]
+    evidence_by_id = {
+        item["evidence_id"]: item
+        for item in evidence
+        if item.get("schema_version") == "evidence-object/v1"
+    }
+    assert set(run["evidence_refs"]) == set(evidence_by_id)
+    assert {item["source_id"] for item in evidence_by_id.values()} == {pdf_id, deck_id}
+    assert run["reconciliation"]["document_ids"] == [pdf_id, deck_id]
+
+    comparisons = {
+        entry["document_source"]["document_id"]: entry
+        for entry in run["performance"]["comparisons"]
+    }
+    assert comparisons[pdf_id]["reason"] == "unsupported_document_format"
+    assert comparisons[deck_id]["status"] == "comparable"
+    assert comparisons[deck_id]["escalate"] is True
+    assert run["performance"]["comparison"] == comparisons[deck_id]
+    queue = load_validation_queue(output / "validation-queue.json")
+    conflicts = [item for item in queue if item.escalation_reason == "performance_conflict"]
+    assert len(conflicts) == 1
+    assert conflicts[0].document_id == deck_id
+    assert conflicts[0].details == comparisons[deck_id]
+    assert dispositions[deck_id]["queue_item_id"] == conflicts[0].item_id
+
+
+def test_ingest_mixed_pptx_xlsx_docx_disposition(tmp_path: Path) -> None:
+    """#1125: a PPTX + XLSX + DOCX DDQ submission records three dispositions and one DDQ item."""
+    from inv_man_intake.workflow_validation import load_validation_queue
+
+    bundle_path = _write_external_layout_bundle(tmp_path / "bundle")
+    _write_performance_workbook(bundle_path.parent / "summit_arc_track_record.xlsx", _SCORE_ROWS)
+    payload = json.loads(bundle_path.read_text())
+    (bundle_path.parent / "summit_arc_investment_update.pdf").unlink()
+    payload["files"][0]["file_name"] = "harborline_strategy_review.pptx"
+    shutil.copyfile(
+        _FIXTURE_EXTRACTION / "harborline_strategy_review.pptx",
+        bundle_path.parent / "harborline_strategy_review.pptx",
+    )
+    (bundle_path.parent / "harborline_ddq.docx").write_bytes(b"PK\x03\x04 ddq response")
+    payload["files"].append(
+        {"file_name": "harborline_ddq.docx", "role": "due_diligence_response", "source_ref": "x"}
+    )
+    bundle_path.write_text(json.dumps(payload))
+
+    output = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output)]) == 0
+    run = json.loads((output / "run.json").read_text())
+    ids = _ids_by_file_name(run)
+    ddq_id = ids["harborline_ddq.docx"]
+    dispositions = {row["file_name"]: row["disposition"] for row in run["documents"]}
+    assert {name: (row["role"], row["status"]) for name, row in dispositions.items()} == {
+        "harborline_strategy_review.pptx": ("primary", "analysed"),
+        "summit_arc_track_record.xlsx": ("performance_workbook", "analysed"),
+        "harborline_ddq.docx": ("secondary", "review_required"),
+    }
+    queue = load_validation_queue(output / "validation-queue.json")
+    document_items = [item for item in queue if item.document_id is not None]
+    assert [item.document_id for item in document_items] == [ddq_id]
+    assert document_items[0].escalation_reason == "unsupported_secondary"
+    assert dispositions["harborline_ddq.docx"]["queue_item_id"] == document_items[0].item_id
+
+
+@pytest.mark.parametrize(
+    ("file_name", "content", "reason"),
+    [
+        ("manager_note.eml", b"From: manager\n\nnote", "unsupported_secondary"),
+        ("call_notes.txt", b"call notes", "unsupported_secondary"),
+        ("summary.md", b"# summary", "unsupported_secondary"),
+        ("zz_second_returns.xlsx", None, "extra_workbook"),
+    ],
+    ids=["eml", "txt", "md", "second-xlsx"],
+)
+def test_ingest_secondary_disposition_covers_every_document(
+    tmp_path: Path, file_name: str, content: bytes | None, reason: str
+) -> None:
+    """#1125: no registered document is missing from run.json or metadata.json dispositions."""
+    from inv_man_intake.workflow_validation import load_validation_queue
+
+    bundle_path = _write_external_layout_bundle(tmp_path / "bundle")
+    _write_performance_workbook(bundle_path.parent / "summit_arc_track_record.xlsx", _SCORE_ROWS)
+    payload = json.loads(bundle_path.read_text())
+    target = bundle_path.parent / file_name
+    if content is None:
+        _write_performance_workbook(target, [("2024-01-31", 0.5)])
+    else:
+        target.write_bytes(content)
+    payload["files"].append(
+        {"file_name": file_name, "role": "supporting_material", "source_ref": "email:extra"}
+    )
+    bundle_path.write_text(json.dumps(payload))
+
+    output = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output)]) == 0
+    run = json.loads((output / "run.json").read_text())
+    metadata = json.loads((output / "metadata.json").read_text())
+    assert [row["document_id"] for row in run["documents"]] != []
+    assert sorted(row["document_id"] for row in run["documents"]) == sorted(
+        run["inputs"]["document_ids"]
+    )
+    assert all(row["disposition"] is not None for row in metadata["documents"])
+    extra = next(row["disposition"] for row in run["documents"] if row["file_name"] == file_name)
+    assert (extra["role"], extra["status"], extra["reason"]) == (
+        "secondary",
+        "review_required",
+        reason,
+    )
+    items = [
+        item
+        for item in load_validation_queue(output / "validation-queue.json")
+        if item.document_id == extra["document_id"]
+    ]
+    assert [item.escalation_reason for item in items] == [reason]
+    # The declared track record still drives performance.
+    assert run["performance"]["status"] == "available"
+
+
+def test_ingest_disposition_same_reason_documents_get_separate_queue_items(tmp_path: Path) -> None:
+    """#1125: two unsupported DOCX files with one reason stay two attributable queue items."""
+    from inv_man_intake.workflow_validation import load_validation_queue, queue_replay_key
+
+    bundle_path = _write_external_layout_bundle(tmp_path / "bundle")
+    payload = json.loads(bundle_path.read_text())
+    for name in ("ddq_part_1.docx", "ddq_part_2.docx"):
+        (bundle_path.parent / name).write_bytes(b"PK\x03\x04 ddq")
+        payload["files"].append({"file_name": name, "role": "ddq", "source_ref": "email:ddq"})
+    bundle_path.write_text(json.dumps(payload))
+
+    output = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output)]) == 0
+    run = json.loads((output / "run.json").read_text())
+    ids = _ids_by_file_name(run)
+    items = [
+        item
+        for item in load_validation_queue(output / "validation-queue.json")
+        if item.escalation_reason == "unsupported_secondary"
+    ]
+    assert sorted(item.document_id for item in items) == sorted(
+        [ids["ddq_part_1.docx"], ids["ddq_part_2.docx"]]
+    )
+    assert len({item.item_id for item in items}) == 2
+    for item in items:
+        assert item.item_id == queue_replay_key(
+            item.package_id, item.escalation_reason, item.document_id
+        )
+        assert item.item_id != queue_replay_key(item.package_id, item.escalation_reason)
+
+
+def _order_independent_outcome(run: dict, queue: list) -> dict:
+    names = {row["document_id"]: row["file_name"] for row in run["documents"]}
+    return {
+        "fields": {
+            row["key"]: (row["value"], names[row["source_doc_id"]]) for row in run["fields"]
+        },
+        "evidence_sources": sorted(
+            names[pointer["source_doc_id"]] for pointer in run["provenance"]["evidence"].values()
+        ),
+        "dispositions": sorted(
+            (
+                row["file_name"],
+                row["disposition"]["role"],
+                row["disposition"]["status"],
+                row["disposition"]["reason"],
+                row["disposition"]["field_count"],
+            )
+            for row in run["documents"]
+        ),
+        "reconciliation": (
+            run["reconciliation"]["status"],
+            [names[document_id] for document_id in run["reconciliation"]["document_ids"]],
+            [field["key"] for field in run["reconciliation"]["fields"]],
+            [field["escalate"] for field in run["reconciliation"]["fields"]],
+        ),
+        "comparisons": [
+            (
+                names[entry["document_source"]["document_id"]],
+                entry["status"],
+                entry["conflict_count"],
+                entry["escalate"],
+            )
+            for entry in run["performance"]["comparisons"]
+        ],
+        "monthly": run["performance"]["monthly"],
+        "final_score": run["final_score"],
+        "queue": sorted(
+            (item.escalation_reason, names.get(item.document_id or "")) for item in queue
+        ),
+    }
+
+
+def test_ingest_multi_primary_file_order_permutations_equivalent(tmp_path: Path) -> None:
+    """#1125 extension of test_ingest_file_order_permutations_equivalent to multi-primary input.
+
+    Every file leads once and the full reversal is included; the outcomes must not change.
+    """
+    from inv_man_intake.workflow_validation import load_validation_queue
+
+    bundle_path = _write_multi_primary_bundle(tmp_path, extra_files={"ddq.docx": b"PK\x03\x04 ddq"})
+    payload = json.loads(bundle_path.read_text())
+    orders = [(0, 1, 2, 3), (3, 2, 1, 0), (1, 0, 3, 2), (2, 3, 0, 1)]
+    outcomes = []
+    for index, order in enumerate(orders):
+        files = [payload["files"][position] for position in order]
+        bundle_path.write_text(json.dumps({**payload, "files": files}))
+        output = tmp_path / f"out-{index}"
+        assert main([str(bundle_path), "--out", str(output)]) == 0
+        run = json.loads((output / "run.json").read_text())
+        queue = list(load_validation_queue(output / "validation-queue.json"))
+        outcomes.append(_order_independent_outcome(run, queue))
+    assert all(outcome == outcomes[0] for outcome in outcomes[1:])
+    assert ("performance_conflict", _DECK_NAME) in outcomes[0]["queue"]
+
+
+def test_ingest_multi_primary_unreadable_second_primary_disposition(tmp_path: Path) -> None:
+    """#1125: an unreadable second primary is review_required, not reported as analysed."""
+    from inv_man_intake.workflow_validation import load_validation_queue
+
+    bundle_path = _write_external_layout_bundle(tmp_path / "bundle")
+    payload = json.loads(bundle_path.read_text())
+    unreadable_name = "zz_manager_update.pdf"
+    # The historical pseudo-PDF has no font resources: Doc-Lineage reads no page text.
+    shutil.copyfile(
+        _FIXTURE_EXTRACTION / "summit_arc_investment_update.pdf",
+        bundle_path.parent / unreadable_name,
+    )
+    payload["files"].append(
+        {"file_name": unreadable_name, "role": "investment_deck", "source_ref": "email:update"}
+    )
+    bundle_path.write_text(json.dumps(payload))
+
+    output = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output)]) == 0
+    run = json.loads((output / "run.json").read_text())
+    ids = _ids_by_file_name(run)
+    unreadable = next(
+        row["disposition"] for row in run["documents"] if row["file_name"] == unreadable_name
+    )
+    readable = next(
+        row["disposition"]
+        for row in run["documents"]
+        if row["file_name"] == "summit_arc_investment_update.pdf"
+    )
+    assert (unreadable["role"], unreadable["status"], unreadable["reason"]) == (
+        "primary",
+        "review_required",
+        "incomplete-extraction",
+    )
+    assert unreadable["field_count"] is None
+    assert readable["status"] == "analysed"
+    assert {field["source_doc_id"] for field in run["fields"]} == {readable["document_id"]}
+    items = [
+        item
+        for item in load_validation_queue(output / "validation-queue.json")
+        if item.document_id == ids[unreadable_name]
+    ]
+    assert [item.escalation_reason for item in items] == ["incomplete-extraction"]
+    assert items[0].details["escalation_route"] == "ops_review"
+    assert unreadable["queue_item_id"] == items[0].item_id

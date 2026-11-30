@@ -81,6 +81,8 @@ class RunResult:
     manifest: str
     evidence_objects: tuple[dict[str, Any], ...] = field(default_factory=tuple)
     performance: dict[str, Any] = field(default_factory=dict)
+    documents: list[dict[str, Any]] = field(default_factory=list)
+    reconciliation: dict[str, Any] = field(default_factory=dict)
 
     def to_json(self) -> dict[str, Any]:
         """Return the run record as a JSON-serializable dictionary."""
@@ -125,6 +127,8 @@ class RunResult:
                 },
             },
             "performance": self.performance,
+            "documents": self.documents,
+            "reconciliation": self.reconciliation,
             "fields": self.fields,
             "confidence_state": self.confidence_state,
             "escalation_state": self.escalation_state,
@@ -232,7 +236,29 @@ def _build_run_result(artifacts: V1SmokeArtifacts) -> RunResult:
         }
         for field in extraction.fields
     }
-    evidence_objects = tuple(build_evidence_objects(fields))
+    # Evidence objects cover every extracted primary, not only the scoring anchor.
+    evidence_objects = tuple(
+        build_evidence_objects(
+            [
+                *fields,
+                *(
+                    {
+                        "key": field.key,
+                        "value": field.value,
+                        "confidence": field.confidence,
+                        "source_doc_id": field.source_doc_id,
+                        "source_page": field.source_page,
+                        "method": field.method,
+                        "location": _source_location_payload(field.location),
+                        "snippet": field.snippet,
+                        "snippet_metadata": _snippet_metadata_payload(field.snippet_metadata),
+                    }
+                    for result in artifacts.primary_extractions[1:]
+                    for field in result.fields
+                ),
+            ]
+        )
+    )
     evidence_files = [evidence_object_filename(item) for item in evidence_objects]
     explainability: dict[str, Any] = dict(artifacts.formatted_explainability)
     if score is not None and artifacts.operator_confirmation is not None:
@@ -302,6 +328,15 @@ def _build_run_result(artifacts: V1SmokeArtifacts) -> RunResult:
         manifest=f"artifact:{ARTIFACT_MANIFEST}",
         evidence_objects=evidence_objects,
         performance=artifacts.performance,
+        documents=[
+            {
+                "document_id": disposition.document_id,
+                "file_name": disposition.file_name,
+                "disposition": disposition.to_json(),
+            }
+            for disposition in artifacts.document_dispositions
+        ],
+        reconciliation=dict(artifacts.reconciliation or {}),
     )
 
 
@@ -348,11 +383,17 @@ def _tool_version() -> str:
 def _build_metadata(artifacts: V1SmokeArtifacts) -> dict[str, Any]:
     record = cast(IngestRecord, artifacts.record)
     repository = artifacts.core_repository
+    dispositions = {
+        disposition.document_id: disposition.to_json()
+        for disposition in artifacts.document_dispositions
+    }
     documents: list[dict[str, Any]] = []
     for document_id in record.document_ids:
         document = repository.get_document(document_id)
         if document is None:
-            documents.append({"document_id": document_id})
+            documents.append(
+                {"document_id": document_id, "disposition": dispositions.get(document_id)}
+            )
             continue
         documents.append(
             {
@@ -362,6 +403,7 @@ def _build_metadata(artifacts: V1SmokeArtifacts) -> dict[str, Any]:
                 "fund_id": document.fund_id,
                 "received_at": document.received_at,
                 "source_channel": document.source_channel,
+                "disposition": dispositions.get(document_id),
             }
         )
     return {
