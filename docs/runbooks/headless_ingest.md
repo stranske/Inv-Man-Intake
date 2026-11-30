@@ -150,7 +150,9 @@ closed until an operator explicitly confirms the series:
 
 ## Output directory layout
 
-All five files are written directly into the supplied `--out` directory:
+All of these files are written directly into the supplied `--out` directory: the
+five named files, one `evidence-<sha256>.json` per evidence object built from the
+extracted fields, and `manifest.json`:
 
 | File | Contents |
 | --- | --- |
@@ -159,6 +161,8 @@ All five files are written directly into the supplied `--out` directory:
 | `threshold-summary.json` | The `confidence.document.*` summary fields plus the threshold decision (coverage ratio, auto-pass, escalation reason, auto-accept fields). |
 | `explainability.json` | The deterministic `format_explainability_payload` output (per-component weights, contributions, rationale). |
 | `validation-queue.json` | Analyst validation queue items for this run (`pending_triage` items for each escalation reason, such as threshold escalation, performance conflict or operator confirmation required). Re-using an `--out` directory whose queue has saved review progress is rejected. |
+| `evidence-<sha256>.json` | One content-addressed evidence object per extracted field's evidence (source document, page, snippet); the name is the `evidence_id` digest. |
+| `manifest.json` | Deterministic artifact manifest (#474): `run_id`, `trace_id`, and per-artifact `artifact_id`, `name`, `kind`, `path`, `sha256`, `bytes` for every file above. |
 
 ## Per-document dispositions
 

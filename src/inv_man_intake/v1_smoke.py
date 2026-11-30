@@ -315,8 +315,12 @@ def _run_pipeline_core(
     else:
         registry_connection = _open_durable_registry(registry_db)
         core_repository = CoreRepository(registry_connection)
-        document_store = FilesystemDocumentStore(document_store_root)
         field_provenance = FieldProvenanceRepository(registry_connection)
+        try:
+            document_store = FilesystemDocumentStore(document_store_root)
+        except BaseException:
+            registry_connection.close()
+            raise
     try:
         artifacts = _run_pipeline_stages(
             fixture_root=fixture_root,

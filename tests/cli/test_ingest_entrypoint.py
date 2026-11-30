@@ -2957,6 +2957,67 @@ def test_ingest_durable_registry_writes_field_provenance(tmp_path: Path) -> None
     finally:
         connection.close()
 
+    # Re-ingesting the same bundle into the same durable pair keeps the original
+    # rows and the correction history instead of overwriting them.
+    assert (
+        main([str(bundle_path), "--out", str(tmp_path / "out-again"), *_durable_args(tmp_path)])
+        == 0
+    )
+    connection = sqlite3.connect(tmp_path / "registry" / "reg.sqlite")
+    try:
+        assert connection.execute("SELECT COUNT(*) FROM extracted_fields").fetchone() == (
+            len(rows),
+        )
+        assert connection.execute(
+            "SELECT value FROM extracted_fields WHERE field_id = ?", (field_id,)
+        ).fetchone() == (original_value,)
+        assert connection.execute(
+            "SELECT corrected_value FROM field_corrections WHERE field_id = ?", (field_id,)
+        ).fetchall() == [("analyst-corrected",)]
+        assert (
+            FieldProvenanceRepository(connection).get_latest_value(field_id) == "analyst-corrected"
+        )
+    finally:
+        connection.close()
+
+
+def test_ingest_durable_registry_db_directory_returns_ingest_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#1127: a --registry-db that names a directory is a normal ingest error, not a traceback."""
+
+    bundle_path = _write_score_bundle(tmp_path, name="bundle")
+    (tmp_path / "registry" / "reg.sqlite").mkdir(parents=True)
+
+    assert main([str(bundle_path), "--out", str(tmp_path / "out"), *_durable_args(tmp_path)]) == 1
+    assert "error: intake run failed:" in capsys.readouterr().err
+
+
+def test_ingest_durable_document_store_failure_closes_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1127: a document store root that cannot be created still closes the registry."""
+    import sqlite3
+
+    from inv_man_intake import v1_smoke
+
+    opened: list[sqlite3.Connection] = []
+    real_open = v1_smoke._open_durable_registry
+
+    def _recording_open(registry_db: Path) -> sqlite3.Connection:
+        connection = real_open(registry_db)
+        opened.append(connection)
+        return connection
+
+    monkeypatch.setattr(v1_smoke, "_open_durable_registry", _recording_open)
+    bundle_path = _write_score_bundle(tmp_path, name="bundle")
+    (tmp_path / "document-store").write_text("not a directory", encoding="utf-8")
+
+    assert main([str(bundle_path), "--out", str(tmp_path / "out"), *_durable_args(tmp_path)]) == 1
+    assert len(opened) == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        opened[0].execute("SELECT 1")
+
 
 @pytest.mark.parametrize(
     ("given", "missing"),

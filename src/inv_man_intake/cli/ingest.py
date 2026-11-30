@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -102,7 +103,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             registry_db=Path(args.registry_db) if args.registry_db else None,
             document_store_root=Path(args.document_store) if args.document_store else None,
         )
-    except (ValueError, KeyError, json.JSONDecodeError, OSError) as exc:
+    except (ValueError, KeyError, json.JSONDecodeError, OSError, sqlite3.Error) as exc:
         print(f"error: intake run failed: {exc}", file=sys.stderr)
         return 1
 
