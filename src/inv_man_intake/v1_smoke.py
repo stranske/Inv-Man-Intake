@@ -582,6 +582,12 @@ def _run_pipeline_stages(
             core_repository=core_repository,
             extraction=extraction_with_thresholds,
         )
+        for _, _, additional_result in primary_runs[1:]:
+            _persist_extracted_fields(
+                field_provenance=field_provenance,
+                core_repository=core_repository,
+                extraction=additional_result,
+            )
 
     extraction_start = _start_event(sink, "extraction_orchestrator.run")
     performance_context = child_trace_context(

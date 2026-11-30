@@ -2981,6 +2981,39 @@ def test_ingest_durable_registry_writes_field_provenance(tmp_path: Path) -> None
         connection.close()
 
 
+def test_ingest_durable_registry_persists_every_primary_fields(tmp_path: Path) -> None:
+    """#1127: durable mode writes extracted_fields for every primary, not only the anchor."""
+    import sqlite3
+
+    bundle_path = _write_multi_primary_bundle(tmp_path)
+    output_dir = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output_dir), *_durable_args(tmp_path)]) == 0
+    ids = _ids_by_file_name(json.loads((output_dir / "run.json").read_text(encoding="utf-8")))
+    pdf_id, deck_id = ids["summit_arc_investment_update.pdf"], ids[_DECK_NAME]
+
+    registry_db = tmp_path / "registry" / "reg.sqlite"
+    connection = sqlite3.connect(registry_db)
+    try:
+        document_ids = {
+            row[0]
+            for row in connection.execute("SELECT DISTINCT document_id FROM extracted_fields")
+        }
+        row_count = connection.execute("SELECT COUNT(*) FROM extracted_fields").fetchone()
+    finally:
+        connection.close()
+    assert {pdf_id, deck_id} <= document_ids
+
+    assert (
+        main([str(bundle_path), "--out", str(tmp_path / "out-again"), *_durable_args(tmp_path)])
+        == 0
+    )
+    connection = sqlite3.connect(registry_db)
+    try:
+        assert connection.execute("SELECT COUNT(*) FROM extracted_fields").fetchone() == row_count
+    finally:
+        connection.close()
+
+
 def test_ingest_durable_registry_db_directory_returns_ingest_error(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
