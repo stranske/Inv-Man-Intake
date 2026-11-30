@@ -152,6 +152,7 @@ def run_pipeline(
     *,
     output_dir: Path,
     threshold_config_path: Path | None = None,
+    operator_confirmation_path: Path | None = None,
 ) -> RunResult:
     """Run the intake pipeline for ``bundle_path`` and write artifacts to ``output_dir``.
 
@@ -190,6 +191,7 @@ def run_pipeline(
         threshold_config=threshold_config,
         content_root=bundle_path.parent,
         allow_remote_tracing=False,
+        operator_confirmation_path=operator_confirmation_path,
     )
     result = _build_run_result(artifacts)
     _write_run_artifacts(result=result, artifacts=artifacts, output_dir=output_dir)
@@ -232,6 +234,28 @@ def _build_run_result(artifacts: V1SmokeArtifacts) -> RunResult:
     }
     evidence_objects = tuple(build_evidence_objects(fields))
     evidence_files = [evidence_object_filename(item) for item in evidence_objects]
+    explainability: dict[str, Any] = dict(artifacts.formatted_explainability)
+    if score is not None and artifacts.operator_confirmation is not None:
+        confirmation = artifacts.operator_confirmation
+        confirmation_payload: dict[str, Any] = {
+            "reviewer": confirmation.reviewer,
+            "decided_at": confirmation.decided_at,
+            "evidence_hash": confirmation.evidence_hash,
+            "source_path": confirmation.source_path,
+        }
+        if confirmation.note is not None:
+            confirmation_payload["note"] = confirmation.note
+        explainability["operator_confirmation"] = confirmation_payload
+
+    warnings = (
+        _collect_warnings(registration=registration, decision=decision)
+        + (["performance:unavailable"] if artifacts.performance["monthly"] is None else [])
+        + (["scoring:unavailable"] if score is None else [])
+    )
+    if artifacts.operator_confirmation_rejection is not None:
+        warnings.append(
+            f"operator_confirmation:rejected:{artifacts.operator_confirmation_rejection}"
+        )
 
     return RunResult(
         run_id=trace_context.run_id or trace_context.trace_id,
@@ -255,10 +279,8 @@ def _build_run_result(artifacts: V1SmokeArtifacts) -> RunResult:
             "auto_pass_document": decision.auto_pass_document,
         },
         final_score=score.final_score if score is not None else None,
-        explainability=dict(artifacts.formatted_explainability),
-        warnings=_collect_warnings(registration=registration, decision=decision)
-        + (["performance:unavailable"] if artifacts.performance["monthly"] is None else [])
-        + (["scoring:unavailable"] if score is None else []),
+        explainability=explainability,
+        warnings=warnings,
         latency_ms=_pipeline_latency_ms(sink=artifacts.sink, root_span_name=_ROOT_SPAN_NAME),
         provenance={
             "tool_version": _tool_version(),
@@ -389,7 +411,7 @@ def _write_run_artifacts(
     _write_json(written[0], result.to_json())
     _write_json(written[1], _build_metadata(artifacts))
     _write_json(written[2], _build_threshold_summary(artifacts))
-    _write_json(written[3], dict(artifacts.formatted_explainability))
+    _write_json(written[3], result.explainability)
     for evidence, path in zip(result.evidence_objects, written[4:], strict=True):
         _write_json(path, evidence)
 
