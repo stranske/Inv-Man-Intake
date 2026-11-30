@@ -120,8 +120,13 @@ or the integrated transition path therefore fails CI before merge.
 `inv-man-ingest` writes `validation-queue.json` with `schema_version: validation-queue/v1`
 and an `items` list. The run's artifact references and SHA-256 manifest include it,
 including an empty list when the actual extraction outcomes require no review.
-Items start unowned in `pending_triage`; their stable identity hashes the JSON pair
-`[package_id, escalation_reason]`, independent of trace/run IDs. Creation and workflow
+Items start unowned in `pending_triage`; their stable identity is independent of
+trace/run IDs. Package-scoped reasons (threshold escalations, `primary_field_conflict`)
+hash the JSON pair `[package_id, escalation_reason]`. Document-scoped reasons
+(`performance_conflict`, `incomplete-extraction`, `unsupported_secondary`,
+`extra_workbook`) hash `[package_id, escalation_reason, document_id]` and carry an
+optional `document_id` field, so two documents with the same reason are two items and
+each item names the document to review. Files without `document_id` still reload. Creation and workflow
 events use timezone-aware UTC timestamps rather than the smoke fixture's fixed date.
 
 Use `workflow_validation.load_validation_queue(path)` for typed items and full events,

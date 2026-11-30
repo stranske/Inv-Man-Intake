@@ -40,9 +40,56 @@ All four files are written directly into the supplied `--out` directory:
 | File | Contents |
 | --- | --- |
 | `run.json` | Top-level replayable run record: `run_id`, `inputs`, per-field `fields`, `confidence_state`, `escalation_state`, `final_score`, `explainability`, `warnings`, `latency_ms`, `provenance` (per-field evidence pointers), `trace_refs`, `artifact_refs`. |
-| `metadata.json` | Package / firm / fund IDs plus per-document metadata (file name, hash, fund, received-at, source channel). |
+| `metadata.json` | Package / firm / fund IDs plus per-document metadata (file name, hash, fund, received-at, source channel) and the same `disposition` block as `run.json` `documents[*]`. |
 | `threshold-summary.json` | The `confidence.document.*` summary fields plus the threshold decision (coverage ratio, auto-pass, escalation reason, auto-accept fields). |
 | `explainability.json` | The deterministic `format_explainability_payload` output (per-component weights, contributions, rationale). |
+
+## Per-document dispositions
+
+Every registered document is processed and reported; none is silently dropped.
+`run.json` `documents[*]` (and each `metadata.json` `documents[*]`) carries a
+`disposition` block:
+
+| Field | Meaning |
+| --- | --- |
+| `document_id` | Registered document ID. |
+| `file_name` | Submitted file name. |
+| `role` | `primary` (PDF/PPTX), `performance_workbook` (the declared `performance_track_record` XLSX, else the first XLSX), or `secondary` (everything else). |
+| `status` | `analysed`, `review_required`, `unavailable`, or `not_processed` (smoke fixture only). |
+| `reason` | Why it has that status (see below). |
+| `field_count` | Extracted field count for an analysed primary, else `null`. |
+| `queue_item_id` | The document's `validation-queue.json` item, else `null`. |
+
+Status rules:
+
+- **Primary, extracted** → `analysed` / `primary_extracted`. Every supported primary
+  is extracted, in file-name order. The first one that extracts anchors `fields`,
+  thresholds and scoring. The remaining primaries add evidence objects
+  (`evidence_refs`) and are reconciled against the anchor, not ranked by role.
+- **Primary, unreadable** → `review_required` / `incomplete-extraction`, with a
+  document-scoped queue item. The run fails only if *no* primary extracts.
+- **Performance workbook** → `analysed` with `performance_track_record` (or
+  `first_workbook_without_track_record_role`) when it produced the performance
+  series; otherwise `unavailable` / `performance_unavailable` (also reported as the
+  `performance:unavailable` warning).
+- **Secondary** (DOCX, EML, TXT, MD, or an extra XLSX) → routed through the
+  unsupported-secondary boundary (`ops_review`) and marked `review_required` with
+  reason `unsupported_secondary` or `extra_workbook`, plus one document-scoped
+  queue item each. No DOCX or email parser runs.
+
+Reconciliation across primaries:
+
+- `performance.comparisons` lists one `MONTHLY_RETURN` comparison per extracted
+  primary against the workbook (workbook precedence is unchanged).
+  `performance.comparison` keeps its single-primary shape: the first comparable
+  primary's comparison, else the anchor's. Each primary whose comparison exceeds
+  5% gets its own `performance_conflict` queue item with that primary's
+  `document_id`.
+- `run.json` `reconciliation` cross-checks key numeric fields (AUM, management
+  fee, 1Y net return) across extracted primaries. Its `status` is
+  `not_applicable` (one primary), `consistent` or `conflict`. A conflict adds a
+  package-scoped `primary_field_conflict` queue item. The anchor's values are
+  still the ones scored; the conflict is for a reviewer, not resolved automatically.
 
 ## Data-zone constraint (privacy / LLM boundary)
 
