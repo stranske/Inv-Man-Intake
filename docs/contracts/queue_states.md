@@ -143,3 +143,15 @@ equal timestamps are allowed because workflow timestamps have second precision.
 Reusing a CLI output directory containing saved review progress (ownership, events,
 or a state beyond pending triage) is rejected before writing any artifacts. Use a new
 `--out` directory for another ingest to retain the saved review and its audit history.
+
+When the production scoring gate blocks a non-standard return series (such as
+missing months or pro-forma/blended markers), `inv-man-ingest` emits an unowned
+`pending_triage` item with `escalation_reason: "operator_confirmation_required"`
+and stable replay key `[package_id, "operator_confirmation_required"]`. Its
+`details` object carries the characterization `tag`, `rationale`, `confidence`,
+`evidence`, `workbook_source`, and deterministic series `evidence_hash`
+(`sha256:...`). Re-running into a new `--out` directory with a matching
+`operator-confirmation/v1` decision file via `--operator-confirmation PATH`
+satisfies the gate and clears the item (see
+`docs/runbooks/headless_ingest.md`); mismatched, invalid, or stale confirmations
+keep the gate closed and emit the pending item with the current `evidence_hash`.

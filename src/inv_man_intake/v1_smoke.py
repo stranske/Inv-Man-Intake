@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import io
 import json
 import math
@@ -9,6 +11,7 @@ import os
 import re
 import sqlite3
 import zipfile
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -59,7 +62,12 @@ from inv_man_intake.observability import (
 )
 from inv_man_intake.observability.langsmith_fleet import DEFAULT_PROJECT
 from inv_man_intake.observability.tracing import tracing_enabled_from_env
-from inv_man_intake.performance.characterize import characterize_series, gate_scoring_submission
+from inv_man_intake.performance.characterize import (
+    SeriesCharacterization,
+    characterize_series,
+    gate_scoring_submission,
+    require_operator_confirmation,
+)
 from inv_man_intake.performance.conflict_resolver import (
     DEFAULT_ESCALATION_THRESHOLD_PERCENT,
     ConflictResolutionResult,
@@ -129,6 +137,31 @@ class _FanoutTraceSink:
                     continue
 
 
+OPERATOR_CONFIRMATION_SCHEMA = "operator-confirmation/v1"
+_OPERATOR_CONFIRMATION_REASON = "operator_confirmation_required"
+_EVIDENCE_HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+@dataclass(frozen=True)
+class OperatorConfirmationRecord:
+    """Validated operator confirmation applied to unlock non-standard scoring."""
+
+    schema_version: str
+    package_id: str
+    decision: str
+    reviewer: str
+    decided_at: str
+    evidence_hash: str
+    source_path: str
+    note: str | None = None
+
+
+@dataclass(frozen=True)
+class _OperatorConfirmationCheck:
+    record: OperatorConfirmationRecord | None
+    rejection_reason: str | None = None
+
+
 @dataclass(frozen=True)
 class V1SmokeArtifacts:
     service: IngestionService
@@ -157,6 +190,8 @@ class V1SmokeArtifacts:
     document_dispositions: tuple[DocumentDisposition, ...] = ()
     primary_extractions: tuple[ExtractedDocumentResult, ...] = ()
     reconciliation: dict[str, Any] | None = None
+    operator_confirmation: OperatorConfirmationRecord | None = None
+    operator_confirmation_rejection: str | None = None
 
 
 @dataclass(frozen=True)
@@ -245,6 +280,7 @@ def _run_pipeline_core(
     threshold_config: ThresholdConfig | None = None,
     content_root: Path | None = None,
     allow_remote_tracing: bool = False,
+    operator_confirmation_path: Path | None = None,
 ) -> V1SmokeArtifacts:
     """Execute the deterministic intake-to-scoring pipeline once.
 
@@ -256,6 +292,8 @@ def _run_pipeline_core(
     """
 
     smoke_mode = expected_document_ids is not None
+    if operator_confirmation_path is not None and not operator_confirmation_path.is_file():
+        raise FileNotFoundError(f"operator confirmation not found: {operator_confirmation_path}")
     bundle_path = fixture_root / intake_bundle_file
     parsed_bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
     raw_files = parsed_bundle.get("files")
@@ -437,6 +475,9 @@ def _run_pipeline_core(
             core_repository=core_repository,
         )
         conflict_result = normalized = metrics = characterization = None
+        series_evidence_hash: str | None = None
+        applied_operator_confirmation: OperatorConfirmationRecord | None = None
+        operator_confirmation_rejection: str | None = None
         workbook_document = _performance_track_record_document(
             repository=core_repository,
             record=record,
@@ -477,17 +518,35 @@ def _run_pipeline_core(
                 PerformancePayload(monthly=normalized.monthly),
                 benchmark_monthly=benchmark_series,
             )
+            source_names = _document_source_names(
+                repository=core_repository,
+                document_ids=record.document_ids,
+            )
+            series_evidence_hash = _series_evidence_hash(
+                normalized.monthly,
+                source_names=source_names,
+            )
+            confirmation_check: _OperatorConfirmationCheck | None = None
+            if operator_confirmation_path is not None:
+                confirmation_check = _validate_operator_confirmation(
+                    operator_confirmation_path,
+                    package_id=record.package_id,
+                    evidence_hash=series_evidence_hash,
+                )
             characterization = characterize_series(
                 normalized.monthly,
                 metrics,
-                source_names=_document_source_names(
-                    repository=core_repository,
-                    document_ids=record.document_ids,
-                ),
+                source_names=source_names,
                 standard_library=load_standard_element_library(
                     DEFAULT_STANDARD_ELEMENT_LIBRARY_PATH
                 ),
             )
+            if characterization.requires_operator_confirmation and confirmation_check is not None:
+                if confirmation_check.record is not None:
+                    characterization = require_operator_confirmation(characterization)
+                    applied_operator_confirmation = confirmation_check.record
+                else:
+                    operator_confirmation_rejection = confirmation_check.rejection_reason
         performance = {
             "status": "available" if xlsx_series is not None else "unavailable",
             "source": "smoke_fixture" if smoke_mode else "submitted_workbook",
@@ -582,8 +641,31 @@ def _run_pipeline_core(
                 except PermissionError:
                     production_submission = None
                     formatted_explainability = _unavailable_explainability(
-                        "operator_confirmation_required"
+                        _OPERATOR_CONFIRMATION_REASON
                     )
+                    assert series_evidence_hash is not None
+                    # Package-scoped item added alongside the document-scoped ones.
+                    queue_items = tuple(
+                        sorted(
+                            (
+                                *queue_items,
+                                create_queue_item(
+                                    item_id=queue_replay_key(
+                                        record.package_id, _OPERATOR_CONFIRMATION_REASON
+                                    ),
+                                    package_id=record.package_id,
+                                    escalation_reason=_OPERATOR_CONFIRMATION_REASON,
+                                    details=_operator_confirmation_queue_details(
+                                        characterization=characterization,
+                                        evidence_hash=series_evidence_hash,
+                                        workbook_document=workbook_document,
+                                    ),
+                                ),
+                            ),
+                            key=lambda item: (item.escalation_reason, item.document_id or ""),
+                        )
+                    )
+                    queue_assignment = queue_items[0] if queue_items else None
                 if production_submission is not None:
                     score = compute_score(
                         production_submission,
@@ -700,7 +782,136 @@ def _run_pipeline_core(
         ),
         primary_extractions=tuple(result for _, _, result in primary_runs),
         reconciliation=reconciliation,
+        operator_confirmation=applied_operator_confirmation if score is not None else None,
+        operator_confirmation_rejection=operator_confirmation_rejection,
     )
+
+
+def _series_evidence_hash(
+    series: PerformanceSeries,
+    *,
+    source_names: Sequence[str],
+) -> str:
+    """Compute a deterministic SHA-256 hash over the normalized series and source names."""
+    payload = {
+        "frequency": series.frequency,
+        "points": [
+            {
+                "as_of": point.as_of.isoformat(),
+                "value": 0.0 if point.value == 0 else point.value,
+            }
+            for point in series.points
+        ],
+        "source_names": sorted(source_names),
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _operator_confirmation_queue_details(
+    *,
+    characterization: SeriesCharacterization,
+    evidence_hash: str,
+    workbook_document: Document | None,
+) -> dict[str, Any]:
+    return {
+        "tag": characterization.tag,
+        "rationale": characterization.rationale,
+        "confidence": characterization.confidence,
+        "evidence": list(characterization.evidence),
+        "evidence_hash": evidence_hash,
+        "workbook_source": _document_source_ref(workbook_document),
+    }
+
+
+def _validate_operator_confirmation(
+    path: Path,
+    *,
+    package_id: str,
+    evidence_hash: str,
+) -> _OperatorConfirmationCheck:
+    """Validate an operator confirmation file against the current package and series hash.
+
+    Returns a populated record only on an exact match. Malformed, mismatched, or
+    stale confirmations are rejected so the scoring gate remains closed.
+    """
+    raw_text = path.read_text(encoding="utf-8")
+    try:
+        payload = json.loads(raw_text)
+    except json.JSONDecodeError:
+        return _OperatorConfirmationCheck(record=None, rejection_reason="invalid_json")
+    if not isinstance(payload, dict):
+        return _OperatorConfirmationCheck(record=None, rejection_reason="invalid_payload")
+
+    required_fields = {
+        "schema_version",
+        "package_id",
+        "decision",
+        "reviewer",
+        "decided_at",
+        "evidence_hash",
+    }
+    allowed_fields = required_fields | {"note"}
+    if set(payload) - allowed_fields:
+        return _OperatorConfirmationCheck(record=None, rejection_reason="unexpected_fields")
+
+    schema_version = payload.get("schema_version")
+    if schema_version != OPERATOR_CONFIRMATION_SCHEMA:
+        return _OperatorConfirmationCheck(
+            record=None, rejection_reason="unsupported_schema_version"
+        )
+
+    reviewer = payload.get("reviewer")
+    if not isinstance(reviewer, str) or not reviewer.strip():
+        return _OperatorConfirmationCheck(record=None, rejection_reason="missing_reviewer")
+
+    decision = payload.get("decision")
+    if decision != "confirm":
+        return _OperatorConfirmationCheck(record=None, rejection_reason="invalid_decision")
+
+    decided_at = payload.get("decided_at")
+    if not isinstance(decided_at, str) or not _is_timezone_aware_iso_timestamp(decided_at):
+        return _OperatorConfirmationCheck(record=None, rejection_reason="invalid_decided_at")
+
+    confirmed_package_id = payload.get("package_id")
+    if not isinstance(confirmed_package_id, str) or confirmed_package_id != package_id:
+        return _OperatorConfirmationCheck(record=None, rejection_reason="package_id_mismatch")
+
+    confirmed_hash = payload.get("evidence_hash")
+    if (
+        not isinstance(confirmed_hash, str)
+        or _EVIDENCE_HASH_RE.fullmatch(confirmed_hash) is None
+        or not hmac.compare_digest(confirmed_hash, evidence_hash)
+    ):
+        return _OperatorConfirmationCheck(record=None, rejection_reason="evidence_hash_mismatch")
+
+    note = payload.get("note")
+    if note is not None and not isinstance(note, str):
+        return _OperatorConfirmationCheck(record=None, rejection_reason="invalid_note")
+
+    return _OperatorConfirmationCheck(
+        record=OperatorConfirmationRecord(
+            schema_version=schema_version,
+            package_id=confirmed_package_id,
+            decision=decision,
+            reviewer=reviewer.strip(),
+            decided_at=decided_at,
+            evidence_hash=confirmed_hash,
+            source_path=str(path),
+            note=note,
+        ),
+        rejection_reason=None,
+    )
+
+
+def _is_timezone_aware_iso_timestamp(value: str) -> bool:
+    if not value.strip():
+        return False
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return parsed.tzinfo is not None and parsed.utcoffset() is not None
 
 
 def _entrypoint_tracer(*, sink: InMemoryTraceSink, allow_remote_tracing: bool = False) -> Tracer:

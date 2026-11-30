@@ -1613,6 +1613,32 @@ def test_ingest_score_insufficient_evidence_is_unavailable(tmp_path: Path) -> No
     assert any(w["code"] == "scoring:unavailable" for w in run["warnings"])
 
 
+def _write_operator_confirmation(
+    path: Path,
+    *,
+    package_id: str,
+    evidence_hash: str,
+    reviewer: str | None = "analyst_001",
+    decision: str = "confirm",
+    decided_at: str = "2026-03-04T12:00:00Z",
+    schema_version: str = "operator-confirmation/v1",
+    note: str | None = None,
+) -> Path:
+    payload: dict[str, object] = {
+        "schema_version": schema_version,
+        "package_id": package_id,
+        "decision": decision,
+        "decided_at": decided_at,
+        "evidence_hash": evidence_hash,
+    }
+    if reviewer is not None:
+        payload["reviewer"] = reviewer
+    if note is not None:
+        payload["note"] = note
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return path
+
+
 def test_ingest_score_nonstandard_series_requires_operator_confirmation(
     tmp_path: Path,
 ) -> None:
@@ -1620,6 +1646,8 @@ def test_ingest_score_nonstandard_series_requires_operator_confirmation(
     # scoring gate blocks scoring until an operator confirms it: the run
     # stays unavailable with the operator-action reason, not a score and
     # not the minimum-evidence reason (evidence is otherwise sufficient).
+    from inv_man_intake.workflow_validation import load_validation_queue, queue_replay_key
+
     rows = [
         ("2024-01-31", 0.12),
         ("2024-03-31", 0.03),
@@ -1627,12 +1655,305 @@ def test_ingest_score_nonstandard_series_requires_operator_confirmation(
         ("2024-05-31", 0.04),
     ]
     bundle = _write_score_bundle(tmp_path, name="bundle-gap", rows=rows)
-    run = _run_score(bundle, tmp_path / "out-gap")
+    first_out = tmp_path / "out-gap"
+    run = _run_score(bundle, first_out)
     assert run["performance"]["status"] == "available"
     assert run["final_score"] is None
     assert run["explainability"]["status"] == "unavailable"
     assert run["explainability"]["reason"] == "operator_confirmation_required"
     assert any(w["code"] == "scoring:unavailable" for w in run["warnings"])
+
+    queue_items = load_validation_queue(first_out / "validation-queue.json")
+    assert len(queue_items) == 1
+    item = queue_items[0]
+    assert item.state == "pending_triage"
+    assert item.owner_id is None and item.owner_role is None
+    assert item.package_id == run["inputs"]["package_id"]
+    assert item.escalation_reason == "operator_confirmation_required"
+    assert item.item_id == queue_replay_key(item.package_id, "operator_confirmation_required")
+    assert item.details is not None
+    assert item.details["tag"] == "backfilled"
+    assert item.details["rationale"]
+    assert "missing_months:1" in item.details["evidence"]
+    evidence_hash = item.details["evidence_hash"]
+    assert isinstance(evidence_hash, str) and evidence_hash.startswith("sha256:")
+
+    confirmation_path = _write_operator_confirmation(
+        tmp_path / "operator-confirmation.json",
+        package_id=item.package_id,
+        evidence_hash=evidence_hash,
+        reviewer="analyst_001",
+        decided_at="2026-03-04T12:00:00Z",
+        note="Verified missing Feb 2024 month with manager.",
+    )
+    second_out = tmp_path / "out-confirmed"
+    assert (
+        main(
+            [
+                str(bundle),
+                "--out",
+                str(second_out),
+                "--operator-confirmation",
+                str(confirmation_path),
+            ]
+        )
+        == 0
+    )
+    confirmed_run = json.loads((second_out / "run.json").read_text(encoding="utf-8"))
+    assert isinstance(confirmed_run["final_score"], float)
+    assert confirmed_run["explainability"]["overall_score"] == pytest.approx(
+        confirmed_run["final_score"]
+    )
+    assert confirmed_run["explainability"]["operator_confirmation"] == {
+        "reviewer": "analyst_001",
+        "decided_at": "2026-03-04T12:00:00Z",
+        "evidence_hash": evidence_hash,
+        "source_path": str(confirmation_path),
+        "note": "Verified missing Feb 2024 month with manager.",
+    }
+    explainability_artifact = json.loads(
+        (second_out / "explainability.json").read_text(encoding="utf-8")
+    )
+    assert explainability_artifact == confirmed_run["explainability"]
+    assert not any(w["code"] == "scoring:unavailable" for w in confirmed_run["warnings"])
+    assert load_validation_queue(second_out / "validation-queue.json") == ()
+
+
+def test_ingest_operator_confirmation_keeps_document_scoped_queue_items(tmp_path: Path) -> None:
+    """#1125 + #1126: the package-scoped confirmation item joins, never replaces, document items."""
+    from inv_man_intake.workflow_validation import load_validation_queue, queue_replay_key
+
+    rows = [
+        ("2024-01-31", 0.12),
+        ("2024-03-31", 0.03),
+        ("2024-04-30", -0.02),
+        ("2024-05-31", 0.04),
+    ]
+    bundle_path = _write_score_bundle(tmp_path, name="bundle-gap-notes", rows=rows)
+    payload = json.loads(bundle_path.read_text())
+    (bundle_path.parent / "call_notes.txt").write_bytes(b"call notes")
+    payload["files"].append(
+        {"file_name": "call_notes.txt", "role": "supporting_material", "source_ref": "email:x"}
+    )
+    bundle_path.write_text(json.dumps(payload))
+
+    output = tmp_path / "out"
+    run = _run_score(bundle_path, output)
+    assert run["explainability"]["reason"] == "operator_confirmation_required"
+
+    queue_items = load_validation_queue(output / "validation-queue.json")
+    notes = next(row for row in run["documents"] if row["file_name"] == "call_notes.txt")
+    package_id = run["inputs"]["package_id"]
+    assert [(item.escalation_reason, item.document_id) for item in queue_items] == [
+        ("operator_confirmation_required", None),
+        ("unsupported_secondary", notes["document_id"]),
+    ]
+    assert queue_items[0].item_id == queue_replay_key(package_id, "operator_confirmation_required")
+    assert notes["disposition"]["queue_item_id"] == queue_items[1].item_id
+
+
+@pytest.mark.parametrize(
+    ("mutation", "expected_rejection"),
+    [
+        ("wrong_package_id", "package_id_mismatch"),
+        ("missing_reviewer", "missing_reviewer"),
+        ("blank_reviewer", "missing_reviewer"),
+        ("wrong_decision", "invalid_decision"),
+        ("wrong_schema_version", "unsupported_schema_version"),
+        ("naive_decided_at", "invalid_decided_at"),
+        ("different_workbook_hash", "evidence_hash_mismatch"),
+        ("unexpected_field", "unexpected_fields"),
+        ("malformed_json", "invalid_json"),
+    ],
+)
+def test_ingest_score_operator_confirmation_rejects_invalid_or_mismatched(
+    tmp_path: Path,
+    mutation: str,
+    expected_rejection: str,
+) -> None:
+    from inv_man_intake.workflow_validation import load_validation_queue
+
+    rows = [
+        ("2024-01-31", 0.12),
+        ("2024-03-31", 0.03),
+        ("2024-04-30", -0.02),
+        ("2024-05-31", 0.04),
+    ]
+    bundle = _write_score_bundle(tmp_path, name="bundle-gap", rows=rows)
+    first_out = tmp_path / "out-first"
+    _run_score(bundle, first_out)
+    first_item = load_validation_queue(first_out / "validation-queue.json")[0]
+    assert first_item.details is not None
+    evidence_hash = str(first_item.details["evidence_hash"])
+
+    other_rows = [
+        ("2024-01-31", 0.09),
+        ("2024-03-31", 0.01),
+        ("2024-04-30", -0.01),
+        ("2024-05-31", 0.02),
+    ]
+    other_bundle = _write_score_bundle(tmp_path, name="bundle-other", rows=other_rows)
+    other_out = tmp_path / "out-other"
+    _run_score(other_bundle, other_out)
+    other_item = load_validation_queue(other_out / "validation-queue.json")[0]
+    assert other_item.details is not None
+    other_hash = str(other_item.details["evidence_hash"])
+    assert other_hash != evidence_hash
+
+    confirmation_path = tmp_path / f"confirmation-{mutation}.json"
+    if mutation == "malformed_json":
+        confirmation_path.write_text("{not-json", encoding="utf-8")
+    elif mutation == "unexpected_field":
+        _write_operator_confirmation(
+            confirmation_path,
+            package_id=first_item.package_id,
+            evidence_hash=evidence_hash,
+        )
+        payload = json.loads(confirmation_path.read_text(encoding="utf-8"))
+        payload["extra"] = "unexpected"
+        confirmation_path.write_text(json.dumps(payload), encoding="utf-8")
+    else:
+        package_id = "pkg_wrong_999" if mutation == "wrong_package_id" else first_item.package_id
+        reviewer: str | None = "analyst_001"
+        if mutation == "missing_reviewer":
+            reviewer = None
+        elif mutation == "blank_reviewer":
+            reviewer = "   "
+        decision = "reject" if mutation == "wrong_decision" else "confirm"
+        schema_version = (
+            "operator-confirmation/v999"
+            if mutation == "wrong_schema_version"
+            else "operator-confirmation/v1"
+        )
+        decided_at = (
+            "2026-03-04T12:00:00" if mutation == "naive_decided_at" else "2026-03-04T12:00:00Z"
+        )
+        confirmed_hash = other_hash if mutation == "different_workbook_hash" else evidence_hash
+        _write_operator_confirmation(
+            confirmation_path,
+            package_id=package_id,
+            evidence_hash=confirmed_hash,
+            reviewer=reviewer,
+            decision=decision,
+            schema_version=schema_version,
+            decided_at=decided_at,
+        )
+
+    rejected_out = tmp_path / f"out-{mutation}"
+    assert (
+        main(
+            [
+                str(bundle),
+                "--out",
+                str(rejected_out),
+                "--operator-confirmation",
+                str(confirmation_path),
+            ]
+        )
+        == 0
+    )
+    run = json.loads((rejected_out / "run.json").read_text(encoding="utf-8"))
+    assert run["final_score"] is None
+    assert run["explainability"]["status"] == "unavailable"
+    assert run["explainability"]["reason"] == "operator_confirmation_required"
+    assert "operator_confirmation" not in run["explainability"]
+    warning_codes = {w["code"] for w in run["warnings"]}
+    assert "scoring:unavailable" in warning_codes
+    assert f"operator_confirmation:rejected:{expected_rejection}" in warning_codes
+    queue_items = load_validation_queue(rejected_out / "validation-queue.json")
+    assert len(queue_items) == 1
+    assert queue_items[0].escalation_reason == "operator_confirmation_required"
+
+
+def test_ingest_score_operator_confirmation_rejected_after_workbook_return_change(
+    tmp_path: Path,
+) -> None:
+    from inv_man_intake.workflow_validation import load_validation_queue
+
+    rows = [
+        ("2024-01-31", 0.12),
+        ("2024-03-31", 0.03),
+        ("2024-04-30", -0.02),
+        ("2024-05-31", 0.04),
+    ]
+    bundle = _write_score_bundle(tmp_path, name="bundle-stale", rows=rows)
+    first_out = tmp_path / "out-1"
+    _run_score(bundle, first_out)
+    first_item = load_validation_queue(first_out / "validation-queue.json")[0]
+    assert first_item.details is not None
+    original_hash = str(first_item.details["evidence_hash"])
+
+    confirmation_path = _write_operator_confirmation(
+        tmp_path / "confirmation.json",
+        package_id=first_item.package_id,
+        evidence_hash=original_hash,
+    )
+    confirmed_out = tmp_path / "out-2"
+    assert (
+        main(
+            [
+                str(bundle),
+                "--out",
+                str(confirmed_out),
+                "--operator-confirmation",
+                str(confirmation_path),
+            ]
+        )
+        == 0
+    )
+    confirmed_run = json.loads((confirmed_out / "run.json").read_text(encoding="utf-8"))
+    assert isinstance(confirmed_run["final_score"], float)
+
+    # Mutate a single workbook return: the earlier confirmation is now stale.
+    updated_rows = list(rows)
+    updated_rows[0] = ("2024-01-31", 0.15)
+    _write_performance_workbook(bundle.parent / "summit_arc_track_record.xlsx", updated_rows)
+
+    stale_out = tmp_path / "out-3"
+    assert (
+        main(
+            [
+                str(bundle),
+                "--out",
+                str(stale_out),
+                "--operator-confirmation",
+                str(confirmation_path),
+            ]
+        )
+        == 0
+    )
+    stale_run = json.loads((stale_out / "run.json").read_text(encoding="utf-8"))
+    assert stale_run["final_score"] is None
+    assert stale_run["explainability"]["status"] == "unavailable"
+    assert stale_run["explainability"]["reason"] == "operator_confirmation_required"
+    assert "operator_confirmation" not in stale_run["explainability"]
+    assert any(
+        w["code"] == "operator_confirmation:rejected:evidence_hash_mismatch"
+        for w in stale_run["warnings"]
+    )
+    stale_items = load_validation_queue(stale_out / "validation-queue.json")
+    assert len(stale_items) == 1
+    assert stale_items[0].details is not None
+    assert stale_items[0].details["evidence_hash"] != original_hash
+
+
+def test_ingest_score_operator_confirmation_missing_file_fails_cleanly(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bundle = _write_score_bundle(tmp_path, name="bundle-missing-conf")
+    missing_path = tmp_path / "does-not-exist.json"
+    exit_code = main(
+        [
+            str(bundle),
+            "--out",
+            str(tmp_path / "out-missing-conf"),
+            "--operator-confirmation",
+            str(missing_path),
+        ]
+    )
+    assert exit_code == 1
+    assert "operator confirmation not found" in capsys.readouterr().err
 
 
 def test_ingest_score_deliberate_break_constants_would_fail(tmp_path: Path) -> None:

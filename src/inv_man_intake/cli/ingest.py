@@ -40,6 +40,15 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="Threshold YAML config path (default: repo-bundled config/extraction_thresholds.yaml).",
     )
+    parser.add_argument(
+        "--operator-confirmation",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Operator confirmation JSON path to unlock scoring for a non-standard "
+            "performance series."
+        ),
+    )
     return parser
 
 
@@ -52,6 +61,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     bundle_path = Path(args.bundle)
     output_dir = Path(args.out)
     threshold_config_path = Path(args.threshold_config) if args.threshold_config else None
+    operator_confirmation_path = (
+        Path(args.operator_confirmation) if args.operator_confirmation else None
+    )
 
     if not bundle_path.is_file():
         print(f"error: intake bundle not found: {bundle_path}", file=sys.stderr)
@@ -62,6 +74,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             bundle_path,
             output_dir=output_dir,
             threshold_config_path=threshold_config_path,
+            operator_confirmation_path=operator_confirmation_path,
         )
     except (ValueError, KeyError, json.JSONDecodeError, OSError) as exc:
         print(f"error: intake run failed: {exc}", file=sys.stderr)

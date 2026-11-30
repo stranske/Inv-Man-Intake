@@ -29,9 +29,80 @@ python -m inv_man_intake.cli.ingest "$BUNDLE" --out ./.run-out
 
 - `bundle` (positional): path to the intake bundle JSON file.
 - `--out` (required): output directory. Created if missing.
+- `--threshold-config PATH` (optional): threshold YAML config path (defaults to `config/extraction_thresholds.yaml`).
+- `--operator-confirmation PATH` (optional): path to an `operator-confirmation/v1` JSON decision file used to unlock scoring for a non-standard performance series.
 
 Exit codes: `0` on success, `2` if the bundle file does not exist, `1` if the
-bundle is structurally invalid or registration is rejected.
+bundle is structurally invalid, registration is rejected, or a supplied
+`--operator-confirmation` file path cannot be read.
+
+## Operator confirmation for non-standard series (two-run workflow)
+
+When a submitted performance workbook is characterized as non-standard (for
+example, `backfilled` due to missing months, `pro_forma`, `blended`,
+`gross_net_ambiguous`, `currency_noted`, or `composite`), the scoring gate stays
+closed until an operator explicitly confirms the series:
+
+1. **First run (gate closed, queue item emitted):**
+
+   ```bash
+   inv-man-ingest "$BUNDLE" --out ./.run-out-1
+   ```
+
+   - `run.json` records `"final_score": null`,
+     `"explainability": {"status": "unavailable", "overall_score": null, "reason": "operator_confirmation_required"}`,
+     and a `scoring:unavailable` warning.
+   - `validation-queue.json` contains a `pending_triage` item with
+     `escalation_reason: "operator_confirmation_required"` and `details`
+     carrying the characterization `tag`, `rationale`, `confidence`, `evidence`,
+     `workbook_source`, and deterministic series `evidence_hash` (`sha256:...`).
+
+2. **Record the operator decision (`operator-confirmation/v1`):**
+
+   Create a JSON confirmation file referencing the exact `package_id` and
+   `details.evidence_hash` from `validation-queue.json`:
+
+   ```json
+   {
+     "schema_version": "operator-confirmation/v1",
+     "package_id": "pkg_pdf_mixed_001",
+     "decision": "confirm",
+     "reviewer": "analyst_001",
+     "decided_at": "2026-03-04T12:00:00Z",
+     "evidence_hash": "sha256:<64-hex-digest-from-validation-queue>",
+     "note": "Optional review rationale."
+   }
+   ```
+
+   Required fields: `schema_version` (`"operator-confirmation/v1"`),
+   `package_id` (exact match to the bundle), `decision` (`"confirm"`),
+   `reviewer` (non-empty string), `decided_at` (timezone-aware ISO-8601
+   timestamp), and `evidence_hash` (`sha256:<64-hex>` matching the normalized
+   monthly series and document source names). `note` is optional (`string` or
+   `null`). Unknown fields are rejected.
+
+3. **Second run (gate unlocked, score computed):**
+
+   ```bash
+   inv-man-ingest "$BUNDLE" --out ./.run-out-2 --operator-confirmation ./operator-confirmation.json
+   ```
+
+   - Use a fresh `--out` directory if the previous queue file has saved review
+     progress.
+   - The pipeline validates the confirmation before characterization and unlocks
+     scoring via `require_operator_confirmation` only on an exact match.
+   - On a match, `run.json` produces a numeric `final_score`, clears the
+     `operator_confirmation_required` queue item, and records
+     `explainability.operator_confirmation` (`reviewer`, `decided_at`,
+     `evidence_hash`, `source_path`, and optional `note`) in both `run.json` and
+     `explainability.json`.
+   - On any mismatch or stale evidence (wrong `package_id`, missing/blank
+     `reviewer`, non-`confirm` `decision`, unsupported `schema_version`,
+     malformed JSON, or changed workbook returns producing a new
+     `evidence_hash`), the confirmation is rejected: `final_score` stays `null`,
+     `explainability.reason` remains `"operator_confirmation_required"`, the
+     pending queue item is written with the current `evidence_hash`, and
+     `warnings` records `operator_confirmation:rejected:<reason>`.
 
 ## Output directory layout
 
