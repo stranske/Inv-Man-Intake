@@ -157,6 +157,8 @@ def run_pipeline(
     output_dir: Path,
     threshold_config_path: Path | None = None,
     operator_confirmation_path: Path | None = None,
+    registry_db: Path | None = None,
+    document_store_root: Path | None = None,
 ) -> RunResult:
     """Run the intake pipeline for ``bundle_path`` and write artifacts to ``output_dir``.
 
@@ -164,6 +166,12 @@ def run_pipeline(
     extracted field, and the four named artifact files into ``output_dir``
     (created if missing). Reusing an output directory with saved queue review
     progress is rejected before any artifacts are changed; use a new directory.
+
+    ``registry_db`` and ``document_store_root`` select durable mode and must be
+    given together: the run registers documents in that on-disk SQLite registry
+    and filesystem document store, and writes every extracted field to its
+    ``extracted_fields`` table, so document versions and field provenance
+    accumulate across runs. Without them the run uses an in-memory registry.
 
     Raises:
         ValueError: The bundle is malformed, declares no usable ``package_id``,
@@ -187,6 +195,9 @@ def run_pipeline(
             "output directory contains saved queue review progress; use a new --out directory"
         )
 
+    if (registry_db is None) != (document_store_root is None):
+        raise ValueError("registry_db and document_store_root must be supplied together")
+
     threshold_config = load_threshold_config(threshold_config_path or DEFAULT_THRESHOLD_CONFIG_PATH)
     artifacts = _run_pipeline_core(
         fixture_root=bundle_path.parent,
@@ -196,9 +207,15 @@ def run_pipeline(
         content_root=bundle_path.parent,
         allow_remote_tracing=False,
         operator_confirmation_path=operator_confirmation_path,
+        registry_db=registry_db,
+        document_store_root=document_store_root,
     )
-    result = _build_run_result(artifacts)
-    _write_run_artifacts(result=result, artifacts=artifacts, output_dir=output_dir)
+    try:
+        result = _build_run_result(artifacts)
+        _write_run_artifacts(result=result, artifacts=artifacts, output_dir=output_dir)
+    finally:
+        if artifacts.registry_connection is not None:
+            artifacts.registry_connection.close()
     return result
 
 

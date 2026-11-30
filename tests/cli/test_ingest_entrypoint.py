@@ -346,15 +346,15 @@ _SMOKE_MODE_MARKERS = (
 # One entry per conditional, including repeated predicates in the same function.
 # Boundary IDs tie both statement and expression branches to the audit table.
 _AUDITED_SMOKE_BRANCHES = (
-    ("_run_pipeline_core", "IfExp", "smoke_mode", "B02"),
-    ("_run_pipeline_core", "If", "expected_document_ids is None", "B03"),
-    ("_run_pipeline_core", "IfExp", "smoke_mode", "B05"),
-    ("_run_pipeline_core", "If", "smoke_mode", "B05"),
-    ("_run_pipeline_core", "IfExp", "smoke_mode", "B07"),
-    ("_run_pipeline_core", "If", "smoke_mode", "B10"),
-    ("_run_pipeline_core", "If", "not smoke_mode", "B08"),
-    ("_run_pipeline_core", "If", "smoke_mode", "B09"),
-    ("_run_pipeline_core", "IfExp", "smoke_mode", "B10"),
+    ("_run_pipeline_stages", "IfExp", "smoke_mode", "B02"),
+    ("_run_pipeline_stages", "If", "expected_document_ids is None", "B03"),
+    ("_run_pipeline_stages", "IfExp", "smoke_mode", "B05"),
+    ("_run_pipeline_stages", "If", "smoke_mode", "B05"),
+    ("_run_pipeline_stages", "IfExp", "smoke_mode", "B07"),
+    ("_run_pipeline_stages", "If", "smoke_mode", "B10"),
+    ("_run_pipeline_stages", "If", "not smoke_mode", "B08"),
+    ("_run_pipeline_stages", "If", "smoke_mode", "B09"),
+    ("_run_pipeline_stages", "IfExp", "smoke_mode", "B10"),
     ("_pipeline_document_bytes", "If", "smoke_mode", "B04"),
     ("_resolve_performance_series", "If", "smoke_mode", "B06"),
     ("_run_extraction_smoke", "If", "smoke_mode", "B15"),
@@ -2862,3 +2862,206 @@ def test_ingest_multi_primary_unreadable_second_primary_disposition(tmp_path: Pa
     assert [item.escalation_reason for item in items] == ["incomplete-extraction"]
     assert items[0].details["escalation_route"] == "ops_review"
     assert unreadable["queue_item_id"] == items[0].item_id
+
+
+def _durable_args(tmp_path: Path) -> list[str]:
+    return [
+        "--registry-db",
+        str(tmp_path / "registry" / "reg.sqlite"),
+        "--document-store",
+        str(tmp_path / "document-store"),
+    ]
+
+
+def test_ingest_durable_registry_accumulates_document_versions(tmp_path: Path) -> None:
+    """#1127: a later deck for the same fund becomes a second version, not version 1 again."""
+    import sqlite3
+
+    from inv_man_intake.data.repository import CoreRepository
+
+    march = _write_score_bundle(tmp_path, name="march")
+    april = _write_score_bundle(tmp_path, name="april", pdf_replacements=((b"credit", b"quant"),))
+    payload = json.loads(april.read_text(encoding="utf-8"))
+    payload["package_id"] = f"{payload['package_id']}_april"
+    payload["metadata"]["received_at"] = "2026-04-06T09:00:00Z"
+    april.write_text(json.dumps(payload), encoding="utf-8")
+
+    for bundle_path, out in ((march, "out-march"), (april, "out-april")):
+        assert main([str(bundle_path), "--out", str(tmp_path / out), *_durable_args(tmp_path)]) == 0
+    fund_ids = {
+        json.loads((tmp_path / out / "metadata.json").read_text(encoding="utf-8"))["fund_id"]
+        for out in ("out-march", "out-april")
+    }
+    assert len(fund_ids) == 1
+
+    durable_run = json.loads((tmp_path / "out-march" / "run.json").read_text(encoding="utf-8"))
+    in_memory_run = _run_score(march, tmp_path / "out-in-memory")
+    assert set(durable_run) == set(in_memory_run)
+
+    connection = sqlite3.connect(tmp_path / "registry" / "reg.sqlite")
+    try:
+        versions = CoreRepository(connection).list_document_versions(
+            fund_ids.pop(), "summit_arc_investment_update.pdf"
+        )
+    finally:
+        connection.close()
+    assert len(versions) == 2
+    assert [version.version_date for version in versions] == ["2026-03-04", "2026-04-06"]
+    assert versions[0].file_hash != versions[1].file_hash
+
+
+def test_ingest_durable_registry_writes_field_provenance(tmp_path: Path) -> None:
+    """#1127: every run.json field is persisted and corrections append without overwriting."""
+    import sqlite3
+
+    from inv_man_intake.data.repository import FieldProvenanceRepository
+
+    bundle_path = _write_score_bundle(tmp_path, name="bundle")
+    output_dir = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output_dir), *_durable_args(tmp_path)]) == 0
+    run = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
+    assert run["fields"]
+
+    connection = sqlite3.connect(tmp_path / "registry" / "reg.sqlite")
+    try:
+        rows = {
+            (row[0], row[1]): row[2:]
+            for row in connection.execute(
+                "SELECT document_id, field_key, field_id, value, confidence, source_page "
+                "FROM extracted_fields"
+            )
+        }
+        assert len(rows) == len(run["fields"])
+        for field in run["fields"]:
+            field_id, value, confidence, source_page = rows[(field["source_doc_id"], field["key"])]
+            assert value == field["value"]
+            assert confidence == field["confidence"]
+            assert source_page == field["source_page"]
+
+        field_id, original_value, *_ = rows[
+            (run["fields"][0]["source_doc_id"], run["fields"][0]["key"])
+        ]
+        provenance = FieldProvenanceRepository(connection)
+        provenance.append_correction(
+            field_id,
+            corrected_value="analyst-corrected",
+            corrected_at="2026-04-01T12:00:00Z",
+            reason="analyst review",
+            corrected_by="analyst_001",
+        )
+        assert provenance.get_latest_value(field_id) == "analyst-corrected"
+        stored = connection.execute(
+            "SELECT value FROM extracted_fields WHERE field_id = ?", (field_id,)
+        ).fetchone()
+        assert stored == (original_value,)
+    finally:
+        connection.close()
+
+    # Re-ingesting the same bundle into the same durable pair keeps the original
+    # rows and the correction history instead of overwriting them.
+    assert (
+        main([str(bundle_path), "--out", str(tmp_path / "out-again"), *_durable_args(tmp_path)])
+        == 0
+    )
+    connection = sqlite3.connect(tmp_path / "registry" / "reg.sqlite")
+    try:
+        assert connection.execute("SELECT COUNT(*) FROM extracted_fields").fetchone() == (
+            len(rows),
+        )
+        assert connection.execute(
+            "SELECT value FROM extracted_fields WHERE field_id = ?", (field_id,)
+        ).fetchone() == (original_value,)
+        assert connection.execute(
+            "SELECT corrected_value FROM field_corrections WHERE field_id = ?", (field_id,)
+        ).fetchall() == [("analyst-corrected",)]
+        assert (
+            FieldProvenanceRepository(connection).get_latest_value(field_id) == "analyst-corrected"
+        )
+    finally:
+        connection.close()
+
+
+def test_ingest_durable_registry_persists_every_primary_fields(tmp_path: Path) -> None:
+    """#1127: durable mode writes extracted_fields for every primary, not only the anchor."""
+    import sqlite3
+
+    bundle_path = _write_multi_primary_bundle(tmp_path)
+    output_dir = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output_dir), *_durable_args(tmp_path)]) == 0
+    ids = _ids_by_file_name(json.loads((output_dir / "run.json").read_text(encoding="utf-8")))
+    pdf_id, deck_id = ids["summit_arc_investment_update.pdf"], ids[_DECK_NAME]
+
+    registry_db = tmp_path / "registry" / "reg.sqlite"
+    connection = sqlite3.connect(registry_db)
+    try:
+        document_ids = {
+            row[0]
+            for row in connection.execute("SELECT DISTINCT document_id FROM extracted_fields")
+        }
+        row_count = connection.execute("SELECT COUNT(*) FROM extracted_fields").fetchone()
+    finally:
+        connection.close()
+    assert {pdf_id, deck_id} <= document_ids
+
+    assert (
+        main([str(bundle_path), "--out", str(tmp_path / "out-again"), *_durable_args(tmp_path)])
+        == 0
+    )
+    connection = sqlite3.connect(registry_db)
+    try:
+        assert connection.execute("SELECT COUNT(*) FROM extracted_fields").fetchone() == row_count
+    finally:
+        connection.close()
+
+
+def test_ingest_durable_registry_db_directory_returns_ingest_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#1127: a --registry-db that names a directory is a normal ingest error, not a traceback."""
+
+    bundle_path = _write_score_bundle(tmp_path, name="bundle")
+    (tmp_path / "registry" / "reg.sqlite").mkdir(parents=True)
+
+    assert main([str(bundle_path), "--out", str(tmp_path / "out"), *_durable_args(tmp_path)]) == 1
+    assert "error: intake run failed:" in capsys.readouterr().err
+
+
+def test_ingest_durable_document_store_failure_closes_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1127: a document store root that cannot be created still closes the registry."""
+    import sqlite3
+
+    from inv_man_intake import v1_smoke
+
+    opened: list[sqlite3.Connection] = []
+    real_open = v1_smoke._open_durable_registry
+
+    def _recording_open(registry_db: Path) -> sqlite3.Connection:
+        connection = real_open(registry_db)
+        opened.append(connection)
+        return connection
+
+    monkeypatch.setattr(v1_smoke, "_open_durable_registry", _recording_open)
+    bundle_path = _write_score_bundle(tmp_path, name="bundle")
+    (tmp_path / "document-store").write_text("not a directory", encoding="utf-8")
+
+    assert main([str(bundle_path), "--out", str(tmp_path / "out"), *_durable_args(tmp_path)]) == 1
+    assert len(opened) == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        opened[0].execute("SELECT 1")
+
+
+@pytest.mark.parametrize(
+    ("given", "missing"),
+    [("--registry-db", "--document-store"), ("--document-store", "--registry-db")],
+)
+def test_ingest_durable_options_must_be_given_together(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], given: str, missing: str
+) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        main(["bundle.json", "--out", str(tmp_path / "out"), given, str(tmp_path / "reg")])
+
+    assert excinfo.value.code != 0
+    assert missing in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
