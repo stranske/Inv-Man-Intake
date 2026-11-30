@@ -6,6 +6,7 @@ writes ``run.json`` plus the named artifact files to an output directory.
 Invocation forms (both supported):
 
     inv-man-ingest <bundle.json> --out <output_dir>
+    inv-man-ingest <bundle.json> --out <output_dir> --registry-db <reg.sqlite> --document-store <dir>
     python -m inv_man_intake.cli.ingest <bundle.json> --out <output_dir>
 """
 
@@ -49,6 +50,24 @@ def _build_parser() -> argparse.ArgumentParser:
             "performance series."
         ),
     )
+    parser.add_argument(
+        "--registry-db",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Durable mode: on-disk SQLite registry that keeps document versions and "
+            "extracted-field provenance across runs. Requires --document-store."
+        ),
+    )
+    parser.add_argument(
+        "--document-store",
+        default=None,
+        metavar="DIR",
+        help=(
+            "Durable mode: filesystem document store root for submitted document bytes. "
+            "Requires --registry-db."
+        ),
+    )
     return parser
 
 
@@ -57,6 +76,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if (args.registry_db is None) != (args.document_store is None):
+        missing = "--document-store" if args.document_store is None else "--registry-db"
+        given = "--registry-db" if args.document_store is None else "--document-store"
+        parser.error(f"{given} requires {missing}")
 
     bundle_path = Path(args.bundle)
     output_dir = Path(args.out)
@@ -75,6 +99,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             output_dir=output_dir,
             threshold_config_path=threshold_config_path,
             operator_confirmation_path=operator_confirmation_path,
+            registry_db=Path(args.registry_db) if args.registry_db else None,
+            document_store_root=Path(args.document_store) if args.document_store else None,
         )
     except (ValueError, KeyError, json.JSONDecodeError, OSError) as exc:
         print(f"error: intake run failed: {exc}", file=sys.stderr)

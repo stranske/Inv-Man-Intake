@@ -11,16 +11,19 @@ import os
 import re
 import sqlite3
 import zipfile
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 from xml.etree.ElementTree import ParseError
 
 from inv_man_intake.contracts.intake_contract import PRIMARY_EXTENSIONS
+from inv_man_intake.data.migrations.core_schema import apply_core_schema
+from inv_man_intake.data.migrations.provenance_history import apply_provenance_history_schema
 from inv_man_intake.data.models import Document
-from inv_man_intake.data.repository import CoreRepository
+from inv_man_intake.data.provenance import ExtractedFieldRecord
+from inv_man_intake.data.repository import CoreRepository, FieldProvenanceRepository
 from inv_man_intake.extraction.confidence import (
     ThresholdConfig,
     attach_threshold_summary,
@@ -95,7 +98,11 @@ from inv_man_intake.scoring.weights import (
     normalize_asset_class,
     weights_for_registry,
 )
-from inv_man_intake.storage.document_store import InMemoryDocumentStore
+from inv_man_intake.storage.document_store import (
+    DocumentStore,
+    FilesystemDocumentStore,
+    InMemoryDocumentStore,
+)
 from inv_man_intake.workflow_validation import (
     ValidationQueueItem,
     create_queue_item,
@@ -166,7 +173,7 @@ class _OperatorConfirmationCheck:
 class V1SmokeArtifacts:
     service: IngestionService
     core_repository: CoreRepository
-    document_store: InMemoryDocumentStore
+    document_store: DocumentStore
     registration: object
     record: object
     sink: InMemoryTraceSink
@@ -192,6 +199,7 @@ class V1SmokeArtifacts:
     reconciliation: dict[str, Any] | None = None
     operator_confirmation: OperatorConfirmationRecord | None = None
     operator_confirmation_rejection: str | None = None
+    registry_connection: sqlite3.Connection | None = None
 
 
 @dataclass(frozen=True)
@@ -281,8 +289,121 @@ def _run_pipeline_core(
     content_root: Path | None = None,
     allow_remote_tracing: bool = False,
     operator_confirmation_path: Path | None = None,
+    registry_db: Path | None = None,
+    document_store_root: Path | None = None,
 ) -> V1SmokeArtifacts:
     """Execute the deterministic intake-to-scoring pipeline once.
+
+    Without ``registry_db``/``document_store_root`` the run uses a throwaway
+    in-memory registry and document store. When both are supplied (durable
+    mode) the run opens the on-disk SQLite registry, applies the core and
+    provenance migrations, stores document bytes under ``document_store_root``
+    and writes every extracted field to ``extracted_fields``. The durable
+    connection is returned as ``registry_connection``; the caller closes it
+    once it has finished reading the registry. It is closed here if the run
+    fails.
+    """
+
+    if (registry_db is None) != (document_store_root is None):
+        raise ValueError("registry_db and document_store_root must be supplied together")
+    registry_connection: sqlite3.Connection | None = None
+    document_store: DocumentStore
+    field_provenance: FieldProvenanceRepository | None = None
+    if registry_db is None or document_store_root is None:
+        core_repository = CoreRepository(sqlite3.connect(":memory:"))
+        document_store = InMemoryDocumentStore()
+    else:
+        registry_connection = _open_durable_registry(registry_db)
+        core_repository = CoreRepository(registry_connection)
+        document_store = FilesystemDocumentStore(document_store_root)
+        field_provenance = FieldProvenanceRepository(registry_connection)
+    try:
+        artifacts = _run_pipeline_stages(
+            fixture_root=fixture_root,
+            intake_bundle_file=intake_bundle_file,
+            package_id=package_id,
+            expected_document_ids=expected_document_ids,
+            threshold_config=threshold_config,
+            content_root=content_root,
+            allow_remote_tracing=allow_remote_tracing,
+            operator_confirmation_path=operator_confirmation_path,
+            core_repository=core_repository,
+            document_store=document_store,
+            field_provenance=field_provenance,
+        )
+    except BaseException:
+        if registry_connection is not None:
+            registry_connection.close()
+        raise
+    return replace(artifacts, registry_connection=registry_connection)
+
+
+def _open_durable_registry(registry_db: Path) -> sqlite3.Connection:
+    """Open an on-disk registry and apply the core and provenance migrations idempotently."""
+
+    registry_db.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(registry_db)
+    try:
+        apply_core_schema(connection)
+        apply_provenance_history_schema(connection)
+    except BaseException:
+        connection.close()
+        raise
+    return connection
+
+
+def _persist_extracted_fields(
+    *,
+    field_provenance: FieldProvenanceRepository,
+    core_repository: CoreRepository,
+    extraction: ExtractedDocumentResult,
+) -> None:
+    """Write one ``extracted_fields`` row per extracted field, keyed by registered document.
+
+    Rows are append-only: re-ingesting an identical document keeps the original
+    rows (and their correction history) instead of overwriting them.
+    """
+
+    extracted_at = datetime.now(UTC).isoformat()
+    existing_keys: dict[str, set[str]] = {}
+    for field in extraction.fields:
+        document_id = field.source_doc_id
+        if document_id not in existing_keys:
+            existing_keys[document_id] = {
+                row[0] for row in core_repository.list_provenance_rows(document_id)
+            }
+        if field.key in existing_keys[document_id]:
+            continue
+        field_provenance.insert_extracted_field(
+            ExtractedFieldRecord(
+                field_id=f"{document_id}:{field.key}",
+                document_id=document_id,
+                field_key=field.key,
+                value=field.value if isinstance(field.value, str) else json.dumps(field.value),
+                confidence=field.confidence,
+                source_page=field.source_page,
+                source_snippet=field.snippet,
+                extracted_at=extracted_at,
+            )
+        )
+        existing_keys[document_id].add(field.key)
+
+
+def _run_pipeline_stages(
+    *,
+    fixture_root: Path,
+    intake_bundle_file: str,
+    package_id: str,
+    expected_document_ids: tuple[str, ...] | None,
+    threshold_config: ThresholdConfig | None,
+    content_root: Path | None,
+    allow_remote_tracing: bool,
+    operator_confirmation_path: Path | None,
+    core_repository: CoreRepository,
+    document_store: DocumentStore,
+    field_provenance: FieldProvenanceRepository | None,
+) -> V1SmokeArtifacts:
+    """Run every pipeline stage against the supplied registry and document store.
 
     When ``expected_document_ids`` is provided (the smoke path), the registered
     package state is asserted exactly. When it is ``None`` (the headless
@@ -314,8 +435,6 @@ def _run_pipeline_core(
     trace_context = new_trace_context(tags=trace_tags)
 
     service = IngestionService()
-    core_repository = CoreRepository(sqlite3.connect(":memory:"))
-    document_store = InMemoryDocumentStore()
     with tracer.start_span(
         name="v1_acceptance.intake_register",
         context=trace_context,
@@ -452,6 +571,12 @@ def _run_pipeline_core(
         extraction_with_thresholds = attach_threshold_summary(
             result=extraction_result,
             decision=threshold_decision,
+        )
+    if field_provenance is not None:
+        _persist_extracted_fields(
+            field_provenance=field_provenance,
+            core_repository=core_repository,
+            extraction=extraction_with_thresholds,
         )
 
     extraction_start = _start_event(sink, "extraction_orchestrator.run")
@@ -712,7 +837,9 @@ def _run_pipeline_core(
         review_queue_outcome=(
             getattr(queue_assignment, "owner_role", "none")
             if smoke_mode
-            else "pending_triage" if queue_items else "none"
+            else "pending_triage"
+            if queue_items
+            else "none"
         ),
         artifact_refs=(
             f"artifact:packages/{record.package_id}/metadata.json",
@@ -1296,7 +1423,7 @@ def _pipeline_document_bytes(
     file_name: str,
     smoke_mode: bool,
     fixture_root: Path,
-    document_store: InMemoryDocumentStore,
+    document_store: DocumentStore,
 ) -> bytes:
     if smoke_mode:
         return _fixture_bytes(fixture_root=fixture_root, file_name=file_name)
@@ -1354,7 +1481,7 @@ def _resolve_performance_series(
     record: IngestRecord | None = None,
     fund_id: str | None = None,
     content_root: Path | None = None,
-    document_store: InMemoryDocumentStore | None = None,
+    document_store: DocumentStore | None = None,
     core_repository: CoreRepository | None = None,
 ) -> tuple[PerformanceSeries | None, PerformanceSeries | None, PerformanceSeries | None]:
     if smoke_mode:

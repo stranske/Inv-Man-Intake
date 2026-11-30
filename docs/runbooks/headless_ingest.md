@@ -2,7 +2,7 @@
 
 The `inv-man-ingest` console script runs the full deterministic
 intake → extraction → thresholds → performance → queue → scoring path for a
-single intake bundle and writes one replayable `run.json` plus three named
+single intake bundle and writes one replayable `run.json` plus four named
 artifact files to an operator-supplied output directory. It is the production,
 orchestrator-callable counterpart to the `run_v1_smoke_pipeline` test helper;
 both delegate to the single core `inv_man_intake.v1_smoke._run_pipeline_core`,
@@ -31,10 +31,54 @@ python -m inv_man_intake.cli.ingest "$BUNDLE" --out ./.run-out
 - `--out` (required): output directory. Created if missing.
 - `--threshold-config PATH` (optional): threshold YAML config path (defaults to `config/extraction_thresholds.yaml`).
 - `--operator-confirmation PATH` (optional): path to an `operator-confirmation/v1` JSON decision file used to unlock scoring for a non-standard performance series.
+- `--registry-db PATH` and `--document-store DIR` (optional, always together): durable mode; see [Durable runs](#durable-runs).
 
-Exit codes: `0` on success, `2` if the bundle file does not exist, `1` if the
-bundle is structurally invalid, registration is rejected, or a supplied
+Exit codes: `0` on success, `2` if the bundle file does not exist or only one
+of `--registry-db` / `--document-store` is given, `1` if the bundle is
+structurally invalid, registration is rejected, or a supplied
 `--operator-confirmation` file path cannot be read.
+
+## Durable runs
+
+By default every run uses a throwaway in-memory registry and document store, so
+nothing survives the run: a manager's updated deck arriving next month is
+registered as version 1 again and no extracted field is kept. Pass both
+`--registry-db` and `--document-store` to keep that state on disk:
+
+```bash
+inv-man-ingest "$BUNDLE" --out ./.run-out-2026-03 \
+  --registry-db ./.registry/registry.sqlite --document-store ./.registry/documents
+```
+
+- `--registry-db PATH` opens (or creates) a local SQLite registry and applies the
+  core schema (`apply_core_schema`) and the provenance schema
+  (`apply_provenance_history_schema`) idempotently on every run.
+- `--document-store DIR` stores the submitted document bytes in a
+  `FilesystemDocumentStore` (`blobs/` and `index/` under `DIR`).
+- Giving one option without the other exits with code `2` and an error naming
+  the missing option.
+
+Reuse the same pair for every run of a fund. Then:
+
+- Each document is a row in `documents` with its `file_hash` and `version_date`
+  (the bundle's `metadata.version_date`, else the date part of `received_at`).
+  `CoreRepository.list_document_versions(fund_id, file_name)` returns every
+  version received under that file name. Use a new `package_id` (or new explicit
+  `document_id`s) for a new delivery: re-using a `document_id` with different
+  bytes is rejected as a collision.
+- Firm and fund identity resolution (#1077) runs against the stored firms and
+  funds, so a later bundle for the same fund resolves to the same `fund_id`.
+- Every field in `run.json` `fields` is written to `extracted_fields` with
+  `field_id = "<document_id>:<field key>"`, its value, confidence, source page
+  and snippet. Re-running an identical document keeps the original rows.
+- Analyst corrections are an API call, not a CLI option:
+  `FieldProvenanceRepository(connection).append_correction(field_id, ...)`
+  appends to `field_corrections`, and `get_latest_value(field_id)` returns the
+  corrected value while the original `extracted_fields` row stays unchanged
+  (see `docs/contracts/provenance_history.md`).
+
+Durable mode does not change `run.json` or any other file in `--out`. The
+registry is local SQLite only; there is no server or shared database.
 
 ## Operator confirmation for non-standard series (two-run workflow)
 
@@ -106,7 +150,7 @@ closed until an operator explicitly confirms the series:
 
 ## Output directory layout
 
-All four files are written directly into the supplied `--out` directory:
+All five files are written directly into the supplied `--out` directory:
 
 | File | Contents |
 | --- | --- |
@@ -114,6 +158,7 @@ All four files are written directly into the supplied `--out` directory:
 | `metadata.json` | Package / firm / fund IDs plus per-document metadata (file name, hash, fund, received-at, source channel) and the same `disposition` block as `run.json` `documents[*]`. |
 | `threshold-summary.json` | The `confidence.document.*` summary fields plus the threshold decision (coverage ratio, auto-pass, escalation reason, auto-accept fields). |
 | `explainability.json` | The deterministic `format_explainability_payload` output (per-component weights, contributions, rationale). |
+| `validation-queue.json` | Analyst validation queue items for this run (`pending_triage` items for each escalation reason, such as threshold escalation, performance conflict or operator confirmation required). Re-using an `--out` directory whose queue has saved review progress is rejected. |
 
 ## Per-document dispositions
 
@@ -164,7 +209,8 @@ Reconciliation across primaries:
 
 ## Data-zone constraint (privacy / LLM boundary)
 
-The deterministic core (intake, `PdfPrimaryExtractionProvider`, thresholds,
+The deterministic core (intake, `DocLineageExtractionProvider` for PDFs and
+`PptxPrimaryExtractionProvider` for decks, thresholds,
 scoring) performs **zero network/LLM egress**, so it may be run on real
 proprietary packages locally. `run.json` is a *full* per-run artifact that can
 carry extracted field values, so it is written **only** to the operator-supplied
