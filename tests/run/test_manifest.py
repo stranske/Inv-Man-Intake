@@ -24,7 +24,11 @@ def test_manifest_hashes_every_non_manifest_artifact(tmp_path: Path) -> None:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     entries = {entry["name"]: entry for entry in manifest["artifacts"]}
 
-    on_disk = {p.name for p in output_dir.iterdir() if p.name != ARTIFACT_MANIFEST}
+    on_disk = {
+        p.relative_to(output_dir).as_posix()
+        for p in output_dir.rglob("*")
+        if p.is_file() and p.relative_to(output_dir).as_posix() != ARTIFACT_MANIFEST
+    }
     assert set(entries) == on_disk, "manifest must list exactly the non-manifest files"
     assert manifest["schema_version"] == "artifact-manifest/v1"
     assert manifest["tool"] == "inv-man-ingest"

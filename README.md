@@ -8,6 +8,26 @@ inputs, and produces explainable asset-class-specific priority scores.
 The v1 design target is documented in
 [`docs/INV_MAN_INTAKE_PLAN_V1.md`](docs/INV_MAN_INTAKE_PLAN_V1.md).
 
+## Fact file
+
+Each headless `run_pipeline` run writes `facts.json` (`fact-set/v1`) and a
+byte-identical copy of the primary document under `source/<file_name>`, both
+recorded in `manifest.json`. `facts.json` carries typed `tracked-variable/v1`
+claims keyed by canonical fund `entity_ref` and primary document SHA-256
+(`document:<file_hash>`), starting with the management fee
+(`fees.management_fee_rate`).
+
+- `value`: normalized decimal fraction per year (for example, `0.0125` for a
+  stated `1.25%` fee); `as_reported_value` and `as_reported_unit` retain the
+  stated percent figure.
+- `unit`: canonical unit for the normalized `value` (`ratio_per_year` for
+  `fees.management_fee_rate`).
+- `as_of`: `YYYY-MM-DD` version date of the primary document.
+
+If a management-fee field cannot be parsed as an explicit percent rate, no fact
+is emitted (`facts` is empty) and `facts:management_fee:no_percent_unit` is
+recorded as a run warning.
+
 ## Current Capabilities
 
 - Intake contract validation for PDF, PPTX, XLSX, Word, and email-note package inputs.
