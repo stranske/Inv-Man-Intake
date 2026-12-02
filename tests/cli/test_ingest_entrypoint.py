@@ -2223,12 +2223,20 @@ def test_ingest_queue_replay_preserves_saved_review_by_requiring_new_output(
             reviewed, actor_id="explicit-owner", actor_role="analyst", to_state="completed"
         )
     write_validation_queue(queue_file, [reviewed])
-    saved_files = {path.name: path.read_bytes() for path in output.iterdir()}
+    saved_files = {
+        path.relative_to(output).as_posix(): path.read_bytes()
+        for path in output.rglob("*")
+        if path.is_file()
+    }
 
     assert main(args) == 1
     assert "queue review progress" in capsys.readouterr().err
     assert load_validation_queue(queue_file) == (reviewed,)
-    assert {path.name: path.read_bytes() for path in output.iterdir()} == saved_files
+    assert {
+        path.relative_to(output).as_posix(): path.read_bytes()
+        for path in output.rglob("*")
+        if path.is_file()
+    } == saved_files
 
     # A new run directory remains usable without discarding the previous review.
     assert main([str(bundle), "--out", str(tmp_path / "new-output"), *policy_args]) == 0
@@ -2884,6 +2892,7 @@ def test_ingest_durable_registry_accumulates_document_versions(tmp_path: Path) -
     payload = json.loads(april.read_text(encoding="utf-8"))
     payload["package_id"] = f"{payload['package_id']}_april"
     payload["metadata"]["received_at"] = "2026-04-06T09:00:00Z"
+    payload["metadata"]["version_date"] = "2026-04-06"
     april.write_text(json.dumps(payload), encoding="utf-8")
 
     for bundle_path, out in ((march, "out-march"), (april, "out-april")):
