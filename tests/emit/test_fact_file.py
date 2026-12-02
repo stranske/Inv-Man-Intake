@@ -10,7 +10,6 @@ from typing import Any
 
 import pytest
 from jsonschema import Draft202012Validator
-from referencing import Registry, Resource
 from tests.conftest import stage_headless_reference_bundle
 
 import inv_man_intake.run as run_module
@@ -27,13 +26,8 @@ _SCHEMA_DIR = Path("docs/contracts/schemas")
 def _tracked_variable_validator() -> Draft202012Validator:
     tv_schema = json.loads((_SCHEMA_DIR / "tracked-variable-v1.schema.json").read_text("utf-8"))
     ev_schema = json.loads((_SCHEMA_DIR / "evidence-object-v1.schema.json").read_text("utf-8"))
-    registry = Registry().with_resources(
-        [
-            (tv_schema["$id"], Resource.from_contents(tv_schema)),
-            (ev_schema["$id"], Resource.from_contents(ev_schema)),
-        ]
-    )
-    return Draft202012Validator(tv_schema, registry=registry)
+    tv_schema["properties"]["evidence"] = ev_schema
+    return Draft202012Validator(tv_schema)
 
 
 def test_run_writes_one_typed_fee_fact(tmp_path: Path) -> None:
@@ -211,3 +205,18 @@ def test_fact_builder_ocr_basis_and_sorting() -> None:
 
     fact_file = build_fact_file([fact_b, fact_a])
     assert [item["entity_ref"] for item in fact_file["facts"]] == ["fund:a_fund", "fund:z_fund"]
+
+
+def test_fact_as_of_uses_version_date_not_received_at(tmp_path: Path) -> None:
+    bundle_path = stage_headless_reference_bundle(tmp_path)
+    bundle_payload = json.loads(bundle_path.read_text(encoding="utf-8"))
+    bundle_payload["metadata"]["received_at"] = "2026-03-19T08:20:00Z"
+    assert bundle_payload["metadata"]["version_date"] == "2026-03-04"
+    bundle_path.write_text(json.dumps(bundle_payload, indent=2) + "\n", encoding="utf-8")
+
+    output_dir = tmp_path / "out"
+    run_pipeline(bundle_path, output_dir=output_dir)
+
+    payload = json.loads((output_dir / "facts.json").read_text(encoding="utf-8"))
+    (fact,) = payload["facts"]
+    assert fact["as_of"] == "2026-03-04"
