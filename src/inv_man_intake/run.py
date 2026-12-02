@@ -28,9 +28,16 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, cast
 
+from inv_man_intake.data.models import Document
 from inv_man_intake.emit.evidence_objects import (
     build_evidence_objects,
     evidence_object_filename,
+)
+from inv_man_intake.emit.fact_file import (
+    MANAGEMENT_FEE_FIELD_KEY,
+    MANAGEMENT_FEE_NO_PERCENT_WARNING,
+    build_fact_file,
+    build_management_fee_fact,
 )
 from inv_man_intake.emit.identity_refs import entity_identity_refs
 from inv_man_intake.extraction.confidence import ThresholdDecision, load_threshold_config
@@ -41,6 +48,7 @@ from inv_man_intake.observability.tracing import TraceContext
 from inv_man_intake.run_manifest import MANIFEST_NAME, build_manifest
 from inv_man_intake.scoring.contracts import ScoreResult
 from inv_man_intake.scoring.weights import normalize_asset_class
+from inv_man_intake.storage.document_store import DocumentStore
 from inv_man_intake.v1_smoke import V1SmokeArtifacts, _pipeline_latency_ms, _run_pipeline_core
 from inv_man_intake.workflow_validation import load_validation_queue, write_validation_queue
 
@@ -51,6 +59,8 @@ ARTIFACT_METADATA = "metadata.json"
 ARTIFACT_THRESHOLD = "threshold-summary.json"
 ARTIFACT_EXPLAINABILITY = "explainability.json"
 ARTIFACT_QUEUE = "validation-queue.json"
+ARTIFACT_FACTS = "facts.json"
+SOURCE_DIR_NAME = "source"
 ARTIFACT_MANIFEST = MANIFEST_NAME
 DEFAULT_THRESHOLD_CONFIG_PATH = (
     Path(__file__).resolve().parents[2] / "config" / "extraction_thresholds.yaml"
@@ -80,6 +90,7 @@ class RunResult:
     artifact_refs: list[str]
     manifest: str
     evidence_objects: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+    facts: tuple[dict[str, Any], ...] = field(default_factory=tuple)
     performance: dict[str, Any] = field(default_factory=dict)
     documents: list[dict[str, Any]] = field(default_factory=list)
     reconciliation: dict[str, Any] = field(default_factory=dict)
@@ -300,6 +311,34 @@ def _build_run_result(artifacts: V1SmokeArtifacts) -> RunResult:
             f"operator_confirmation:rejected:{artifacts.operator_confirmation_rejection}"
         )
 
+    facts: list[dict[str, Any]] = []
+    fee_field = next((item for item in fields if item["key"] == MANAGEMENT_FEE_FIELD_KEY), None)
+    if fee_field is not None:
+        primary_doc = artifacts.core_repository.get_document(extraction.source_doc_id)
+        fee_evidence = next(
+            (
+                item
+                for item in evidence_objects
+                if item.get("fact_ref") == MANAGEMENT_FEE_FIELD_KEY
+                and item.get("source_id") == fee_field["source_doc_id"]
+            ),
+            None,
+        )
+        if primary_doc is not None and fee_evidence is not None:
+            _, fund_entity_ref = entity_identity_refs(record.firm_id, record.fund_id)
+            fee_fact = build_management_fee_fact(
+                field=fee_field,
+                evidence=fee_evidence,
+                entity_ref=fund_entity_ref,
+                as_of=primary_doc.version_date,
+                file_hash=primary_doc.file_hash,
+                file_name=primary_doc.file_name,
+            )
+            if fee_fact is None:
+                warnings.append(MANAGEMENT_FEE_NO_PERCENT_WARNING)
+            else:
+                facts.append(fee_fact)
+
     return RunResult(
         run_id=trace_context.run_id or trace_context.trace_id,
         inputs={
@@ -344,6 +383,7 @@ def _build_run_result(artifacts: V1SmokeArtifacts) -> RunResult:
         ],
         manifest=f"artifact:{ARTIFACT_MANIFEST}",
         evidence_objects=evidence_objects,
+        facts=tuple(facts),
         performance=artifacts.performance,
         documents=[
             {
@@ -478,6 +518,23 @@ def _write_run_artifacts(
     write_validation_queue(queue_path, artifacts.queue_items)
     written.append(queue_path)
 
+    facts_path = output_dir / ARTIFACT_FACTS
+    _write_json(facts_path, build_fact_file(result.facts))
+    written.append(facts_path)
+
+    primary_doc = artifacts.core_repository.get_document(
+        artifacts.extraction_with_thresholds.source_doc_id
+    )
+    if primary_doc is not None:
+        source_bytes = _primary_document_bytes(
+            document=primary_doc,
+            document_store=artifacts.document_store,
+        )
+        source_path = output_dir / SOURCE_DIR_NAME / Path(primary_doc.file_name).name
+        source_path.parent.mkdir(parents=True, exist_ok=True)
+        source_path.write_bytes(source_bytes)
+        written.append(source_path)
+
     # Hash the artifacts as actually written (run.json already carries its
     # ``manifest`` pointer), then record them in a deterministic manifest.json.
     trace_context = cast(TraceContext, artifacts.trace_context)
@@ -485,8 +542,23 @@ def _write_run_artifacts(
         run_id=result.run_id,
         trace_id=trace_context.trace_id,
         artifacts=written,
+        root_dir=output_dir,
     )
     _write_json(output_dir / ARTIFACT_MANIFEST, manifest)
+
+
+def _primary_document_bytes(
+    *,
+    document: Document,
+    document_store: DocumentStore,
+) -> bytes:
+    document_key = f"{document.fund_id}/{document.document_id}"
+    versions = document_store.list_versions(document_key)
+    if not versions:
+        raise ValueError(f"no persisted document bytes for {document.document_id}")
+    matching = [item for item in versions if item.file_hash == document.file_hash]
+    selected = matching[-1] if matching else versions[-1]
+    return document_store.get(document_key, selected.version_id)
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
