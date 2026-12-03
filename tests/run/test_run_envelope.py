@@ -62,6 +62,26 @@ def test_derive_run_id_is_content_addressed() -> None:
     assert varied_file_order == first
 
 
+def test_run_pipeline_emits_derived_run_id(tmp_path: Path) -> None:
+    """``run_pipeline`` must wire ``derive_run_id`` into the written envelope."""
+
+    bundle_path = stage_headless_reference_bundle(tmp_path / "bundle")
+    bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+    expected_run_id = derive_run_id(
+        bundle_bytes=bundle_path.read_bytes(),
+        file_bytes=_bundle_file_bytes(bundle=bundle, bundle_root=bundle_path.parent),
+        threshold_config_bytes=DEFAULT_THRESHOLD_CONFIG_PATH.read_bytes(),
+        package_id=bundle["package_id"],
+    )
+    output_dir = tmp_path / "out"
+    run_pipeline(bundle_path, output_dir=output_dir)
+
+    run_payload = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
+    manifest = json.loads((output_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert run_payload["run_id"] == expected_run_id
+    assert manifest["run_id"] == expected_run_id
+
+
 def test_committed_reference_run_uses_derived_run_id(tmp_path: Path) -> None:
     """Guard ``artifacts/reference`` against stale random ``run_id`` regeneration."""
 
