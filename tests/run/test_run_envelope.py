@@ -7,10 +7,20 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
+from typing import TYPE_CHECKING
 
+import pytest
 from tests.conftest import stage_headless_reference_bundle
 
-from inv_man_intake.run import DEFAULT_THRESHOLD_CONFIG_PATH, run_pipeline
+import inv_man_intake.run as run_module
+from inv_man_intake.run import (
+    DEFAULT_THRESHOLD_CONFIG_PATH,
+    derive_run_id,
+    run_pipeline,
+)
+
+if TYPE_CHECKING:
+    from inv_man_intake.v1_smoke import V1SmokeArtifacts
 
 _BYTE_IDENTICAL_ARTIFACTS = (
     "metadata.json",
@@ -19,6 +29,36 @@ _BYTE_IDENTICAL_ARTIFACTS = (
     "validation-queue.json",
     "facts.json",
 )
+
+
+def _assert_matching_run_ids(first_out: Path, second_out: Path) -> None:
+    run1 = json.loads((first_out / "run.json").read_text(encoding="utf-8"))
+    run2 = json.loads((second_out / "run.json").read_text(encoding="utf-8"))
+    assert run1["run_id"] == run2["run_id"]
+
+
+def test_derive_run_id_is_content_addressed() -> None:
+    shared = {
+        "bundle_bytes": b'{"package_id": "pkg-a"}',
+        "file_bytes": [("z.pdf", b"pdf"), ("a.pdf", b"other")],
+        "threshold_config_bytes": b"threshold:v1",
+        "package_id": "pkg-a",
+    }
+    first = derive_run_id(**shared)
+    second = derive_run_id(**shared)
+    assert first == second
+    assert re.fullmatch(r"run_[0-9a-f]{32}", first)
+
+    varied_package = derive_run_id(**{**shared, "package_id": "pkg-b"})
+    assert varied_package != first
+
+    varied_file_order = derive_run_id(
+        **{
+            **shared,
+            "file_bytes": [("a.pdf", b"other"), ("z.pdf", b"pdf")],
+        }
+    )
+    assert varied_file_order == first
 
 
 def test_reference_run_id_stable_across_reruns(tmp_path: Path) -> None:
@@ -74,3 +114,36 @@ def test_reference_run_id_changes_with_inputs(tmp_path: Path) -> None:
     variant_id = json.loads((variant_out / "run.json").read_text(encoding="utf-8"))["run_id"]
 
     assert baseline_id != variant_id
+
+
+def test_reference_run_id_deliberate_break_and_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #1143 gate: trace-context run ids must make stable-rerun assertions fail."""
+    bundle_path = stage_headless_reference_bundle(tmp_path / "shared-bundle")
+    baseline_a = tmp_path / "baseline-a"
+    baseline_b = tmp_path / "baseline-b"
+    run_pipeline(bundle_path, output_dir=baseline_a)
+    run_pipeline(bundle_path, output_dir=baseline_b)
+    _assert_matching_run_ids(baseline_a, baseline_b)
+
+    original_build = run_module._build_run_result
+
+    def _build_with_trace_run_id(artifacts: V1SmokeArtifacts, *, run_id: str):
+        trace = artifacts.trace_context
+        return original_build(artifacts, run_id=trace.run_id or trace.trace_id)
+
+    monkeypatch.setattr(run_module, "_build_run_result", _build_with_trace_run_id)
+    broken_a = tmp_path / "broken-a"
+    broken_b = tmp_path / "broken-b"
+    run_pipeline(bundle_path, output_dir=broken_a)
+    run_pipeline(bundle_path, output_dir=broken_b)
+    with pytest.raises(AssertionError, match=r"run_[0-9a-f]{32}"):
+        _assert_matching_run_ids(broken_a, broken_b)
+
+    monkeypatch.setattr(run_module, "_build_run_result", original_build)
+    restored_a = tmp_path / "restored-a"
+    restored_b = tmp_path / "restored-b"
+    run_pipeline(bundle_path, output_dir=restored_a)
+    run_pipeline(bundle_path, output_dir=restored_b)
+    _assert_matching_run_ids(restored_a, restored_b)
