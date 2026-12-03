@@ -15,9 +15,9 @@ from tests.conftest import stage_headless_reference_bundle
 import inv_man_intake.run as run_module
 from inv_man_intake.run import (
     DEFAULT_THRESHOLD_CONFIG_PATH,
+    _bundle_file_bytes,
     derive_run_id,
     run_pipeline,
-    _bundle_file_bytes,
 )
 
 if TYPE_CHECKING:
