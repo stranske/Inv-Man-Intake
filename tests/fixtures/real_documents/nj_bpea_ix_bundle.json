@@ -1,0 +1,17 @@
+{
+  "package_id": "pkg_real_nj_bpea_ix",
+  "metadata": {
+    "firm_name": "EQT",
+    "fund_name": "BPEA Private Equity Fund IX",
+    "received_at": "2026-12-03T00:00:00Z",
+    "version_date": "2025-01-23",
+    "source_channel": "other"
+  },
+  "files": [
+    {
+      "file_name": "nj-doi-2025-01-23-bpea-ix.pdf",
+      "role": "investment_deck",
+      "source_ref": "public:nj-doi-2025-01-23-agenda-4aii"
+    }
+  ]
+}
