@@ -82,6 +82,28 @@ def test_run_pipeline_emits_derived_run_id(tmp_path: Path) -> None:
     assert manifest["run_id"] == expected_run_id
 
 
+def test_emit_reference_run_writes_derived_run_id(tmp_path: Path) -> None:
+    """``emit_reference_run.sh`` must emit the same derived id as the reference bundle inputs."""
+
+    repo_root = Path(__file__).resolve().parents[2]
+    script = repo_root / "scripts" / "emit_reference_run.sh"
+    out_dir = tmp_path / "emit-out"
+    subprocess.run([str(script), str(out_dir)], cwd=repo_root, check=True)
+
+    bundle_path = stage_headless_reference_bundle(tmp_path / "bundle")
+    bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+    expected_run_id = derive_run_id(
+        bundle_bytes=bundle_path.read_bytes(),
+        file_bytes=_bundle_file_bytes(bundle=bundle, bundle_root=bundle_path.parent),
+        threshold_config_bytes=DEFAULT_THRESHOLD_CONFIG_PATH.read_bytes(),
+        package_id=bundle["package_id"],
+    )
+    run_payload = json.loads((out_dir / "run.json").read_text(encoding="utf-8"))
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert run_payload["run_id"] == expected_run_id
+    assert manifest["run_id"] == expected_run_id
+
+
 def test_committed_reference_run_uses_derived_run_id(tmp_path: Path) -> None:
     """Guard ``artifacts/reference`` against stale random ``run_id`` regeneration."""
 
@@ -107,6 +129,8 @@ def test_committed_reference_run_uses_derived_run_id(tmp_path: Path) -> None:
 
 
 def test_reference_run_id_stable_across_reruns(tmp_path: Path) -> None:
+    """Issue #1143 acceptance: identical inputs via ``emit_reference_run.sh`` share a derived id."""
+
     repo_root = Path(__file__).resolve().parents[2]
     script = repo_root / "scripts" / "emit_reference_run.sh"
     out1 = tmp_path / "first"
