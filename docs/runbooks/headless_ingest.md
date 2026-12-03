@@ -4,7 +4,7 @@ The `inv-man-ingest` console script runs the full deterministic
 intake → extraction → thresholds → performance → queue → scoring path for a
 single intake bundle. It writes `run.json`, `metadata.json`,
 `threshold-summary.json`, `explainability.json`, `validation-queue.json`,
-`facts.json`, evidence files, `source/<primary_file_name>`, and `manifest.json`
+`facts.json`, `evidence-<sha256>.json` files, `source/<primary_file_name>`, and `manifest.json`
 to the supplied `--out` directory. It is the production,
 orchestrator-callable counterpart to the `run_v1_smoke_pipeline` test helper;
 both delegate to the single core `inv_man_intake.v1_smoke._run_pipeline_core`,

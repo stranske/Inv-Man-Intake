@@ -4,9 +4,9 @@ This module exposes :func:`run_pipeline`, the reusable core that executes the
 deterministic intake -> extraction -> thresholds -> performance -> queue ->
 scoring path for an arbitrary intake bundle. It writes ``run.json``,
 ``metadata.json``, ``threshold-summary.json``, ``explainability.json``,
-``validation-queue.json``, ``facts.json``, standalone ``evidence-object/v1``
-files, the primary document at ``source/<primary_file_name>``, and
-``manifest.json`` into an operator-supplied output directory.
+``validation-queue.json``, ``facts.json``, standalone ``evidence-<sha256>.json``
+files (``evidence-object/v1``), the primary document at ``source/<primary_file_name>``,
+and ``manifest.json`` into an operator-supplied output directory.
 
 The orchestration itself lives in :func:`inv_man_intake.v1_smoke._run_pipeline_core`,
 which the acceptance smoke (``run_v1_smoke_pipeline``) also delegates to, so the

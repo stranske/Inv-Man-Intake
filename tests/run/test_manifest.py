@@ -10,6 +10,8 @@ from pathlib import Path
 import pytest
 from tests.conftest import stage_headless_reference_bundle
 
+from inv_man_intake import run
+from inv_man_intake.cli.ingest import main as ingest_main
 from inv_man_intake.emit.evidence_objects import evidence_object_filename
 from inv_man_intake.intake.versioning import compute_sha256
 from inv_man_intake.run import ARTIFACT_MANIFEST, run_pipeline
@@ -76,7 +78,9 @@ def test_run_json_carries_manifest_pointer(tmp_path: Path) -> None:
     assert run_payload["manifest"] == f"artifact:{ARTIFACT_MANIFEST}"
 
 
-def test_runbook_named_artifact_inventory_matches_writer(tmp_path: Path) -> None:
+def test_runbook_named_artifact_inventory_matches_writer(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     repo_root = Path(__file__).resolve().parents[2]
     fixtures = repo_root / "tests" / "fixtures"
     bundle = json.loads(
@@ -114,11 +118,31 @@ def test_runbook_named_artifact_inventory_matches_writer(tmp_path: Path) -> None
     named_section, _, supporting_section = layout.partition(
         "\n### Evidence, source, and manifest\n"
     )
+    evidence_index = inventory.index("evidence-<sha256>.json")
+    named_inventory = inventory[:evidence_index]
+    expected_heading = f"### {len(named_inventory)} named JSON artifacts"
+    assert (
+        expected_heading in named_section.splitlines()
+    ), f"expected runbook heading {expected_heading!r}"
+
     file_row = r"^\| `([^`]+)` \|"
-    named = tuple(re.findall(file_row, named_section, re.MULTILINE))
-    supporting = tuple(re.findall(file_row, supporting_section, re.MULTILINE))
-    assert named + supporting == inventory
-    assert f"### {len(named)} named JSON artifacts" in named_section.splitlines()
+    assert tuple(re.findall(file_row, named_section, re.MULTILINE)) == named_inventory
+    assert (
+        tuple(re.findall(file_row, supporting_section, re.MULTILINE)) == inventory[evidence_index:]
+    )
+
+    monkeypatch.setenv("COLUMNS", "80")
+    with pytest.raises(SystemExit) as help_exit:
+        ingest_main(["--help"])
+    assert help_exit.value.code == 0
+    descriptions = {
+        "runbook introduction": runbook.split("\n## ", 1)[0],
+        "run module docstring": run.__doc__ or "",
+        "ingest CLI help": capsys.readouterr().out,
+    }
+    for label, description in descriptions.items():
+        missing = [name for name in inventory if name not in description]
+        assert not missing, f"{label} is missing artifacts: {missing}"
 
 
 def test_build_manifest_rejects_unsafe_artifact_refs(tmp_path: Path) -> None:
