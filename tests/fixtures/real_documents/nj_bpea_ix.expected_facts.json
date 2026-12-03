@@ -1,0 +1,10 @@
+[
+  {
+    "ontology_key": "fees.management_fee_rate",
+    "entity_ref": "fund:bpea_private_equity_fund_ix",
+    "page": 3,
+    "value": 0.017,
+    "as_reported_value": 1.7,
+    "as_of": "2025-01-23"
+  }
+]
