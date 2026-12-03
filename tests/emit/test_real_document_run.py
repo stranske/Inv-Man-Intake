@@ -111,6 +111,19 @@ def test_emit_real_document_run_script_matches_expected_facts(tmp_path: Path) ->
     _assert_nj_bpea_ix_fee_fact(out_dir)
 
 
+def test_emit_real_document_run_matches_pipeline_facts(tmp_path: Path) -> None:
+    """Issue #1145: the shell emitter and ``run_pipeline`` must agree on ``facts.json``."""
+
+    bundle_dir = tmp_path / "inputs"
+    bundle_dir.mkdir()
+    bundle_path = _stage_nj_memo_bundle(bundle_dir)
+    pipeline_out = tmp_path / "pipeline"
+    emit_out = tmp_path / "emit"
+    run_pipeline(bundle_path, output_dir=pipeline_out)
+    _emit_real_document_run(emit_out)
+    assert (pipeline_out / "facts.json").read_bytes() == (emit_out / "facts.json").read_bytes()
+
+
 def test_emit_real_document_run_facts_hash_unchanged(tmp_path: Path) -> None:
     """Manager-Mosaic join tests will pin the NJ memo ``facts.json`` at this digest."""
 
