@@ -82,6 +82,26 @@ def test_committed_real_document_matches_sources() -> None:
     assert hashlib.sha256(content).hexdigest() == source["sha256"]
 
 
+def test_acceptance_bash_emit_real_document_run_exit_and_fee(tmp_path: Path) -> None:
+    """Acceptance #1145: ``bash scripts/emit_real_document_run.sh`` exits 0 with the pinned fee."""
+
+    repo = _repo_root()
+    out_dir = tmp_path / "emit"
+    completed = subprocess.run(
+        ["bash", "scripts/emit_real_document_run.sh", str(out_dir)],
+        cwd=repo,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, (completed.stdout, completed.stderr)
+    fee_facts = _management_fee_facts(out_dir)
+    assert len(fee_facts) == 1
+    (fact,) = fee_facts
+    assert fact["value"] == 0.017
+    assert fact["entity_ref"] == "fund:bpea_private_equity_fund_ix"
+
+
 def test_emit_real_document_run_script_is_deterministic(tmp_path: Path) -> None:
     """Issue #1145: ``emit_real_document_run.sh`` must write a stable ``facts.json``."""
 
