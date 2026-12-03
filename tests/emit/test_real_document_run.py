@@ -44,17 +44,11 @@ def _management_fee_facts(output_dir: Path) -> list[dict[str, object]]:
     return [fact for fact in payload["facts"] if fact["ontology_key"] == "fees.management_fee_rate"]
 
 
-def test_nj_bpea_ix_memo_gives_one_fee_fact(tmp_path: Path) -> None:
+def _assert_nj_bpea_ix_fee_fact(output_dir: Path) -> None:
+    """Shared gate for ``test_nj_bpea_ix_memo_gives_one_fee_fact`` and deliberate-break checks."""
+
     (source,) = json.loads((_FIXTURE_ROOT / "SOURCES.json").read_text(encoding="utf-8"))
-    bundle_path = _stage_nj_memo_bundle(tmp_path)
-
-    output_dir = tmp_path / "out"
-    run_pipeline(bundle_path, output_dir=output_dir)
-
-    payload = json.loads((output_dir / "facts.json").read_text(encoding="utf-8"))
-    fee_facts = [
-        fact for fact in payload["facts"] if fact["ontology_key"] == "fees.management_fee_rate"
-    ]
+    fee_facts = _management_fee_facts(output_dir)
     assert len(fee_facts) == 1
     (fact,) = fee_facts
     expected = json.loads(
@@ -71,6 +65,13 @@ def test_nj_bpea_ix_memo_gives_one_fee_fact(tmp_path: Path) -> None:
         }
     ] == expected
     assert fact["document_id"] == f"document:{source['sha256']}"
+
+
+def test_nj_bpea_ix_memo_gives_one_fee_fact(tmp_path: Path) -> None:
+    bundle_path = _stage_nj_memo_bundle(tmp_path)
+    output_dir = tmp_path / "out"
+    run_pipeline(bundle_path, output_dir=output_dir)
+    _assert_nj_bpea_ix_fee_fact(output_dir)
 
 
 def test_committed_real_document_matches_sources() -> None:
@@ -181,6 +182,8 @@ def test_nj_bpea_ix_memo_fee_pattern_deliberate_break_and_restore(
     broken_out = tmp_path / "broken"
     run_pipeline(bundle_path, output_dir=broken_out)
     assert _management_fee_facts(broken_out) == []
+    with pytest.raises(AssertionError):
+        _assert_nj_bpea_ix_fee_fact(broken_out)
 
     monkeypatch.setattr(
         primary_provider.PrimaryRegexExtractionProvider,
@@ -189,4 +192,4 @@ def test_nj_bpea_ix_memo_fee_pattern_deliberate_break_and_restore(
     )
     restored_out = tmp_path / "restored"
     run_pipeline(bundle_path, output_dir=restored_out)
-    assert len(_management_fee_facts(restored_out)) == 1
+    _assert_nj_bpea_ix_fee_fact(restored_out)
