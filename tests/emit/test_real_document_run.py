@@ -8,6 +8,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from inv_man_intake.run import run_pipeline
 
 _FIXTURE_ROOT = Path(__file__).resolve().parents[1] / "fixtures" / "real_documents"
@@ -29,11 +31,22 @@ def _emit_reference_run(out_dir: Path) -> None:
     subprocess.run([str(script), str(out_dir)], check=True, cwd=_repo_root())
 
 
-def test_nj_bpea_ix_memo_gives_one_fee_fact(tmp_path: Path) -> None:
+def _stage_nj_memo_bundle(tmp_path: Path) -> Path:
     (source,) = json.loads((_FIXTURE_ROOT / "SOURCES.json").read_text(encoding="utf-8"))
     bundle_path = tmp_path / "nj_bpea_ix_bundle.json"
     shutil.copyfile(_FIXTURE_ROOT / bundle_path.name, bundle_path)
     shutil.copyfile(_FIXTURE_ROOT / source["file"], tmp_path / source["file"])
+    return bundle_path
+
+
+def _management_fee_facts(output_dir: Path) -> list[dict[str, object]]:
+    payload = json.loads((output_dir / "facts.json").read_text(encoding="utf-8"))
+    return [fact for fact in payload["facts"] if fact["ontology_key"] == "fees.management_fee_rate"]
+
+
+def test_nj_bpea_ix_memo_gives_one_fee_fact(tmp_path: Path) -> None:
+    (source,) = json.loads((_FIXTURE_ROOT / "SOURCES.json").read_text(encoding="utf-8"))
+    bundle_path = _stage_nj_memo_bundle(tmp_path)
 
     output_dir = tmp_path / "out"
     run_pipeline(bundle_path, output_dir=output_dir)
@@ -105,3 +118,44 @@ def test_emit_reference_run_facts_hash_unchanged(tmp_path: Path) -> None:
     _emit_reference_run(out_dir)
     digest = hashlib.sha256((out_dir / "facts.json").read_bytes()).hexdigest()
     assert digest == _REFERENCE_EMIT_FACTS_SHA256
+
+
+def test_nj_bpea_ix_memo_fee_pattern_deliberate_break_and_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #1145 gate: the fee label must allow ``:`` between label and rate (pdf-primary pattern)."""
+
+    import inv_man_intake.extraction.providers.primary as primary_provider
+
+    bundle_path = _stage_nj_memo_bundle(tmp_path)
+    baseline_out = tmp_path / "baseline"
+    run_pipeline(bundle_path, output_dir=baseline_out)
+    assert len(_management_fee_facts(baseline_out)) == 1
+
+    original_patterns = primary_provider.PrimaryRegexExtractionProvider._PATTERNS
+    broken_patterns = tuple(
+        (
+            (key, r"management fee\s*[\-]\s*([0-9]+(?:\.[0-9]+)?%)")
+            if key == "terms.management_fee"
+            else (key, pattern)
+        )
+        for key, pattern in original_patterns
+    )
+    monkeypatch.setattr(
+        primary_provider.PrimaryRegexExtractionProvider,
+        "_PATTERNS",
+        broken_patterns,
+    )
+
+    broken_out = tmp_path / "broken"
+    run_pipeline(bundle_path, output_dir=broken_out)
+    assert _management_fee_facts(broken_out) == []
+
+    monkeypatch.setattr(
+        primary_provider.PrimaryRegexExtractionProvider,
+        "_PATTERNS",
+        original_patterns,
+    )
+    restored_out = tmp_path / "restored"
+    run_pipeline(bundle_path, output_dir=restored_out)
+    assert len(_management_fee_facts(restored_out)) == 1
