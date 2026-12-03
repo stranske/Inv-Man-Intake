@@ -103,6 +103,14 @@ def test_emit_real_document_run_script_is_deterministic(tmp_path: Path) -> None:
     assert fact["entity_ref"] == "fund:bpea_private_equity_fund_ix"
 
 
+def test_emit_real_document_run_script_matches_expected_facts(tmp_path: Path) -> None:
+    """Acceptance #1145: the emit script's ``facts.json`` matches ``nj_bpea_ix.expected_facts.json``."""
+
+    out_dir = tmp_path / "emit"
+    _emit_real_document_run(out_dir)
+    _assert_nj_bpea_ix_fee_fact(out_dir)
+
+
 def test_emit_real_document_run_facts_hash_unchanged(tmp_path: Path) -> None:
     """Manager-Mosaic join tests will pin the NJ memo ``facts.json`` at this digest."""
 
