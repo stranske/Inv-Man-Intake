@@ -10,11 +10,16 @@ from pathlib import Path
 import pytest
 from tests.conftest import stage_headless_reference_bundle
 
-from inv_man_intake import run
+from inv_man_intake import run, run_manifest
 from inv_man_intake.cli.ingest import main as ingest_main
 from inv_man_intake.emit.evidence_objects import evidence_object_filename
 from inv_man_intake.intake.versioning import compute_sha256
-from inv_man_intake.run import ARTIFACT_MANIFEST, run_pipeline
+from inv_man_intake.run import (
+    ARTIFACT_MANIFEST,
+    NAMED_JSON_ARTIFACTS,
+    SOURCE_DIR_NAME,
+    run_pipeline,
+)
 from inv_man_intake.run_manifest import build_manifest
 
 
@@ -94,32 +99,32 @@ def test_runbook_named_artifact_inventory_matches_writer(
 
     output_dir = tmp_path / "out"
     result = run_pipeline(bundle_path, output_dir=output_dir)
-    inventory = (
-        "run.json",
-        "metadata.json",
-        "threshold-summary.json",
-        "explainability.json",
-        "validation-queue.json",
-        "facts.json",
+    supporting_inventory = (
         "evidence-<sha256>.json",
-        "source/<primary_file_name>",
-        "manifest.json",
+        f"{SOURCE_DIR_NAME}/<primary_file_name>",
+        ARTIFACT_MANIFEST,
     )
+    inventory = (*NAMED_JSON_ARTIFACTS, *supporting_inventory)
     evidence_files = {evidence_object_filename(item) for item in result.evidence_objects}
     assert evidence_files, "the reference run must exercise evidence output"
     written = {
         file.relative_to(output_dir).as_posix() for file in output_dir.rglob("*") if file.is_file()
     }
-    expected = set(inventory) - {"evidence-<sha256>.json", "source/<primary_file_name>"}
-    assert written == expected | evidence_files | {f"source/{primary}"}
+    expected_non_manifest = (
+        set(NAMED_JSON_ARTIFACTS) | evidence_files | {f"{SOURCE_DIR_NAME}/{primary}"}
+    )
+    assert written == expected_non_manifest | {ARTIFACT_MANIFEST}
+
+    manifest = json.loads((output_dir / ARTIFACT_MANIFEST).read_text(encoding="utf-8"))
+    assert {entry["name"] for entry in manifest["artifacts"]} == expected_non_manifest
+    assert set(run_manifest._KIND_BY_NAME) == set(NAMED_JSON_ARTIFACTS)
 
     runbook = (repo_root / "docs" / "runbooks" / "headless_ingest.md").read_text(encoding="utf-8")
     layout = runbook.partition("\n## Output directory layout\n")[2].split("\n## ", 1)[0]
     named_section, _, supporting_section = layout.partition(
         "\n### Evidence, source, and manifest\n"
     )
-    evidence_index = inventory.index("evidence-<sha256>.json")
-    named_inventory = inventory[:evidence_index]
+    named_inventory = inventory[: len(NAMED_JSON_ARTIFACTS)]
     expected_heading = f"### {len(named_inventory)} named JSON artifacts"
     assert (
         expected_heading in named_section.splitlines()
@@ -128,8 +133,16 @@ def test_runbook_named_artifact_inventory_matches_writer(
     file_row = r"^\| `([^`]+)` \|"
     assert tuple(re.findall(file_row, named_section, re.MULTILINE)) == named_inventory
     assert (
-        tuple(re.findall(file_row, supporting_section, re.MULTILINE)) == inventory[evidence_index:]
+        tuple(re.findall(file_row, supporting_section, re.MULTILINE))
+        == inventory[len(NAMED_JSON_ARTIFACTS) :]
     )
+
+    product_contract = (repo_root / "docs" / "PRODUCT_CONTRACT.md").read_text(encoding="utf-8")
+    imi7_row = next(
+        (line for line in product_contract.splitlines() if line.startswith("| IMI-7 |")),
+        "",
+    )
+    assert imi7_row, "docs/PRODUCT_CONTRACT.md is missing the IMI-7 row"
 
     monkeypatch.setenv("COLUMNS", "80")
     with pytest.raises(SystemExit) as help_exit:
@@ -139,6 +152,7 @@ def test_runbook_named_artifact_inventory_matches_writer(
         "runbook introduction": runbook.split("\n## ", 1)[0],
         "run module docstring": run.__doc__ or "",
         "ingest CLI help": capsys.readouterr().out,
+        "product contract IMI-7": imi7_row,
     }
     for label, description in descriptions.items():
         missing = [name for name in inventory if name not in description]
