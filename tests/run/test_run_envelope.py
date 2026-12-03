@@ -32,10 +32,24 @@ _BYTE_IDENTICAL_ARTIFACTS = (
 )
 
 
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
 def _assert_matching_run_ids(first_out: Path, second_out: Path) -> None:
     run1 = json.loads((first_out / "run.json").read_text(encoding="utf-8"))
     run2 = json.loads((second_out / "run.json").read_text(encoding="utf-8"))
     assert run1["run_id"] == run2["run_id"]
+
+
+def _emit_reference_run(out_dir: Path) -> None:
+    script = _repo_root() / "scripts" / "emit_reference_run.sh"
+    subprocess.run([str(script), str(out_dir)], cwd=_repo_root(), check=True)
+
+
+def _emit_reference_run_twice(first_out: Path, second_out: Path) -> None:
+    _emit_reference_run(first_out)
+    _emit_reference_run(second_out)
 
 
 def test_derive_run_id_is_content_addressed() -> None:
@@ -85,10 +99,8 @@ def test_run_pipeline_emits_derived_run_id(tmp_path: Path) -> None:
 def test_emit_reference_run_writes_derived_run_id(tmp_path: Path) -> None:
     """``emit_reference_run.sh`` must emit the same derived id as the reference bundle inputs."""
 
-    repo_root = Path(__file__).resolve().parents[2]
-    script = repo_root / "scripts" / "emit_reference_run.sh"
     out_dir = tmp_path / "emit-out"
-    subprocess.run([str(script), str(out_dir)], cwd=repo_root, check=True)
+    _emit_reference_run(out_dir)
 
     bundle_path = stage_headless_reference_bundle(tmp_path / "bundle")
     bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
@@ -107,7 +119,6 @@ def test_emit_reference_run_writes_derived_run_id(tmp_path: Path) -> None:
 def test_committed_reference_run_uses_derived_run_id(tmp_path: Path) -> None:
     """Guard ``artifacts/reference`` against stale random ``run_id`` regeneration."""
 
-    repo_root = Path(__file__).resolve().parents[2]
     bundle_path = stage_headless_reference_bundle(tmp_path / "staging")
     bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
     package_id = bundle["package_id"]
@@ -118,7 +129,7 @@ def test_committed_reference_run_uses_derived_run_id(tmp_path: Path) -> None:
         package_id=package_id,
     )
 
-    reference_dir = repo_root / "artifacts" / "reference"
+    reference_dir = _repo_root() / "artifacts" / "reference"
     run_payload = json.loads((reference_dir / "run.json").read_text(encoding="utf-8"))
     manifest = json.loads((reference_dir / "manifest.json").read_text(encoding="utf-8"))
 
@@ -131,12 +142,9 @@ def test_committed_reference_run_uses_derived_run_id(tmp_path: Path) -> None:
 def test_reference_run_id_stable_across_reruns(tmp_path: Path) -> None:
     """Issue #1143 acceptance: identical inputs via ``emit_reference_run.sh`` share a derived id."""
 
-    repo_root = Path(__file__).resolve().parents[2]
-    script = repo_root / "scripts" / "emit_reference_run.sh"
     out1 = tmp_path / "first"
     out2 = tmp_path / "second"
-    subprocess.run([str(script), str(out1)], cwd=repo_root, check=True)
-    subprocess.run([str(script), str(out2)], cwd=repo_root, check=True)
+    _emit_reference_run_twice(out1, out2)
 
     run1 = json.loads((out1 / "run.json").read_text(encoding="utf-8"))
     run2 = json.loads((out2 / "run.json").read_text(encoding="utf-8"))
@@ -152,10 +160,8 @@ def test_reference_run_id_stable_across_reruns(tmp_path: Path) -> None:
 
 
 def test_run_status_partial_when_final_score_null(tmp_path: Path) -> None:
-    repo_root = Path(__file__).resolve().parents[2]
-    script = repo_root / "scripts" / "emit_reference_run.sh"
     out_dir = tmp_path / "reference"
-    subprocess.run([str(script), str(out_dir)], cwd=repo_root, check=True)
+    _emit_reference_run(out_dir)
 
     run_payload = json.loads((out_dir / "run.json").read_text(encoding="utf-8"))
     assert run_payload["final_score"] is None
