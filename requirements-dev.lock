@@ -392,7 +392,7 @@ tabulate==0.10.0
     # via docling-core
 tokenizers==0.22.2
     # via transformers
-tomlkit==0.15.1
+tomlkit==0.15.3
     # via inv-man-intake (pyproject.toml)
 torch==2.12.1
     # via
@@ -438,6 +438,7 @@ typer==0.24.2
     #   transformers
 typing-extensions==4.15.0
     # via
+    #   anyio
     #   beautifulsoup4
     #   docling-core
     #   huggingface-hub
@@ -448,6 +449,7 @@ typing-extensions==4.15.0
     #   pyee
     #   python-docx
     #   python-pptx
+    #   referencing
     #   torch
     #   typing-inspection
 typing-inspection==0.4.2
