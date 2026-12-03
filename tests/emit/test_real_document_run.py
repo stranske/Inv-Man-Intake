@@ -5,11 +5,27 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import subprocess
 from pathlib import Path
 
 from inv_man_intake.run import run_pipeline
 
 _FIXTURE_ROOT = Path(__file__).resolve().parents[1] / "fixtures" / "real_documents"
+_REFERENCE_EMIT_FACTS_SHA256 = "10a893ac037e424b8662d011f9265fb12b1703526aaee9bb75f08057731d73a3"
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def _emit_real_document_run(out_dir: Path) -> None:
+    script = _repo_root() / "scripts" / "emit_real_document_run.sh"
+    subprocess.run([str(script), str(out_dir)], check=True, cwd=_repo_root())
+
+
+def _emit_reference_run(out_dir: Path) -> None:
+    script = _repo_root() / "scripts" / "emit_reference_run.sh"
+    subprocess.run([str(script), str(out_dir)], check=True, cwd=_repo_root())
 
 
 def test_nj_bpea_ix_memo_gives_one_fee_fact(tmp_path: Path) -> None:
@@ -49,3 +65,33 @@ def test_committed_real_document_matches_sources() -> None:
 
     assert len(content) == source["bytes"]
     assert hashlib.sha256(content).hexdigest() == source["sha256"]
+
+
+def test_emit_real_document_run_script_is_deterministic(tmp_path: Path) -> None:
+    """Issue #1145: ``emit_real_document_run.sh`` must write a stable ``facts.json``."""
+
+    out1 = tmp_path / "first"
+    out2 = tmp_path / "second"
+    _emit_real_document_run(out1)
+    _emit_real_document_run(out2)
+
+    facts_bytes = (out1 / "facts.json").read_bytes()
+    assert facts_bytes == (out2 / "facts.json").read_bytes()
+
+    payload = json.loads(facts_bytes.decode("utf-8"))
+    fee_facts = [
+        fact for fact in payload["facts"] if fact["ontology_key"] == "fees.management_fee_rate"
+    ]
+    assert len(fee_facts) == 1
+    (fact,) = fee_facts
+    assert fact["value"] == 0.017
+    assert fact["entity_ref"] == "fund:bpea_private_equity_fund_ix"
+
+
+def test_emit_reference_run_facts_hash_unchanged(tmp_path: Path) -> None:
+    """Manager-Mosaic pins the synthetic reference ``facts.json`` at this digest."""
+
+    out_dir = tmp_path / "reference"
+    _emit_reference_run(out_dir)
+    digest = hashlib.sha256((out_dir / "facts.json").read_bytes()).hexdigest()
+    assert digest == _REFERENCE_EMIT_FACTS_SHA256
