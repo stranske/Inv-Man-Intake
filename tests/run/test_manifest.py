@@ -93,7 +93,7 @@ def test_run_json_carries_manifest_pointer(tmp_path: Path) -> None:
     assert run_payload["schema_version"] == "run-contract/v1"
     assert run_payload["repo"] == "stranske/Inv-Man-Intake"
     assert run_payload["tool"] == "inv-man-ingest"
-    assert run_payload["status"] == "success"
+    assert run_payload["status"] == ("partial" if run_payload["final_score"] is None else "success")
     assert run_payload["inputs"]["validated"] is True
     assert run_payload["outputs"]["manifest_ref"] == f"artifact:{ARTIFACT_MANIFEST}"
     assert {

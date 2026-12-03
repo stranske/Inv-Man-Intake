@@ -22,8 +22,10 @@ enforces its own redaction denylist.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import platform
+import struct
 from dataclasses import dataclass, field
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -125,7 +127,7 @@ class RunResult:
             "repo": "stranske/Inv-Man-Intake",
             "tool": "inv-man-ingest",
             "run_id": self.run_id,
-            "status": "success",
+            "status": "partial" if self.final_score is None else "success",
             "github_issue": "stranske/Inv-Man-Intake#474",
             "actor": {
                 "kind": "ci",
@@ -217,7 +219,17 @@ def run_pipeline(
     if (registry_db is None) != (document_store_root is None):
         raise ValueError("registry_db and document_store_root must be supplied together")
 
-    threshold_config = load_threshold_config(threshold_config_path or DEFAULT_THRESHOLD_CONFIG_PATH)
+    resolved_threshold_path = threshold_config_path or DEFAULT_THRESHOLD_CONFIG_PATH
+    bundle_bytes = bundle_path.read_bytes()
+    file_bytes = _bundle_file_bytes(bundle=bundle, bundle_root=bundle_path.parent)
+    derived_run_id = derive_run_id(
+        bundle_bytes=bundle_bytes,
+        file_bytes=file_bytes,
+        threshold_config_bytes=resolved_threshold_path.read_bytes(),
+        package_id=package_id,
+    )
+
+    threshold_config = load_threshold_config(resolved_threshold_path)
     artifacts = _run_pipeline_core(
         fixture_root=bundle_path.parent,
         intake_bundle_file=bundle_path.name,
@@ -230,7 +242,7 @@ def run_pipeline(
         document_store_root=document_store_root,
     )
     try:
-        result = _build_run_result(artifacts)
+        result = _build_run_result(artifacts, run_id=derived_run_id)
         _write_run_artifacts(result=result, artifacts=artifacts, output_dir=output_dir)
     finally:
         if artifacts.registry_connection is not None:
@@ -238,7 +250,46 @@ def run_pipeline(
     return result
 
 
-def _build_run_result(artifacts: V1SmokeArtifacts) -> RunResult:
+def _length_prefixed_digest_part(hasher: hashlib._Hash, data: bytes) -> None:
+    hasher.update(struct.pack(">Q", len(data)))
+    hasher.update(data)
+
+
+def derive_run_id(
+    *,
+    bundle_bytes: bytes,
+    file_bytes: list[tuple[str, bytes]],
+    threshold_config_bytes: bytes,
+    package_id: str,
+) -> str:
+    """Return a deterministic ``run_`` id from intake inputs (never filesystem paths)."""
+
+    hasher = hashlib.sha256()
+    _length_prefixed_digest_part(hasher, package_id.encode("utf-8"))
+    _length_prefixed_digest_part(hasher, bundle_bytes)
+    for name, content in sorted(file_bytes, key=lambda item: item[0]):
+        _length_prefixed_digest_part(hasher, name.encode("utf-8"))
+        _length_prefixed_digest_part(hasher, content)
+    _length_prefixed_digest_part(hasher, threshold_config_bytes)
+    return f"run_{hasher.hexdigest()[:32]}"
+
+
+def _bundle_file_bytes(*, bundle: dict[str, Any], bundle_root: Path) -> list[tuple[str, bytes]]:
+    files_field = bundle.get("files")
+    if not isinstance(files_field, list):
+        return []
+    file_bytes: list[tuple[str, bytes]] = []
+    for entry in files_field:
+        if not isinstance(entry, dict):
+            continue
+        file_name = entry.get("file_name")
+        if not isinstance(file_name, str) or not file_name:
+            continue
+        file_bytes.append((file_name, (bundle_root / file_name).read_bytes()))
+    return file_bytes
+
+
+def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
     record = cast(IngestRecord, artifacts.record)
     score = cast(ScoreResult | None, artifacts.score)
     decision = cast(ThresholdDecision, artifacts.threshold_decision)
@@ -312,7 +363,7 @@ def _build_run_result(artifacts: V1SmokeArtifacts) -> RunResult:
     warnings = (
         _collect_warnings(registration=registration, decision=decision)
         + (["performance:unavailable"] if artifacts.performance["monthly"] is None else [])
-        + (["scoring:unavailable"] if score is None else [])
+        + (["scoring:unavailable", "run:final_score:missing"] if score is None else [])
     )
     if artifacts.operator_confirmation_rejection is not None:
         warnings.append(
@@ -355,7 +406,7 @@ def _build_run_result(artifacts: V1SmokeArtifacts) -> RunResult:
         late_artifact_refs.append(f"{SOURCE_DIR_NAME}/{Path(primary_doc.file_name).name}")
 
     return RunResult(
-        run_id=trace_context.run_id or trace_context.trace_id,
+        run_id=run_id,
         inputs={
             "package_id": record.package_id,
             "firm_id": record.firm_id,

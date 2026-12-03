@@ -73,20 +73,36 @@
       "sha256": "64bfb83215d41a3d01e19e5653f162b63bbf48e186c8fb4e96712db2b73a6620"
     },
     {
+      "artifact_id": "facts.json",
+      "bytes": 1646,
+      "kind": "tracked_variables",
+      "name": "facts.json",
+      "path": "facts.json",
+      "sha256": "10a893ac037e424b8662d011f9265fb12b1703526aaee9bb75f08057731d73a3"
+    },
+    {
       "artifact_id": "metadata.json",
-      "bytes": 974,
+      "bytes": 1577,
       "kind": "data",
       "name": "metadata.json",
       "path": "metadata.json",
-      "sha256": "fdfc3b0b7c71de1ce71db3dae28adf28082b4cc8eb6a4add1cfbfb2b799fd502"
+      "sha256": "8ce899d7dd7ec0321cfae0da0d48c33b42c66aa859bf532f41d3c73a9bcdcf00"
     },
     {
       "artifact_id": "run.json",
-      "bytes": 12143,
+      "bytes": 14815,
       "kind": "envelope",
       "name": "run.json",
       "path": "run.json",
-      "sha256": "5fe6ef5812cc46fd757b643bd4f6d40d530f51e4fffd68af0a33350e6b9a971d"
+      "sha256": "5e4826d70189cdccdc98257546ff154c2de423dec4df52e34e75f8e92d329b43"
+    },
+    {
+      "artifact_id": "source/summit_arc_investment_update.pdf",
+      "bytes": 2925,
+      "kind": "other",
+      "name": "source/summit_arc_investment_update.pdf",
+      "path": "source/summit_arc_investment_update.pdf",
+      "sha256": "31b74f7a9b0643538362ccf886dddac2c160216a8a76b1fcdc411df9869477f4"
     },
     {
       "artifact_id": "threshold-summary.json",
@@ -105,8 +121,8 @@
       "sha256": "5befdffa31d6dbffa2d995e6a2a2c9532e0a60323472b83fd293ef3bd5190cfb"
     }
   ],
-  "run_id": "run_565c51b45dfa4b439cee954f45d5ff9f",
+  "run_id": "run_af8053a8fc4866d9dab2cd32c2ced21b",
   "schema_version": "artifact-manifest/v1",
   "tool": "inv-man-ingest",
-  "trace_id": "trace_9a49faeafc9341e8a28f08577c4f085d"
+  "trace_id": "trace_4c274aee09dc427c9edd2501db6c6eb4"
 }
