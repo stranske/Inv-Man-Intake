@@ -123,14 +123,45 @@ def test_emit_reference_run_facts_hash_unchanged(tmp_path: Path) -> None:
 def test_nj_bpea_ix_memo_fee_pattern_deliberate_break_and_restore(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Issue #1145 gate: the fee label must allow ``:`` between label and rate (pdf-primary pattern)."""
+    """Issue #1145 gate: the management-fee regex must accept ``:`` between label and rate.
 
+    Production ingest on the NJ memo uses Doc-Lineage, which parses each span through
+    ``PrimaryRegexExtractionProvider`` (the same colon-or-hyphen separator class cited at
+    ``pdf_primary.py:30``). Breaking only ``PdfPrimaryExtractionProvider`` does not gate
+    this document because the committed PDF is not a pdf-primary smoke fixture.
+    """
+
+    import inv_man_intake.extraction.providers.pdf_primary as pdf_primary_provider
     import inv_man_intake.extraction.providers.primary as primary_provider
 
     bundle_path = _stage_nj_memo_bundle(tmp_path)
     baseline_out = tmp_path / "baseline"
     run_pipeline(bundle_path, output_dir=baseline_out)
     assert len(_management_fee_facts(baseline_out)) == 1
+
+    original_pdf_patterns = pdf_primary_provider.PdfPrimaryExtractionProvider._PATTERNS
+    pdf_only_break = tuple(
+        (
+            (key, r"management fee\s*[\-]\s*([0-9]+(?:\.[0-9]+)?%)", confidence)
+            if key == "terms.management_fee"
+            else (key, pattern, confidence)
+        )
+        for key, pattern, confidence in original_pdf_patterns
+    )
+    monkeypatch.setattr(
+        pdf_primary_provider.PdfPrimaryExtractionProvider,
+        "_PATTERNS",
+        pdf_only_break,
+    )
+    pdf_break_out = tmp_path / "pdf_primary_only_break"
+    run_pipeline(bundle_path, output_dir=pdf_break_out)
+    assert len(_management_fee_facts(pdf_break_out)) == 1
+
+    monkeypatch.setattr(
+        pdf_primary_provider.PdfPrimaryExtractionProvider,
+        "_PATTERNS",
+        original_pdf_patterns,
+    )
 
     original_patterns = primary_provider.PrimaryRegexExtractionProvider._PATTERNS
     broken_patterns = tuple(
