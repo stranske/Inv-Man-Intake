@@ -64,6 +64,7 @@ def _assert_nj_bpea_ix_fee_fact(output_dir: Path) -> None:
             "as_of": fact["as_of"],
         }
     ] == expected
+    assert fact["evidence"]["excerpt"] == "Management Fee: 1.70%"
     assert fact["document_id"] == f"document:{source['sha256']}"
 
 
