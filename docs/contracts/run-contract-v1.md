@@ -104,6 +104,23 @@ one-PDF pilot manifest, it writes `run-contract/v1` `run.json` and the companion
 successful pilot run so backplane outputs are produced alongside the existing
 pilot artifacts. Conformance is covered by `tests/ops/test_backplane_emitter.py`.
 
+## Inv-Man-Intake headless ingest run
+
+`inv-man-ingest` (`run_pipeline` in `src/inv_man_intake/run.py`) writes a
+`run-contract/v1` `run.json`, companion `manifest.json`, and the named run
+artifacts into an operator-supplied output directory. For a successful run,
+`artifact_refs` and `outputs.artifact_ids` list the same run-directory-relative
+POSIX paths: every on-disk artifact that `manifest.json` hashes, including
+`facts.json` and a `source/<primary_file_name>` copy of the scoring-anchor
+document when bytes are persisted.
+
+The only deliberate exception is **`manifest.json` itself**. The manifest is
+written after `run.json` is serialized and does not include its own digest among
+its entries (self-hash avoidance). Consumers locate it via `outputs.manifest_ref`
+and the top-level `manifest` pointer (`artifact:manifest.json`), not via
+`outputs.artifact_ids`. Acceptance coverage:
+`tests/run/test_manifest.py::test_run_json_lists_facts_and_source_in_artifact_ids`.
+
 ## Shared Fields
 
 Required fields:
@@ -147,7 +164,7 @@ field; `FEASIBILITY-blueprint.md` §4.1).
 | --- | --- | --- |
 | `outputs.manifest_ref` | required | Reference to the run's `artifact-manifest/v1` manifest (`artifact:manifest.json` or a traversal-safe run-dir-relative POSIX path). Absolute paths, traversal, backslashes, drive roots, leading URI-style prefixes, and empty path segments are rejected; colons in later path segments are allowed. The named artifacts live there, not inline. |
 | `outputs.summary` | optional | Bounded safe summary of results (e.g. `{ "final_score": 0.7809 }`, `{ "limit_breach_count": 0 }`). No raw rows / full text. |
-| `outputs.artifact_ids` | optional | The stable `artifact_id`s (from the manifest) this run produced, for quick orchestrator threading. |
+| `outputs.artifact_ids` | optional | The stable `artifact_id`s (from the manifest) this run produced, for quick orchestrator threading. Producers SHOULD list every manifest entry's `name` except the manifest file when it is omitted from its own artifact list (Inv-Man-Intake does this; see above). |
 
 ### `provenance`
 
