@@ -2,8 +2,10 @@
 
 The `inv-man-ingest` console script runs the full deterministic
 intake → extraction → thresholds → performance → queue → scoring path for a
-single intake bundle and writes one replayable `run.json` plus four named
-artifact files to an operator-supplied output directory. It is the production,
+single intake bundle. It writes `run.json`, `metadata.json`,
+`threshold-summary.json`, `explainability.json`, `validation-queue.json`,
+`facts.json`, `evidence-<sha256>.json` files, `source/<primary_file_name>`, and `manifest.json`
+to the supplied `--out` directory. It is the production,
 orchestrator-callable counterpart to the `run_v1_smoke_pipeline` test helper;
 both delegate to the single core `inv_man_intake.v1_smoke._run_pipeline_core`,
 exposed for headless use as `inv_man_intake.run.run_pipeline`.
@@ -150,9 +152,7 @@ closed until an operator explicitly confirms the series:
 
 ## Output directory layout
 
-All of these files are written directly into the supplied `--out` directory: the
-five named files, one `evidence-<sha256>.json` per evidence object built from the
-extracted fields, and `manifest.json`:
+### 6 named JSON artifacts
 
 | File | Contents |
 | --- | --- |
@@ -161,7 +161,14 @@ extracted fields, and `manifest.json`:
 | `threshold-summary.json` | The `confidence.document.*` summary fields plus the threshold decision (coverage ratio, auto-pass, escalation reason, auto-accept fields). |
 | `explainability.json` | The deterministic `format_explainability_payload` output (per-component weights, contributions, rationale). |
 | `validation-queue.json` | Analyst validation queue items for this run (`pending_triage` items for each escalation reason, such as threshold escalation, performance conflict or operator confirmation required). Re-using an `--out` directory whose queue has saved review progress is rejected. |
+| `facts.json` | The `fact-set/v1` payload for analyst review, including the provenance-backed management fee when available. |
+
+### Evidence, source, and manifest
+
+| File | Contents |
+| --- | --- |
 | `evidence-<sha256>.json` | One content-addressed evidence object per extracted field's evidence (source document, page, snippet); the name is the `evidence_id` digest. |
+| `source/<primary_file_name>` | A byte-for-byte copy of the primary PDF or PPTX that anchors the run. |
 | `manifest.json` | Deterministic artifact manifest (#474): `run_id`, `trace_id`, and per-artifact `artifact_id`, `name`, `kind`, `path`, `sha256`, `bytes` for every file above. |
 
 ## Per-document dispositions

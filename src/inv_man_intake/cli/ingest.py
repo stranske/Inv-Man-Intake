@@ -1,7 +1,7 @@
 """Headless ``inv-man-ingest`` console entry point.
 
 Runs the deterministic intake-to-scoring pipeline for one intake bundle and
-writes ``run.json`` plus the named artifact files to an output directory.
+writes the run artifacts, evidence, and primary source copy to an output directory.
 
 Invocation forms (both supported):
 
@@ -26,15 +26,17 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="inv-man-ingest",
         description=(
-            "Run the deterministic intake-to-scoring pipeline headlessly and write "
-            "run.json plus named artifacts to an output directory (zero data egress)."
+            "Run the deterministic intake-to-scoring pipeline with zero data egress. "
+            "Writes run.json, metadata.json, threshold-summary.json, explainability.json, "
+            "validation-queue.json, facts.json, evidence-<sha256>.json files, "
+            "source/<primary_file_name>, and manifest.json to the output directory."
         ),
     )
     parser.add_argument("bundle", help="Path to the intake bundle JSON file.")
     parser.add_argument(
         "--out",
         required=True,
-        help="Output directory for run.json and the named artifact files.",
+        help="Output directory for run artifacts, evidence, and the primary source copy.",
     )
     parser.add_argument(
         "--threshold-config",

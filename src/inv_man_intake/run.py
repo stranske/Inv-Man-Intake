@@ -2,10 +2,11 @@
 
 This module exposes :func:`run_pipeline`, the reusable core that executes the
 deterministic intake -> extraction -> thresholds -> performance -> queue ->
-scoring path for an arbitrary intake bundle and writes a single replayable
-``run.json``, standalone ``evidence-object/v1`` files, and the four named
-artifacts (``metadata.json``, ``threshold-summary.json``,
-``explainability.json``, ``validation-queue.json``) into an operator-supplied output directory.
+scoring path for an arbitrary intake bundle. It writes ``run.json``,
+``metadata.json``, ``threshold-summary.json``, ``explainability.json``,
+``validation-queue.json``, ``facts.json``, standalone ``evidence-<sha256>.json``
+files (``evidence-object/v1``), the primary document at ``source/<primary_file_name>``,
+and ``manifest.json`` into an operator-supplied output directory.
 
 The orchestration itself lives in :func:`inv_man_intake.v1_smoke._run_pipeline_core`,
 which the acceptance smoke (``run_v1_smoke_pipeline``) also delegates to, so the
@@ -60,6 +61,14 @@ ARTIFACT_THRESHOLD = "threshold-summary.json"
 ARTIFACT_EXPLAINABILITY = "explainability.json"
 ARTIFACT_QUEUE = "validation-queue.json"
 ARTIFACT_FACTS = "facts.json"
+NAMED_JSON_ARTIFACTS: tuple[str, ...] = (
+    ARTIFACT_RUN,
+    ARTIFACT_METADATA,
+    ARTIFACT_THRESHOLD,
+    ARTIFACT_EXPLAINABILITY,
+    ARTIFACT_QUEUE,
+    ARTIFACT_FACTS,
+)
 SOURCE_DIR_NAME = "source"
 ARTIFACT_MANIFEST = MANIFEST_NAME
 DEFAULT_THRESHOLD_CONFIG_PATH = (
@@ -173,10 +182,9 @@ def run_pipeline(
 ) -> RunResult:
     """Run the intake pipeline for ``bundle_path`` and write artifacts to ``output_dir``.
 
-    Returns the :class:`RunResult`. Writes ``run.json``, one evidence object per
-    extracted field, and the four named artifact files into ``output_dir``
-    (created if missing). Reusing an output directory with saved queue review
-    progress is rejected before any artifacts are changed; use a new directory.
+    Returns the :class:`RunResult` and writes the artifacts listed in the module
+    docstring to ``output_dir`` (created if missing). Reusing an output directory
+    with saved queue review progress is rejected before any artifacts are changed.
 
     ``registry_db`` and ``document_store_root`` select durable mode and must be
     given together: the run registers documents in that on-disk SQLite registry
@@ -508,27 +516,26 @@ def _write_run_artifacts(
     output_dir: Path,
 ) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
-    written = [
-        output_dir / ARTIFACT_RUN,
-        output_dir / ARTIFACT_METADATA,
-        output_dir / ARTIFACT_THRESHOLD,
-        output_dir / ARTIFACT_EXPLAINABILITY,
-        *(output_dir / evidence_object_filename(evidence) for evidence in result.evidence_objects),
-    ]
-    _write_json(written[0], result.to_json())
-    _write_json(written[1], _build_metadata(artifacts))
-    _write_json(written[2], _build_threshold_summary(artifacts))
-    _write_json(written[3], result.explainability)
-    for evidence, path in zip(result.evidence_objects, written[4:], strict=True):
-        _write_json(path, evidence)
+    named_json_payloads: dict[str, dict[str, Any]] = {
+        ARTIFACT_RUN: result.to_json(),
+        ARTIFACT_METADATA: _build_metadata(artifacts),
+        ARTIFACT_THRESHOLD: _build_threshold_summary(artifacts),
+        ARTIFACT_EXPLAINABILITY: result.explainability,
+        ARTIFACT_FACTS: build_fact_file(result.facts),
+    }
+    written: list[Path] = []
+    for name in NAMED_JSON_ARTIFACTS:
+        path = output_dir / name
+        if name == ARTIFACT_QUEUE:
+            write_validation_queue(path, artifacts.queue_items)
+        else:
+            _write_json(path, named_json_payloads[name])
+        written.append(path)
 
-    queue_path = output_dir / ARTIFACT_QUEUE
-    write_validation_queue(queue_path, artifacts.queue_items)
-    written.append(queue_path)
-
-    facts_path = output_dir / ARTIFACT_FACTS
-    _write_json(facts_path, build_fact_file(result.facts))
-    written.append(facts_path)
+    for evidence in result.evidence_objects:
+        evidence_path = output_dir / evidence_object_filename(evidence)
+        _write_json(evidence_path, evidence)
+        written.append(evidence_path)
 
     primary_doc = artifacts.core_repository.get_document(
         artifacts.extraction_with_thresholds.source_doc_id
