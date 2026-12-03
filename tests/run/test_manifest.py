@@ -63,6 +63,13 @@ def test_run_json_lists_facts_and_source_in_artifact_ids(tmp_path: Path) -> None
     assert "facts.json" in manifest_names
     source_names = {name for name in manifest_names if name.startswith("source/")}
     assert source_names, "reference run must emit a primary source copy"
+
+    assert "facts.json" in artifact_refs
+    assert "facts.json" in artifact_ids
+    for source_name in source_names:
+        assert source_name in artifact_refs
+        assert source_name in artifact_ids
+
     assert artifact_refs == manifest_names
     assert artifact_ids == manifest_names
 
