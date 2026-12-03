@@ -12,6 +12,7 @@ from inv_man_intake.run import run_pipeline
 
 _FIXTURE_ROOT = Path(__file__).resolve().parents[1] / "fixtures" / "real_documents"
 _REFERENCE_EMIT_FACTS_SHA256 = "10a893ac037e424b8662d011f9265fb12b1703526aaee9bb75f08057731d73a3"
+_REAL_EMIT_FACTS_SHA256 = "d1d1d1e2640929689adfb24ac2e8adb5de55ab5e85ff5cf59e22f4a695af902c"
 
 
 def _repo_root() -> Path:
@@ -86,6 +87,15 @@ def test_emit_real_document_run_script_is_deterministic(tmp_path: Path) -> None:
     (fact,) = fee_facts
     assert fact["value"] == 0.017
     assert fact["entity_ref"] == "fund:bpea_private_equity_fund_ix"
+
+
+def test_emit_real_document_run_facts_hash_unchanged(tmp_path: Path) -> None:
+    """Manager-Mosaic join tests will pin the NJ memo ``facts.json`` at this digest."""
+
+    out_dir = tmp_path / "real"
+    _emit_real_document_run(out_dir)
+    digest = hashlib.sha256((out_dir / "facts.json").read_bytes()).hexdigest()
+    assert digest == _REAL_EMIT_FACTS_SHA256
 
 
 def test_emit_reference_run_facts_hash_unchanged(tmp_path: Path) -> None:
