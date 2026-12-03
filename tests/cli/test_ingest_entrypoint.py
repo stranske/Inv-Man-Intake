@@ -2170,7 +2170,7 @@ def test_ingest_queue_artifact_reloads_real_outcomes_and_manifest(
         item.item_id for item in records
     ]
     replayed_run = json.loads((output / "run.json").read_text())
-    assert replayed_run["run_id"] != run["run_id"]
+    assert replayed_run["run_id"] == run["run_id"]
     if records:
         claimed = claim_for_analyst_triage(
             load_validation_queue(queue_file)[0], analyst_id="explicit-owner", note="Review started"

@@ -17,13 +17,43 @@
     "evidence-666913c9dc25a1112db9c7a835805db6b96af5029f8422332efc01640de387a7.json",
     "evidence-c008188dfd0796edc7dc6f1357f8c3c864867b8559d82b058d5e2e0c13f2721b.json",
     "evidence-c4387b42741ccaa9cc4c3185511a6cb4b389a23eb462c0e783b033d442d75ffe.json",
-    "evidence-e8f695d745a93b476c29f5fe163001a077944db229797eefa0c27af7c64f54e3.json"
+    "evidence-e8f695d745a93b476c29f5fe163001a077944db229797eefa0c27af7c64f54e3.json",
+    "facts.json",
+    "source/summit_arc_investment_update.pdf"
   ],
   "confidence_state": {
     "auto_accept_fields": [],
     "auto_pass_document": true,
     "key_field_coverage_ratio": 1.0
   },
+  "documents": [
+    {
+      "disposition": {
+        "document_id": "pkg_pdf_mixed_001:doc:0",
+        "field_count": 5,
+        "file_name": "summit_arc_investment_update.pdf",
+        "queue_item_id": null,
+        "reason": "primary_extracted",
+        "role": "primary",
+        "status": "analysed"
+      },
+      "document_id": "pkg_pdf_mixed_001:doc:0",
+      "file_name": "summit_arc_investment_update.pdf"
+    },
+    {
+      "disposition": {
+        "document_id": "pkg_pdf_mixed_001:doc:1",
+        "field_count": null,
+        "file_name": "summit_arc_track_record.xlsx",
+        "queue_item_id": null,
+        "reason": "performance_unavailable",
+        "role": "performance_workbook",
+        "status": "unavailable"
+      },
+      "document_id": "pkg_pdf_mixed_001:doc:1",
+      "file_name": "summit_arc_track_record.xlsx"
+    }
+  ],
   "escalation_state": {
     "auto_pass_document": true,
     "escalate": false,
@@ -187,8 +217,9 @@
   "final_score": null,
   "github_issue": "stranske/Inv-Man-Intake#474",
   "identity_refs": [
-    "firm:firm_summit_arc_advisors",
-    "fund:fund_summit_arc_special_situations"
+    "manager:summit_arc_advisors",
+    "fund:summit_arc_special_situations",
+    "strategy:credit_long_short"
   ],
   "inputs": {
     "document_ids": [
@@ -224,7 +255,9 @@
       "evidence-666913c9dc25a1112db9c7a835805db6b96af5029f8422332efc01640de387a7.json",
       "evidence-c008188dfd0796edc7dc6f1357f8c3c864867b8559d82b058d5e2e0c13f2721b.json",
       "evidence-c4387b42741ccaa9cc4c3185511a6cb4b389a23eb462c0e783b033d442d75ffe.json",
-      "evidence-e8f695d745a93b476c29f5fe163001a077944db229797eefa0c27af7c64f54e3.json"
+      "evidence-e8f695d745a93b476c29f5fe163001a077944db229797eefa0c27af7c64f54e3.json",
+      "facts.json",
+      "source/summit_arc_investment_update.pdf"
     ],
     "manifest_ref": "artifact:manifest.json",
     "summary": {
@@ -235,7 +268,51 @@
   },
   "performance": {
     "benchmark_available": false,
+    "comparison": {
+      "audit": [],
+      "conflict_count": 0,
+      "conflict_percentage": null,
+      "document_row_count": 0,
+      "document_source": {
+        "document_id": "pkg_pdf_mixed_001:doc:0",
+        "file_name": "summit_arc_investment_update.pdf"
+      },
+      "escalate": false,
+      "overlap_count": 0,
+      "reason": "workbook_unavailable",
+      "status": "unavailable",
+      "threshold_percent": 5.0,
+      "unmatched_document_periods": [],
+      "unsupported_rows": [],
+      "workbook_source": {
+        "document_id": "pkg_pdf_mixed_001:doc:1",
+        "file_name": "summit_arc_track_record.xlsx"
+      }
+    },
     "comparison_available": false,
+    "comparisons": [
+      {
+        "audit": [],
+        "conflict_count": 0,
+        "conflict_percentage": null,
+        "document_row_count": 0,
+        "document_source": {
+          "document_id": "pkg_pdf_mixed_001:doc:0",
+          "file_name": "summit_arc_investment_update.pdf"
+        },
+        "escalate": false,
+        "overlap_count": 0,
+        "reason": "workbook_unavailable",
+        "status": "unavailable",
+        "threshold_percent": 5.0,
+        "unmatched_document_periods": [],
+        "unsupported_rows": [],
+        "workbook_source": {
+          "document_id": "pkg_pdf_mixed_001:doc:1",
+          "file_name": "summit_arc_track_record.xlsx"
+        }
+      }
+    ],
     "metrics": null,
     "monthly": null,
     "source": "submitted_workbook",
@@ -366,19 +443,28 @@
         "source_page": 3
       }
     },
-    "platform": "macOS-26.6.2-arm64-arm-64bit",
+    "platform": "Linux-7.0.0-1020-azure-x86_64-with-glibc2.43",
     "provider": "doc-lineage",
-    "python_version": "3.12.2",
+    "python_version": "3.14.10",
     "tool": "inv-man-ingest",
     "tool_version": "0.1.0"
   },
+  "reconciliation": {
+    "document_ids": [
+      "pkg_pdf_mixed_001:doc:0"
+    ],
+    "escalate": false,
+    "fields": [],
+    "reasons": [],
+    "status": "not_applicable"
+  },
   "repo": "stranske/Inv-Man-Intake",
-  "run_id": "run_565c51b45dfa4b439cee954f45d5ff9f",
+  "run_id": "run_af8053a8fc4866d9dab2cd32c2ced21b",
   "schema_version": "run-contract/v1",
-  "status": "success",
+  "status": "partial",
   "tool": "inv-man-ingest",
   "trace_refs": [
-    "trace:trace_9a49faeafc9341e8a28f08577c4f085d"
+    "trace:trace_4c274aee09dc427c9edd2501db6c6eb4"
   ],
   "warnings": [
     {
@@ -389,6 +475,11 @@
     {
       "code": "scoring:unavailable",
       "message": "scoring:unavailable",
+      "severity": "warning"
+    },
+    {
+      "code": "run:final_score:missing",
+      "message": "run:final_score:missing",
       "severity": "warning"
     }
   ]
