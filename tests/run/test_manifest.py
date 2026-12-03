@@ -48,6 +48,25 @@ def test_manifest_hashes_every_non_manifest_artifact(tmp_path: Path) -> None:
     assert "trace_id" in manifest
 
 
+def test_run_json_lists_facts_and_source_in_artifact_ids(tmp_path: Path) -> None:
+    bundle_path = stage_headless_reference_bundle(tmp_path)
+    output_dir = tmp_path / "out"
+    run_pipeline(bundle_path, output_dir=output_dir)
+
+    manifest = json.loads((output_dir / ARTIFACT_MANIFEST).read_text(encoding="utf-8"))
+    manifest_names = {entry["name"] for entry in manifest["artifacts"]}
+
+    run_payload = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
+    artifact_refs = set(run_payload["artifact_refs"])
+    artifact_ids = set(run_payload["outputs"]["artifact_ids"])
+
+    assert "facts.json" in manifest_names
+    source_names = {name for name in manifest_names if name.startswith("source/")}
+    assert source_names, "reference run must emit a primary source copy"
+    assert artifact_refs == manifest_names
+    assert artifact_ids == manifest_names
+
+
 def test_run_json_carries_manifest_pointer(tmp_path: Path) -> None:
     bundle_path = stage_headless_reference_bundle(tmp_path)
     output_dir = tmp_path / "out"

@@ -130,7 +130,7 @@ class RunResult:
             },
             "outputs": {
                 "manifest_ref": self.manifest,
-                "artifact_ids": [Path(ref).name for ref in self.artifact_refs],
+                "artifact_ids": [Path(ref).as_posix() for ref in self.artifact_refs],
                 "summary": {
                     "final_score": self.final_score,
                     "escalation_reason": self.escalation_state["reason"],
@@ -339,6 +339,11 @@ def _build_run_result(artifacts: V1SmokeArtifacts) -> RunResult:
             else:
                 facts.append(fee_fact)
 
+    late_artifact_refs = [ARTIFACT_FACTS]
+    primary_doc = artifacts.core_repository.get_document(extraction.source_doc_id)
+    if primary_doc is not None:
+        late_artifact_refs.append(f"{SOURCE_DIR_NAME}/{Path(primary_doc.file_name).name}")
+
     return RunResult(
         run_id=trace_context.run_id or trace_context.trace_id,
         inputs={
@@ -380,6 +385,7 @@ def _build_run_result(artifacts: V1SmokeArtifacts) -> RunResult:
             ARTIFACT_EXPLAINABILITY,
             ARTIFACT_QUEUE,
             *evidence_files,
+            *late_artifact_refs,
         ],
         manifest=f"artifact:{ARTIFACT_MANIFEST}",
         evidence_objects=evidence_objects,
