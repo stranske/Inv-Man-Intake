@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
+import shutil
 from pathlib import Path
 
 import pytest
 from tests.conftest import stage_headless_reference_bundle
 
+from inv_man_intake.emit.evidence_objects import evidence_object_filename
 from inv_man_intake.intake.versioning import compute_sha256
 from inv_man_intake.run import ARTIFACT_MANIFEST, run_pipeline
 from inv_man_intake.run_manifest import build_manifest
@@ -71,6 +74,51 @@ def test_run_json_carries_manifest_pointer(tmp_path: Path) -> None:
         for artifact_id in run_payload["outputs"]["artifact_ids"]
     )
     assert run_payload["manifest"] == f"artifact:{ARTIFACT_MANIFEST}"
+
+
+def test_runbook_named_artifact_inventory_matches_writer(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    fixtures = repo_root / "tests" / "fixtures"
+    bundle = json.loads(
+        (fixtures / "intake" / "pptx_primary_mixed_bundle.json").read_text(encoding="utf-8")
+    )
+    primary = "harborline_strategy_review.pptx"
+    bundle["files"] = [entry for entry in bundle["files"] if entry["file_name"] == primary]
+    shutil.copyfile(fixtures / "extraction" / primary, tmp_path / primary)
+    bundle_path = tmp_path / "bundle.json"
+    bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
+
+    output_dir = tmp_path / "out"
+    result = run_pipeline(bundle_path, output_dir=output_dir)
+    inventory = (
+        "run.json",
+        "metadata.json",
+        "threshold-summary.json",
+        "explainability.json",
+        "validation-queue.json",
+        "facts.json",
+        "evidence-<sha256>.json",
+        "source/<primary_file_name>",
+        "manifest.json",
+    )
+    evidence_files = {evidence_object_filename(item) for item in result.evidence_objects}
+    assert evidence_files, "the reference run must exercise evidence output"
+    written = {
+        file.relative_to(output_dir).as_posix() for file in output_dir.rglob("*") if file.is_file()
+    }
+    expected = set(inventory) - {"evidence-<sha256>.json", "source/<primary_file_name>"}
+    assert written == expected | evidence_files | {f"source/{primary}"}
+
+    runbook = (repo_root / "docs" / "runbooks" / "headless_ingest.md").read_text(encoding="utf-8")
+    layout = runbook.partition("\n## Output directory layout\n")[2].split("\n## ", 1)[0]
+    named_section, _, supporting_section = layout.partition(
+        "\n### Evidence, source, and manifest\n"
+    )
+    file_row = r"^\| `([^`]+)` \|"
+    named = tuple(re.findall(file_row, named_section, re.MULTILINE))
+    supporting = tuple(re.findall(file_row, supporting_section, re.MULTILINE))
+    assert named + supporting == inventory
+    assert f"### {len(named)} named JSON artifacts" in named_section.splitlines()
 
 
 def test_build_manifest_rejects_unsafe_artifact_refs(tmp_path: Path) -> None:

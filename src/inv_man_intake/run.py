@@ -2,10 +2,11 @@
 
 This module exposes :func:`run_pipeline`, the reusable core that executes the
 deterministic intake -> extraction -> thresholds -> performance -> queue ->
-scoring path for an arbitrary intake bundle and writes a single replayable
-``run.json``, standalone ``evidence-object/v1`` files, and the four named
-artifacts (``metadata.json``, ``threshold-summary.json``,
-``explainability.json``, ``validation-queue.json``) into an operator-supplied output directory.
+scoring path for an arbitrary intake bundle. It writes ``run.json``,
+``metadata.json``, ``threshold-summary.json``, ``explainability.json``,
+``validation-queue.json``, ``facts.json``, standalone ``evidence-object/v1``
+files, the primary document at ``source/<primary_file_name>``, and
+``manifest.json`` into an operator-supplied output directory.
 
 The orchestration itself lives in :func:`inv_man_intake.v1_smoke._run_pipeline_core`,
 which the acceptance smoke (``run_v1_smoke_pipeline``) also delegates to, so the
@@ -173,10 +174,9 @@ def run_pipeline(
 ) -> RunResult:
     """Run the intake pipeline for ``bundle_path`` and write artifacts to ``output_dir``.
 
-    Returns the :class:`RunResult`. Writes ``run.json``, one evidence object per
-    extracted field, and the four named artifact files into ``output_dir``
-    (created if missing). Reusing an output directory with saved queue review
-    progress is rejected before any artifacts are changed; use a new directory.
+    Returns the :class:`RunResult` and writes the artifacts listed in the module
+    docstring to ``output_dir`` (created if missing). Reusing an output directory
+    with saved queue review progress is rejected before any artifacts are changed.
 
     ``registry_db`` and ``document_store_root`` select durable mode and must be
     given together: the run registers documents in that on-disk SQLite registry
