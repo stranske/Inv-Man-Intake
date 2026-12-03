@@ -15,6 +15,8 @@ from inv_man_intake.run import run_pipeline
 _FIXTURE_ROOT = Path(__file__).resolve().parents[1] / "fixtures" / "real_documents"
 _REFERENCE_EMIT_FACTS_SHA256 = "10a893ac037e424b8662d011f9265fb12b1703526aaee9bb75f08057731d73a3"
 _REAL_EMIT_FACTS_SHA256 = "d1d1d1e2640929689adfb24ac2e8adb5de55ab5e85ff5cf59e22f4a695af902c"
+# Every test here except the source-integrity check runs production PDF extraction.
+_NEEDS_EXTRACTION = pytest.mark.usefixtures("production_extraction_extra")
 
 
 def _repo_root() -> Path:
@@ -68,6 +70,7 @@ def _assert_nj_bpea_ix_fee_fact(output_dir: Path) -> None:
     assert fact["document_id"] == f"document:{source['sha256']}"
 
 
+@_NEEDS_EXTRACTION
 def test_nj_bpea_ix_memo_gives_one_fee_fact(tmp_path: Path) -> None:
     bundle_path = _stage_nj_memo_bundle(tmp_path)
     output_dir = tmp_path / "out"
@@ -83,6 +86,7 @@ def test_committed_real_document_matches_sources() -> None:
     assert hashlib.sha256(content).hexdigest() == source["sha256"]
 
 
+@_NEEDS_EXTRACTION
 def test_acceptance_bash_emit_real_document_run_exit_and_fee(tmp_path: Path) -> None:
     """Acceptance #1145: ``bash scripts/emit_real_document_run.sh`` exits 0 with the pinned fee."""
 
@@ -103,6 +107,7 @@ def test_acceptance_bash_emit_real_document_run_exit_and_fee(tmp_path: Path) -> 
     assert fact["entity_ref"] == "fund:bpea_private_equity_fund_ix"
 
 
+@_NEEDS_EXTRACTION
 def test_emit_real_document_run_script_is_deterministic(tmp_path: Path) -> None:
     """Issue #1145: ``emit_real_document_run.sh`` must write a stable ``facts.json``."""
 
@@ -124,6 +129,7 @@ def test_emit_real_document_run_script_is_deterministic(tmp_path: Path) -> None:
     assert fact["entity_ref"] == "fund:bpea_private_equity_fund_ix"
 
 
+@_NEEDS_EXTRACTION
 def test_emit_real_document_run_script_matches_expected_facts(tmp_path: Path) -> None:
     """Acceptance #1145: the emit script's ``facts.json`` matches ``nj_bpea_ix.expected_facts.json``."""
 
@@ -132,6 +138,7 @@ def test_emit_real_document_run_script_matches_expected_facts(tmp_path: Path) ->
     _assert_nj_bpea_ix_fee_fact(out_dir)
 
 
+@_NEEDS_EXTRACTION
 def test_emit_real_document_run_matches_pipeline_facts(tmp_path: Path) -> None:
     """Issue #1145: the shell emitter and ``run_pipeline`` must agree on ``facts.json``."""
 
@@ -145,6 +152,7 @@ def test_emit_real_document_run_matches_pipeline_facts(tmp_path: Path) -> None:
     assert (pipeline_out / "facts.json").read_bytes() == (emit_out / "facts.json").read_bytes()
 
 
+@_NEEDS_EXTRACTION
 def test_emit_real_document_run_facts_hash_unchanged(tmp_path: Path) -> None:
     """Manager-Mosaic join tests will pin the NJ memo ``facts.json`` at this digest."""
 
@@ -154,6 +162,7 @@ def test_emit_real_document_run_facts_hash_unchanged(tmp_path: Path) -> None:
     assert digest == _REAL_EMIT_FACTS_SHA256
 
 
+@_NEEDS_EXTRACTION
 def test_emit_reference_run_facts_hash_unchanged(tmp_path: Path) -> None:
     """Manager-Mosaic pins the synthetic reference ``facts.json`` at this digest."""
 
@@ -163,6 +172,7 @@ def test_emit_reference_run_facts_hash_unchanged(tmp_path: Path) -> None:
     assert digest == _REFERENCE_EMIT_FACTS_SHA256
 
 
+@_NEEDS_EXTRACTION
 def test_nj_bpea_ix_memo_fee_pattern_deliberate_break_and_restore(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

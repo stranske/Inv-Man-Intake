@@ -24,6 +24,12 @@ def _ensure_extraction_doc_lineage() -> None:
             pytest.importorskip("doc_lineage.extract")
 
 
-@pytest.fixture(scope="session", autouse=True)
-def _production_extraction_extra_for_emit() -> None:
+@pytest.fixture(scope="session")
+def production_extraction_extra() -> None:
+    """Opt-in: request it only from tests that run production PDF extraction.
+
+    Not autouse, so tests under ``tests/emit`` that read no PDF (source integrity, fact
+    builders) still run when ``doc_lineage`` is absent outside CI.
+    """
+
     _ensure_extraction_doc_lineage()
