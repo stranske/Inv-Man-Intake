@@ -71,11 +71,15 @@ def test_run_json_lists_facts_and_source_in_artifact_ids(tmp_path: Path) -> None
     artifact_ids = set(run_payload["outputs"]["artifact_ids"])
 
     assert "facts.json" in manifest_names
+    assert "visual-artifacts.json" in manifest_names
     source_names = {name for name in manifest_names if name.startswith("source/")}
     assert source_names, "reference run must emit a primary source copy"
 
     assert "facts.json" in artifact_refs
     assert "facts.json" in artifact_ids
+    assert "visual-artifacts.json" in artifact_refs
+    assert "visual-artifacts.json" in artifact_ids
+    assert run_payload["visual_artifacts"] == {"count": 0, "items": []}
     for source_name in source_names:
         assert source_name in artifact_refs
         assert source_name in artifact_ids

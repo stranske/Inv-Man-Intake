@@ -29,6 +29,7 @@ _BYTE_IDENTICAL_ARTIFACTS = (
     "explainability.json",
     "validation-queue.json",
     "facts.json",
+    "visual-artifacts.json",
 )
 
 
@@ -137,6 +138,8 @@ def test_committed_reference_run_uses_derived_run_id(tmp_path: Path) -> None:
     assert manifest["run_id"] == expected_run_id
     assert run_payload["status"] == "partial"
     assert run_payload["final_score"] is None
+    assert run_payload["visual_artifacts"] == {"count": 0, "items": []}
+    assert "visual-artifacts.json" in {entry["name"] for entry in manifest["artifacts"]}
 
 
 def test_reference_run_id_stable_across_reruns(tmp_path: Path) -> None:

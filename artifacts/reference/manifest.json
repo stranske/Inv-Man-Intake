@@ -90,11 +90,11 @@
     },
     {
       "artifact_id": "run.json",
-      "bytes": 14815,
+      "bytes": 14934,
       "kind": "envelope",
       "name": "run.json",
       "path": "run.json",
-      "sha256": "5e4826d70189cdccdc98257546ff154c2de423dec4df52e34e75f8e92d329b43"
+      "sha256": "570ee5af00e2ae1ed8959d744af5fa4586ebf790275fed7ce9f95fe3cc57e298"
     },
     {
       "artifact_id": "source/summit_arc_investment_update.pdf",
@@ -119,10 +119,18 @@
       "name": "validation-queue.json",
       "path": "validation-queue.json",
       "sha256": "5befdffa31d6dbffa2d995e6a2a2c9532e0a60323472b83fd293ef3bd5190cfb"
+    },
+    {
+      "artifact_id": "visual-artifacts.json",
+      "bytes": 79,
+      "kind": "evidence",
+      "name": "visual-artifacts.json",
+      "path": "visual-artifacts.json",
+      "sha256": "85c0330b5b945ec817aa66a27afef2fcf598750c8e09ab3a97c49125448d69d6"
     }
   ],
   "run_id": "run_af8053a8fc4866d9dab2cd32c2ced21b",
   "schema_version": "artifact-manifest/v1",
   "tool": "inv-man-ingest",
-  "trace_id": "trace_4c274aee09dc427c9edd2501db6c6eb4"
+  "trace_id": "trace_4bc64f89d4af4e53b8ad5dc93b3282b2"
 }
