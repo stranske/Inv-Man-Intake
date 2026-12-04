@@ -3218,6 +3218,7 @@ def test_visual_artifacts_extraction_failure_surfaces_warning(
     run = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
     warning_codes = [entry["code"] for entry in run["warnings"]]
     assert any(code.startswith("visual_artifacts:extraction_failed:") for code in warning_codes)
+    assert "visual_artifacts" in run
     assert run["visual_artifacts"]["count"] == 0
     assert run["visual_artifacts"]["items"] == []
 
