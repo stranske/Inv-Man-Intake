@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -33,6 +34,22 @@ from inv_man_intake.v1_smoke import run_v1_smoke_pipeline
 )
 def test_parse_percent(value: str, expected: float | None) -> None:
     assert v1_smoke._parse_percent(value) == expected
+
+
+def _parse_percent_prefixed_search(value: str) -> float | None:
+    """Pre-issue-1147 parser: suffix ``re.search`` match, not a full percent token."""
+
+    match = re.search(r"(-?[0-9]+(?:\.[0-9]+)?)\s*%", value.strip())
+    return float(match.group(1)) / 100.0 if match else None
+
+
+def test_parse_percent_deliberate_break_rejects_prefixed_search_parser() -> None:
+    """Leading-decimal tokens must not normalize via the old suffix-only matcher."""
+
+    assert _parse_percent_prefixed_search(".5%") == 0.05
+    assert _parse_percent_prefixed_search("-.5%") == 0.05
+    assert v1_smoke._parse_percent(".5%") == 0.005
+    assert v1_smoke._parse_percent("-.5%") == -0.005
 
 
 def test_pptx_primary_bundle_reaches_scoring_without_escalation() -> None:
