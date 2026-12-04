@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -1502,10 +1503,28 @@ def test_ingest_score_baseline_management_fee_yields_decimal_0_0125(tmp_path: Pa
     bundle_path = tmp_path / "bundle.json"
     bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
 
-    run = _run_score(bundle_path, tmp_path / "out-base")
+    output = tmp_path / "out-base"
+    run = _run_score(bundle_path, output)
     fee_field = next(f for f in run["fields"] if f["key"] == "terms.management_fee")
     assert fee_field["value"] == "1.25%"
-    assert v1_smoke._parse_percent(fee_field["value"]) == pytest.approx(0.0125)
+    fee = v1_smoke._parse_percent(fee_field["value"])
+    assert fee == pytest.approx(0.0125)
+
+    aum_field = next(f for f in run["fields"] if f["key"] == "operations.aum")
+    aum = v1_smoke._parse_aum(aum_field["value"])
+    assert aum is not None
+    aum_score = v1_smoke._clamp01((math.log10(aum) - 6.0) / 4.0)
+    operational_score = round(
+        v1_smoke._clamp01(0.6 * aum_score + 0.4 * v1_smoke._clamp01(1.0 - fee / 0.03)),
+        6,
+    )
+    explainability = json.loads((output / "explainability.json").read_text(encoding="utf-8"))
+    operational = next(
+        item for item in explainability["components"] if item["component"] == "operational_quality"
+    )
+    assert operational["contribution"] == pytest.approx(
+        round(operational["weight"] * operational_score, 6)
+    )
 
 
 def test_ingest_score_fee_change_changes_only_operational_component(tmp_path: Path) -> None:
