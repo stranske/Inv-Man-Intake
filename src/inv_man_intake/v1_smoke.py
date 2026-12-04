@@ -1782,7 +1782,9 @@ def _ooxml_zip_kind(content: bytes) -> str:
     return "zip"
 
 
-def _fixture_performance_series() -> tuple[PerformancePayload, PerformanceSeries, PerformanceSeries]:
+def _fixture_performance_series() -> (
+    tuple[PerformancePayload, PerformanceSeries, PerformanceSeries]
+):
     xlsx = PerformanceSeries(
         "monthly",
         (

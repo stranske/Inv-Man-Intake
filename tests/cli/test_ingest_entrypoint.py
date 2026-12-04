@@ -1295,7 +1295,10 @@ def test_ingest_quarterly_annual_returns(tmp_path: Path, frequencies: tuple[str,
             {"as_of": "2023-12-31", "value": 0.18, "source_file_name": workbook_name},
         ],
     }
-    assert mixed == {**monthly_only, **{frequency: expected[frequency] for frequency in frequencies}}
+    assert mixed == {
+        **monthly_only,
+        **{frequency: expected[frequency] for frequency in frequencies},
+    }
 
 
 def test_ingest_quarterly_annual_without_monthly_is_unavailable(tmp_path: Path) -> None:
