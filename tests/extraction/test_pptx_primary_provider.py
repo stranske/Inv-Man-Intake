@@ -26,12 +26,21 @@ def test_pptx_primary_provider_satisfies_extraction_protocol() -> None:
     assert provider.name == "pptx-primary"
 
 
-def test_pptx_primary_provider_extracts_real_pptx_bytes_with_provenance() -> None:
+@pytest.mark.parametrize("net_return", ["8.40%", "-.5%"])
+def test_pptx_primary_provider_extracts_real_pptx_bytes_with_provenance(net_return: str) -> None:
     provider = PptxPrimaryExtractionProvider()
+    deck = _FIXTURE_ROOT / "harborline_strategy_review.pptx"
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(deck) as original, zipfile.ZipFile(buffer, "w") as updated:
+        for member in original.infolist():
+            data = original.read(member)
+            if member.filename == "ppt/slides/slide1.xml":
+                data = data.replace(b"8.40%", net_return.encode())
+            updated.writestr(member, data)
 
     result = provider.extract(
         source_doc_id="doc_pptx_1",
-        content=(_FIXTURE_ROOT / "harborline_strategy_review.pptx").read_bytes(),
+        content=buffer.getvalue(),
     )
 
     assert isinstance(result, ExtractedDocumentResult)
@@ -41,6 +50,9 @@ def test_pptx_primary_provider_extracts_real_pptx_bytes_with_provenance() -> Non
     assert fields["strategy.asset_class"].value == "credit"
     assert fields["strategy.asset_class"].source_page == 1
     assert fields["terms.management_fee"].value == "1.25%"
+    assert fields["performance.net_return_1y"].value == net_return
+    assert fields["performance.net_return_1y"].source_page == 1
+    assert fields["performance.net_return_1y"].confidence == 0.90
     assert fields["operations.aum"].value == "$750M"
     assert fields["operations.aum"].source_page == 2
     assert all(field.source_page >= 1 for field in result.fields)

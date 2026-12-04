@@ -74,9 +74,15 @@ A production score requires all of the following:
   requiring operator confirmation remains unavailable until that existing
   gate is satisfied.
 
-Let `clamp(x) = max(0, min(1, x))`. Percent inputs use decimal fractions
-(1.25% = 0.0125). Components are rounded to six decimals before canonical
-weighting:
+Management fee and one-year net return must each be a complete percentage
+token matching `[+-]?[0-9]*\.?[0-9]+\s*%` after stripping surrounding whitespace.
+The sign and decimal point are optional, with at least one digit after the
+decimal point when present. Scoring divides the signed number by 100
+(`1.25%` becomes `0.0125` and `-.5%` becomes `-0.005`). Malformed tokens
+such as `abc5%` and `1.2.3%` make the score unavailable.
+
+Let `clamp(x) = max(0, min(1, x))`. Components are rounded to six decimals
+before canonical weighting.
 
 | Component | Current deterministic calculation |
 | --- | --- |

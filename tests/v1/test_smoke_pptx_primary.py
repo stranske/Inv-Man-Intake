@@ -13,6 +13,28 @@ from inv_man_intake.observability import InMemoryTraceSink, Tracer, new_trace_co
 from inv_man_intake.v1_smoke import run_v1_smoke_pipeline
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (".5%", 0.005),
+        ("-.5%", -0.005),
+        ("+.5%", 0.005),
+        ("1.25%", 0.0125),
+        ("-1.25%", -0.0125),
+        (" 5 % ", 0.05),
+        ("abc5%", None),
+        ("1.2.3%", None),
+        ("1.%", None),
+        ("--5%", None),
+        ("5% extra", None),
+        ("5% 6%", None),
+        ("5", None),
+    ],
+)
+def test_parse_percent(value: str, expected: float | None) -> None:
+    assert v1_smoke._parse_percent(value) == expected
+
+
 def test_pptx_primary_bundle_reaches_scoring_without_escalation() -> None:
     artifacts = run_v1_smoke_pipeline(
         fixture_root=Path("tests/fixtures/intake"),

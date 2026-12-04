@@ -1532,6 +1532,57 @@ def test_ingest_score_net_return_change_changes_only_risk_adjusted_component(
     assert changed["final_score"] < baseline["final_score"]
 
 
+def test_ingest_score_signed_leading_decimal(tmp_path: Path) -> None:
+    from zipfile import ZipFile
+
+    bundle = json.loads(
+        Path("tests/fixtures/intake/pptx_primary_mixed_bundle.json").read_text(encoding="utf-8")
+    )
+    bundle["files"] = [
+        entry
+        for entry in bundle["files"]
+        if entry["role"] in {"investment_deck", "performance_track_record"}
+    ]
+    deck_name, workbook_name = (entry["file_name"] for entry in bundle["files"])
+    bundle_path = tmp_path / "bundle.json"
+    bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
+
+    with (
+        ZipFile(_production_fixture(deck_name)) as original,
+        ZipFile(tmp_path / deck_name, "w") as updated,
+    ):
+        for member in original.infolist():
+            data = original.read(member)
+            if member.filename == "ppt/slides/slide1.xml":
+                data = data.replace(b"Net return 1y: 8.40%", b"Net Return 1Y: -.5%")
+            updated.writestr(member, data)
+    _write_performance_workbook(
+        tmp_path / workbook_name,
+        [("2024-01-31", 0.01), ("2024-02-29", -0.01), ("2024-03-31", 0.0)],
+    )
+
+    output = tmp_path / "out"
+    run = _run_score(bundle_path, output)
+    explainability = json.loads((output / "explainability.json").read_text(encoding="utf-8"))
+    risk_adjusted = next(
+        item
+        for item in explainability["components"]
+        if item["component"] == "risk_adjusted_returns"
+    )
+    # The zero-mean workbook makes both Sharpe and Sortino zero. The 30% credit
+    # weight applies to 0.8 * 0.5 + 0.2 * (0.5 - 0.005 / 0.20) = 0.495.
+    assert risk_adjusted["contribution"] == pytest.approx(0.1485)
+
+    key = "performance.net_return_1y"
+    field = next(field for field in run["fields"] if field["key"] == key)
+    assert field["value"] == "-.5%"
+    evidence = [
+        json.loads(path.read_text(encoding="utf-8")) for path in output.glob("evidence-*.json")
+    ]
+    net_return_evidence = next(item for item in evidence if item["fact_ref"] == key)
+    assert net_return_evidence["excerpt"] == "Net Return 1Y: -.5%"
+
+
 def test_ingest_score_key_person_change_changes_only_team_component(tmp_path: Path) -> None:
     baseline = _run_score(_write_score_bundle(tmp_path, name="bundle-base"), tmp_path / "out-base")
     changed = _run_score(
