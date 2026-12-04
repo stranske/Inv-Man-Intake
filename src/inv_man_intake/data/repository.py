@@ -26,6 +26,11 @@ class CoreRepository:
         self._connection.execute("PRAGMA foreign_keys = ON")
         self._defer_commits = False
 
+    def close_connection(self) -> None:
+        """Close the underlying SQLite connection (idempotent after first close)."""
+
+        self._connection.close()
+
     def run_write_serialized(self, operation: Callable[[], _T]) -> _T:
         """Run one write-critical section with SQLite write locking across connections."""
         previous = self._defer_commits

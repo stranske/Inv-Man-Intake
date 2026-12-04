@@ -334,7 +334,7 @@ def _run_pipeline_core(
     try:
         visual_artifact_repository = (
             VisualArtifactRepository(registry_connection)
-            if registry_connection is not None
+            if registry_db is not None and registry_connection is not None
             else None
         )
         artifacts = _run_pipeline_stages(

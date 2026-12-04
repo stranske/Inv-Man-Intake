@@ -257,6 +257,8 @@ def run_pipeline(
     finally:
         if artifacts.registry_connection is not None:
             artifacts.registry_connection.close()
+        else:
+            artifacts.core_repository.close_connection()
     return result
 
 
