@@ -43,13 +43,17 @@ def _parse_percent_prefixed_search(value: str) -> float | None:
     return float(match.group(1)) / 100.0 if match else None
 
 
+_LEGACY_PERCENT_SUFFIX_SEARCH = re.compile(r're\.search\(r"\(-\?\[0-9\]\+')
+
+
 def test_parse_percent_v1_smoke_source_omits_legacy_prefixed_search_regex() -> None:
     """Production parser must not regress to suffix ``re.search`` percent matching."""
 
     source = Path(v1_smoke.__file__).read_text(encoding="utf-8")
-    assert 're.search(r"(-?[0-9]+(?:\\.[0-9]+)?)\\s*%"' not in source
+    assert _LEGACY_PERCENT_SUFFIX_SEARCH.search(source) is None
     assert "def _parse_percent" in source
     assert "re.fullmatch" in source
+    assert "[0-9]*\\.?[0-9]+" in source
 
 
 def test_parse_percent_deliberate_break_rejects_prefixed_search_parser() -> None:

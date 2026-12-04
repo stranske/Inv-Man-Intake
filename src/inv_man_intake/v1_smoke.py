@@ -1895,7 +1895,7 @@ def _workbook_component_provenance(workbook_ref: str) -> ComponentProvenance:
 
 
 def _parse_percent(value: str) -> float | None:
-    match = re.fullmatch(r"([+-]?(?:[0-9]*\.)?[0-9]+)\s*%", value.strip())
+    match = re.fullmatch(r"([+-]?[0-9]*\.?[0-9]+)\s*%", value.strip())
     return float(match.group(1)) / 100.0 if match else None
 
 
