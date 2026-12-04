@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 from scripts.validate_run_contract import main as validate_shared_run_contract
 
+from inv_man_intake import v1_smoke
 from inv_man_intake.cli.ingest import main
 from inv_man_intake.emit.identity_refs import normalize_legacy_identity_refs
 from inv_man_intake.run_manifest import build_manifest
@@ -1576,6 +1577,7 @@ def test_ingest_score_signed_leading_decimal(tmp_path: Path) -> None:
     key = "performance.net_return_1y"
     field = next(field for field in run["fields"] if field["key"] == key)
     assert field["value"] == "-.5%"
+    assert v1_smoke._parse_percent(field["value"]) == pytest.approx(-0.005)
     evidence_pointer = run["provenance"]["evidence"][key]
     assert evidence_pointer["snippet"] == "Net Return 1Y: -.5%"
     assert field["snippet"] == evidence_pointer["snippet"]
