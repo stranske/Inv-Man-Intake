@@ -1576,11 +1576,15 @@ def test_ingest_score_signed_leading_decimal(tmp_path: Path) -> None:
     key = "performance.net_return_1y"
     field = next(field for field in run["fields"] if field["key"] == key)
     assert field["value"] == "-.5%"
+    evidence_pointer = run["provenance"]["evidence"][key]
+    assert evidence_pointer["snippet"] == "Net Return 1Y: -.5%"
+    assert field["snippet"] == evidence_pointer["snippet"]
     evidence = [
         json.loads(path.read_text(encoding="utf-8")) for path in output.glob("evidence-*.json")
     ]
     net_return_evidence = next(item for item in evidence if item["fact_ref"] == key)
-    assert net_return_evidence["excerpt"] == "Net Return 1Y: -.5%"
+    assert net_return_evidence["excerpt"] == evidence_pointer["snippet"]
+    assert "-.5%" in net_return_evidence["excerpt"]
 
 
 def test_ingest_score_key_person_change_changes_only_team_component(tmp_path: Path) -> None:
