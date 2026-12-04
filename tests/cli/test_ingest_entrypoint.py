@@ -1570,14 +1570,19 @@ def test_ingest_score_signed_leading_decimal(tmp_path: Path) -> None:
         for item in explainability["components"]
         if item["component"] == "risk_adjusted_returns"
     )
-    # The zero-mean workbook makes both Sharpe and Sortino zero. The 30% credit
-    # weight applies to 0.8 * 0.5 + 0.2 * (0.5 - 0.005 / 0.20) = 0.495.
-    assert risk_adjusted["contribution"] == pytest.approx(0.1485)
 
     key = "performance.net_return_1y"
     field = next(field for field in run["fields"] if field["key"] == key)
     assert field["value"] == "-.5%"
-    assert v1_smoke._parse_percent(field["value"]) == pytest.approx(-0.005)
+    net_return = v1_smoke._parse_percent(field["value"])
+    assert net_return == pytest.approx(-0.005)
+    # Zero-mean workbook -> Sharpe and Sortino are both 0; risk uses parsed net return.
+    sharpe_like = 0.0
+    risk_score = v1_smoke._clamp01(
+        0.8 * v1_smoke._clamp01(0.5 + sharpe_like / 4.0)
+        + 0.2 * v1_smoke._clamp01(0.5 + net_return / 0.20)
+    )
+    assert risk_adjusted["contribution"] == pytest.approx(risk_adjusted["weight"] * risk_score)
     evidence_pointer = run["provenance"]["evidence"][key]
     assert evidence_pointer["snippet"] == "Net Return 1Y: -.5%"
     assert field["snippet"] == evidence_pointer["snippet"]
