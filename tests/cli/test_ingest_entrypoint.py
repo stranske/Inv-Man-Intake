@@ -3312,6 +3312,8 @@ def test_visual_artifacts_deliberate_break_skipping_stage_fails(
     broken_dir = tmp_path / "broken"
     assert main([str(bundle_path), "--out", str(broken_dir)]) == 0
     broken = json.loads((broken_dir / "run.json").read_text(encoding="utf-8"))
+    assert broken["visual_artifacts"]["count"] == 0
+    assert broken["visual_artifacts"]["items"] == []
     with pytest.raises(AssertionError):
         _assert_visual_dual_run_labels(broken)
 
@@ -3319,6 +3321,7 @@ def test_visual_artifacts_deliberate_break_skipping_stage_fails(
     restored_dir = tmp_path / "restored"
     assert main([str(bundle_path), "--out", str(restored_dir)]) == 0
     restored = json.loads((restored_dir / "run.json").read_text(encoding="utf-8"))
+    assert restored["visual_artifacts"]["count"] == 2
     _assert_visual_dual_run_labels(restored)
 
 
