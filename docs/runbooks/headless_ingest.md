@@ -163,6 +163,13 @@ closed until an operator explicitly confirms the series:
 | `validation-queue.json` | Analyst validation queue items for this run (`pending_triage` items for each escalation reason, such as threshold escalation, performance conflict or operator confirmation required). Re-using an `--out` directory whose queue has saved review progress is rejected. |
 | `facts.json` | The `fact-set/v1` payload for analyst review, including the provenance-backed management fee when available. |
 
+The `run.json` performance section includes `quarterly` and `annual` arrays when
+those returns are present in the submitted XLSX. Each observation records the
+period-end date in `as_of`, the decimal return in `value`, and the workbook name
+in `source_file_name`. A workbook with monthly rows alone emits neither optional
+key. If the workbook has no monthly rows, performance is `unavailable` and the
+run emits a `performance:unavailable` warning.
+
 ### Evidence, source, and manifest
 
 | File | Contents |
