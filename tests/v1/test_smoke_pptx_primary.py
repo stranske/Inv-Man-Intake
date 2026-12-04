@@ -50,6 +50,9 @@ def test_parse_percent_deliberate_break_rejects_prefixed_search_parser() -> None
     assert _parse_percent_prefixed_search("-.5%") == 0.05
     assert v1_smoke._parse_percent(".5%") == 0.005
     assert v1_smoke._parse_percent("-.5%") == -0.005
+    # Ordinary tokens with a leading digit must stay unchanged across parsers.
+    assert _parse_percent_prefixed_search("1.25%") == 0.0125
+    assert v1_smoke._parse_percent("1.25%") == 0.0125
 
 
 def test_pptx_primary_bundle_reaches_scoring_without_escalation() -> None:
