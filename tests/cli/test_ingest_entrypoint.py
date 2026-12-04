@@ -1483,6 +1483,14 @@ def test_ingest_score_within_class_aum_change_changes_operational_component(
     assert changed["final_score"] != pytest.approx(baseline["final_score"])
 
 
+def test_ingest_score_baseline_management_fee_yields_decimal_0_0125(tmp_path: Path) -> None:
+    """Ordinary ``1.25%`` management fee must normalize to 0.0125 on the scoring path."""
+    baseline = _run_score(_write_score_bundle(tmp_path, name="bundle-base"), tmp_path / "out-base")
+    fee_field = next(f for f in baseline["fields"] if f["key"] == "terms.management_fee")
+    assert fee_field["value"] == "1.25%"
+    assert v1_smoke._parse_percent(fee_field["value"]) == pytest.approx(0.0125)
+
+
 def test_ingest_score_fee_change_changes_only_operational_component(tmp_path: Path) -> None:
     baseline = _run_score(_write_score_bundle(tmp_path, name="bundle-base"), tmp_path / "out-base")
     changed = _run_score(
