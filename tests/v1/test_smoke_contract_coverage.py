@@ -401,6 +401,33 @@ def test_evidence_backed_negative_net_return_lowers_risk_adjusted_only() -> None
         assert negative[name] == pytest.approx(baseline[name]), name
 
 
+def test_evidence_backed_signed_leading_decimal_net_return_normalizes_negative() -> None:
+    """Leading-decimal percent tokens must keep sign when fed into risk-adjusted scoring."""
+
+    baseline = _derived_scores()
+    signed_decimal = _derived_scores(
+        extraction=_derived_extraction(**{"performance.net_return_1y": {"value": "-.5%"}})
+    )
+    assert baseline is not None and signed_decimal is not None
+    # sharpe_like=1.2; net_return=-0.005 -> 0.8*0.8 + 0.2*clamp01(0.5-0.005/0.20) = 0.735.
+    assert signed_decimal["risk_adjusted_returns"] == pytest.approx(0.735)
+    assert signed_decimal["risk_adjusted_returns"] < baseline["risk_adjusted_returns"]
+    for name in (
+        "performance_consistency",
+        "operational_quality",
+        "transparency",
+        "team_experience",
+    ):
+        assert signed_decimal[name] == pytest.approx(baseline[name]), name
+
+
+def test_scoring_explainability_contract_documents_percent_token_grammar() -> None:
+    text = Path("docs/contracts/scoring_explainability.md").read_text(encoding="utf-8")
+    assert r"[+-]?[0-9]*\.?[0-9]+\s*%" in text
+    assert "`-.5%` becomes `-0.005`" in text
+    assert "`1.25%` becomes `0.0125`" in text
+
+
 def test_evidence_backed_zero_aum_is_unavailable() -> None:
     extraction = _derived_extraction(**{"operations.aum": {"value": "$0"}})
     assert _derived_scores(extraction=extraction) is None
