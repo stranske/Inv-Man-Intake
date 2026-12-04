@@ -166,6 +166,13 @@ closed until an operator explicitly confirms the series:
 | `facts.json` | The `fact-set/v1` payload for analyst review, including the provenance-backed management fee when available. |
 | `visual-artifacts.json` | The `visual-artifacts/v1` envelope listing every classified PDF/PPTX image with labels, confidence, and source page or slide metadata. |
 
+The `run.json` performance section includes `quarterly` and `annual` arrays when
+those returns are present in the submitted XLSX. Each observation records the
+period-end date in `as_of`, the decimal return in `value`, and the workbook name
+in `source_file_name`. A workbook with monthly rows alone emits neither optional
+key. If the workbook has no monthly rows, performance is `unavailable` and the
+run emits a `performance:unavailable` warning.
+
 ### Evidence, source, and manifest
 
 | File | Contents |

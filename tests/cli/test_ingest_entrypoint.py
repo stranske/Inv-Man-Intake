@@ -1240,16 +1240,84 @@ def test_ingest_rejected_registration_stops_before_extraction(
     assert not output_dir.exists(), "rejected intake must not emit successful run artifacts"
 
 
-def _write_performance_workbook(path: Path, rows: list[tuple[object, ...]]) -> None:
+def _write_performance_workbook(
+    path: Path, rows: list[tuple[object, ...]], *, include_frequency: bool = False
+) -> None:
     from openpyxl import Workbook
 
     workbook = Workbook()
     sheet = workbook.active
-    sheet.append(("as_of", "value"))
+    sheet.append(("as_of", "value", "frequency") if include_frequency else ("as_of", "value"))
     for row in rows:
         sheet.append(row)
     workbook.save(path)
     workbook.close()
+
+
+@pytest.mark.parametrize("frequencies", [("quarterly", "annual"), ("quarterly",), ("annual",)])
+def test_ingest_quarterly_annual_returns(tmp_path: Path, frequencies: tuple[str, ...]) -> None:
+    bundle_path = _write_external_layout_bundle(tmp_path / "bundle-root")
+    bundle = json.loads(bundle_path.read_text())
+    workbook_name = "submitted-manager-returns.xlsx"
+    for entry in bundle["files"]:
+        if entry["role"] == "performance_track_record":
+            entry["file_name"] = workbook_name
+    bundle_path.write_text(json.dumps(bundle))
+    workbook_path = bundle_path.parent / workbook_name
+
+    monthly_rows = [("2024-01-31", 0.12), ("2024-02-29", -0.07), ("2024-03-31", 0.03)]
+    _write_performance_workbook(workbook_path, monthly_rows)
+    monthly_out = tmp_path / "monthly-only"
+    assert main([str(bundle_path), "--out", str(monthly_out)]) == 0
+    monthly_only = json.loads((monthly_out / "run.json").read_text())["performance"]
+    assert monthly_only["monthly"] == [
+        {"as_of": as_of, "value": value} for as_of, value in monthly_rows
+    ]
+    assert monthly_only["status"] == "available"
+    assert "quarterly" not in monthly_only
+    assert "annual" not in monthly_only
+
+    optional_rows = {
+        "quarterly": ("2024-02-15", 0.09, "quarterly"),
+        "annual": ("2023-05-20", 0.18, "annual"),
+    }
+    rows = [(as_of, value, "monthly") for as_of, value in monthly_rows]
+    rows.extend(optional_rows[frequency] for frequency in frequencies)
+    _write_performance_workbook(workbook_path, rows, include_frequency=True)
+    mixed_out = tmp_path / "mixed"
+    assert main([str(bundle_path), "--out", str(mixed_out)]) == 0
+    mixed = json.loads((mixed_out / "run.json").read_text())["performance"]
+    expected = {
+        "quarterly": [
+            {"as_of": "2024-03-31", "value": 0.09, "source_file_name": workbook_name},
+        ],
+        "annual": [
+            {"as_of": "2023-12-31", "value": 0.18, "source_file_name": workbook_name},
+        ],
+    }
+    assert mixed == {
+        **monthly_only,
+        **{frequency: expected[frequency] for frequency in frequencies},
+    }
+
+
+def test_ingest_quarterly_annual_without_monthly_is_unavailable(tmp_path: Path) -> None:
+    bundle_path = _write_external_layout_bundle(tmp_path / "bundle-root")
+    _write_performance_workbook(
+        bundle_path.parent / "summit_arc_track_record.xlsx",
+        [("2024-03-31", 0.09, "quarterly"), ("2024-12-31", 0.18, "annual")],
+        include_frequency=True,
+    )
+    output_dir = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output_dir)]) == 0
+    run = json.loads((output_dir / "run.json").read_text())
+    performance = run["performance"]
+    assert performance["status"] == "unavailable"
+    assert performance["monthly"] is None
+    assert performance["metrics"] is None
+    assert "quarterly" not in performance
+    assert "annual" not in performance
+    assert any(warning["code"] == "performance:unavailable" for warning in run["warnings"])
 
 
 @pytest.mark.parametrize(

@@ -372,10 +372,22 @@ def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
             confirmation_payload["note"] = confirmation.note
         explainability["operator_confirmation"] = confirmation_payload
 
+    performance = dict(artifacts.performance)
+    if artifacts.normalized is not None and artifacts.performance_workbook is not None:
+        for series in (artifacts.normalized.quarterly, artifacts.normalized.annual):
+            if series is not None:
+                performance[series.frequency] = [
+                    {
+                        "as_of": point.as_of.isoformat(),
+                        "value": point.value,
+                        "source_file_name": artifacts.performance_workbook.file_name,
+                    }
+                    for point in series.points
+                ]
     warnings = (
         _collect_warnings(registration=registration, decision=decision)
         + list(artifacts.visual_artifact_warnings)
-        + (["performance:unavailable"] if artifacts.performance["monthly"] is None else [])
+        + (["performance:unavailable"] if performance["monthly"] is None else [])
         + (["scoring:unavailable", "run:final_score:missing"] if score is None else [])
     )
     if artifacts.operator_confirmation_rejection is not None:
@@ -464,7 +476,7 @@ def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
         manifest=f"artifact:{ARTIFACT_MANIFEST}",
         evidence_objects=evidence_objects,
         facts=tuple(facts),
-        performance=artifacts.performance,
+        performance=performance,
         documents=[
             {
                 "document_id": disposition.document_id,
