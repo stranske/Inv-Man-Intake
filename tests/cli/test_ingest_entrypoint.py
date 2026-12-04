@@ -3326,13 +3326,34 @@ def test_visual_artifacts_durable_registry_is_idempotent(tmp_path: Path) -> None
     import sqlite3
 
     bundle_path = _write_visual_dual_pptx_bundle(tmp_path)
-    assert (
-        main([str(bundle_path), "--out", str(tmp_path / "out-one"), *_durable_args(tmp_path)]) == 0
-    )
+    first_out = tmp_path / "out-one"
+    assert main([str(bundle_path), "--out", str(first_out), *_durable_args(tmp_path)]) == 0
+    run = json.loads((first_out / "run.json").read_text(encoding="utf-8"))
+    visuals_file = json.loads((first_out / "visual-artifacts.json").read_text(encoding="utf-8"))
+    run_ids = {item["artifact_id"] for item in run["visual_artifacts"]["items"]}
+    file_by_id = {entry["artifact_id"]: entry for entry in visuals_file["artifacts"]}
+    assert len(run_ids) == 2
+
+    registry_db = tmp_path / "registry" / "reg.sqlite"
+    connection = sqlite3.connect(registry_db)
+    try:
+        rows = connection.execute(
+            "SELECT artifact_id, document_id, sha256 FROM visual_artifacts ORDER BY artifact_id"
+        ).fetchall()
+    finally:
+        connection.close()
+    assert len(rows) == 2
+    for artifact_id, document_id, sha256 in rows:
+        assert artifact_id in run_ids
+        run_item = next(
+            item for item in run["visual_artifacts"]["items"] if item["artifact_id"] == artifact_id
+        )
+        assert document_id == run_item["source_doc_id"]
+        assert sha256 == file_by_id[artifact_id]["sha256"]
+
     assert (
         main([str(bundle_path), "--out", str(tmp_path / "out-two"), *_durable_args(tmp_path)]) == 0
     )
-    registry_db = tmp_path / "registry" / "reg.sqlite"
     connection = sqlite3.connect(registry_db)
     try:
         count = connection.execute("SELECT COUNT(*) FROM visual_artifacts").fetchone()[0]
