@@ -3153,6 +3153,42 @@ _VISUAL_BOILERPLATE_BYTES = (
     b"Confidential. For professional investors. Terms of use. All rights reserved."
 )
 _HARBORLINE_DECK = "harborline_strategy_review.pptx"
+_SUMMIT_PDF = "summit_arc_investment_update.pdf"
+
+
+def _augment_pdf_with_dual_visual_images(*, source: Path, target: Path) -> None:
+    """Append classified JPEG-like streams and wire them to the first two pages."""
+
+    base = source.read_bytes()
+    object_ids = [int(match) for match in re.findall(rb"(\d+) 0 obj", base)]
+    informative_id, boilerplate_id = max(object_ids) + 1, max(object_ids) + 2
+    extra_objects = b""
+    for image_id, payload in (
+        (informative_id, _VISUAL_INFORMATIVE_BYTES),
+        (boilerplate_id, _VISUAL_BOILERPLATE_BYTES),
+    ):
+        extra_objects += (
+            f"{image_id} 0 obj\n<< /Subtype /Image /Filter /DCTDecode /Length {len(payload)} >>\n"
+            f"stream\n".encode() + payload + b"\nendstream\nendobj\n"
+        )
+    xref_index = base.rfind(b"\nxref\n")
+    if xref_index < 0:
+        raise ValueError(f"conforming PDF missing xref table: {source}")
+    merged = base[:xref_index] + extra_objects + base[xref_index:]
+    for page_object, image_id, xobject_name in (
+        (3, informative_id, "ImVis1"),
+        (4, boilerplate_id, "ImVis2"),
+    ):
+        marker = f"{page_object} 0 obj".encode()
+        start = merged.find(marker)
+        page_header = merged[start : start + 400]
+        patched_header = page_header.replace(
+            b"/Resources <<\n/Font 1 0 R",
+            (f"/Resources <<\n/XObject << /{xobject_name} {image_id} 0 R >>\n/Font 1 0 R").encode(),
+            1,
+        )
+        merged = merged[:start] + patched_header + merged[start + len(page_header) :]
+    target.write_bytes(merged)
 
 
 def _augment_pptx_with_dual_visual_images(*, source: Path, target: Path) -> None:
@@ -3186,6 +3222,22 @@ def _augment_pptx_with_dual_visual_images(*, source: Path, target: Path) -> None
                 ),
             )
             updated.writestr(rel_path, patched.encode("utf-8"))
+
+
+def _write_visual_dual_pdf_bundle(tmp_path: Path) -> Path:
+    pdf_path = tmp_path / _SUMMIT_PDF
+    _augment_pdf_with_dual_visual_images(
+        source=_production_fixture(_SUMMIT_PDF),
+        target=pdf_path,
+    )
+    bundle = json.loads(
+        Path("tests/fixtures/intake/pdf_primary_mixed_bundle.json").read_text(encoding="utf-8")
+    )
+    bundle["package_id"] = f"{bundle['package_id']}_visual_dual_pdf"
+    bundle["files"] = [entry for entry in bundle["files"] if entry["file_name"] == _SUMMIT_PDF]
+    bundle_path = tmp_path / "visual_dual_pdf_bundle.json"
+    bundle_path.write_text(json.dumps(bundle, indent=2) + "\n", encoding="utf-8")
+    return bundle_path
 
 
 def _write_visual_dual_pptx_bundle(tmp_path: Path) -> Path:
@@ -3222,6 +3274,19 @@ def _write_pptx_only_bundle(tmp_path: Path) -> Path:
 def _assert_visual_dual_run_labels(run: dict) -> None:
     labels = {item["label"] for item in run["visual_artifacts"]["items"]}
     assert labels == {"informative", "boilerplate"}
+
+
+def test_visual_artifacts_pdf_primary_lists_labels_with_source_page(tmp_path: Path) -> None:
+    bundle_path = _write_visual_dual_pdf_bundle(tmp_path)
+    output_dir = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output_dir)]) == 0
+
+    run = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
+    _assert_visual_dual_run_labels(run)
+    for item in run["visual_artifacts"]["items"]:
+        assert "source_page" in item
+        assert item["source_page"] >= 1
+        assert "source_slide" not in item
 
 
 def test_visual_artifacts_run_lists_informative_and_boilerplate_with_manifest_hash(
