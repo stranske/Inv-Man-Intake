@@ -3136,17 +3136,18 @@ def _write_visual_dual_pptx_bundle(tmp_path: Path) -> Path:
     return bundle_path
 
 
-def _write_pdf_only_bundle(tmp_path: Path, *, pdf_bytes: bytes) -> Path:
-    bundle_path = _write_external_layout_bundle(tmp_path / "bundle-root")
-    payload = json.loads(bundle_path.read_text(encoding="utf-8"))
-    payload["files"] = [
-        entry
-        for entry in payload["files"]
-        if entry["file_name"] == "summit_arc_investment_update.pdf"
-    ]
-    pdf_path = bundle_path.parent / "summit_arc_investment_update.pdf"
-    pdf_path.write_bytes(pdf_bytes)
-    bundle_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+def _write_pptx_only_bundle(tmp_path: Path) -> Path:
+    """Single-primary PPTX bundle (no embedded raster images in the production deck)."""
+
+    deck_path = tmp_path / _HARBORLINE_DECK
+    shutil.copyfile(_production_fixture(_HARBORLINE_DECK), deck_path)
+    bundle = json.loads(
+        Path("tests/fixtures/intake/pptx_primary_mixed_bundle.json").read_text(encoding="utf-8")
+    )
+    bundle["package_id"] = f"{bundle['package_id']}_visual_empty"
+    bundle["files"] = [entry for entry in bundle["files"] if entry["file_name"] == _HARBORLINE_DECK]
+    bundle_path = tmp_path / "visual_empty_bundle.json"
+    bundle_path.write_text(json.dumps(bundle, indent=2) + "\n", encoding="utf-8")
     return bundle_path
 
 
@@ -3179,8 +3180,7 @@ def test_visual_artifacts_run_lists_informative_and_boilerplate_with_manifest_ha
 
 
 def test_visual_artifacts_empty_primary_emits_zero_count(tmp_path: Path) -> None:
-    conforming = _production_fixture("summit_arc_investment_update.pdf").read_bytes()
-    bundle_path = _write_pdf_only_bundle(tmp_path, pdf_bytes=conforming)
+    bundle_path = _write_pptx_only_bundle(tmp_path)
     output_dir = tmp_path / "out"
     assert main([str(bundle_path), "--out", str(output_dir)]) == 0
     run = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
