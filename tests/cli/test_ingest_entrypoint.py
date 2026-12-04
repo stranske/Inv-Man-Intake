@@ -3151,6 +3151,11 @@ def _write_pptx_only_bundle(tmp_path: Path) -> Path:
     return bundle_path
 
 
+def _assert_visual_dual_run_labels(run: dict) -> None:
+    labels = {item["label"] for item in run["visual_artifacts"]["items"]}
+    assert labels == {"informative", "boilerplate"}
+
+
 def test_visual_artifacts_run_lists_informative_and_boilerplate_with_manifest_hash(
     tmp_path: Path,
 ) -> None:
@@ -3162,8 +3167,7 @@ def test_visual_artifacts_run_lists_informative_and_boilerplate_with_manifest_ha
     manifest = json.loads((output_dir / "manifest.json").read_text(encoding="utf-8"))
     visuals_path = output_dir / "visual-artifacts.json"
     assert visuals_path.is_file()
-    labels = {item["label"] for item in run["visual_artifacts"]["items"]}
-    assert labels == {"informative", "boilerplate"}
+    _assert_visual_dual_run_labels(run)
     for item in run["visual_artifacts"]["items"]:
         assert item["label"] in {"informative", "boilerplate"}
         assert 0.0 <= item["confidence"] <= 1.0
@@ -3203,6 +3207,39 @@ def test_visual_artifacts_extraction_failure_surfaces_warning(
     run = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
     warning_codes = [entry["code"] for entry in run["warnings"]]
     assert any(code.startswith("visual_artifacts:extraction_failed:") for code in warning_codes)
+    assert run["visual_artifacts"]["count"] == 0
+    assert run["visual_artifacts"]["items"] == []
+
+
+def test_visual_artifacts_deliberate_break_skipping_stage_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deliberate-break gate: an empty visual stage fails the dual-image bundle test.
+
+    Returning no classified artifacts simulates removing ``_extract_primary_visual_artifacts``
+    from the pipeline; the informative/boilerplate assertion then fails. Restoring the
+    stage passes.
+    """
+    from inv_man_intake import v1_smoke as v1_smoke_module
+
+    bundle_path = _write_visual_dual_pptx_bundle(tmp_path)
+    original = v1_smoke_module._extract_primary_visual_artifacts
+
+    def skipped_stage(_primary_runs):  # noqa: ANN001
+        return (), ()
+
+    monkeypatch.setattr(v1_smoke_module, "_extract_primary_visual_artifacts", skipped_stage)
+    broken_dir = tmp_path / "broken"
+    assert main([str(bundle_path), "--out", str(broken_dir)]) == 0
+    broken = json.loads((broken_dir / "run.json").read_text(encoding="utf-8"))
+    with pytest.raises(AssertionError):
+        _assert_visual_dual_run_labels(broken)
+
+    monkeypatch.setattr(v1_smoke_module, "_extract_primary_visual_artifacts", original)
+    restored_dir = tmp_path / "restored"
+    assert main([str(bundle_path), "--out", str(restored_dir)]) == 0
+    restored = json.loads((restored_dir / "run.json").read_text(encoding="utf-8"))
+    _assert_visual_dual_run_labels(restored)
 
 
 def test_visual_artifacts_durable_registry_is_idempotent(tmp_path: Path) -> None:
