@@ -3188,8 +3188,19 @@ def test_visual_artifacts_empty_primary_emits_zero_count(tmp_path: Path) -> None
     output_dir = tmp_path / "out"
     assert main([str(bundle_path), "--out", str(output_dir)]) == 0
     run = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
+    assert "visual_artifacts" in run
     assert run["visual_artifacts"]["count"] == 0
     assert run["visual_artifacts"]["items"] == []
+
+    visuals_path = output_dir / "visual-artifacts.json"
+    assert visuals_path.is_file()
+    manifest = json.loads((output_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest_entry = next(
+        entry for entry in manifest["artifacts"] if entry["name"] == "visual-artifacts.json"
+    )
+    from inv_man_intake.intake.versioning import compute_sha256
+
+    assert manifest_entry["sha256"] == compute_sha256(visuals_path.read_bytes())
 
 
 def test_visual_artifacts_extraction_failure_surfaces_warning(
