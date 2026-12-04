@@ -3276,6 +3276,20 @@ def _assert_visual_dual_run_labels(run: dict) -> None:
     assert labels == {"informative", "boilerplate"}
 
 
+def _assert_visual_artifacts_manifest_hashes_output(output_dir: Path) -> None:
+    from inv_man_intake.intake.versioning import compute_sha256
+
+    visuals_path = output_dir / "visual-artifacts.json"
+    assert visuals_path.is_file()
+    manifest = json.loads((output_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest_names = {entry["name"] for entry in manifest["artifacts"]}
+    assert "visual-artifacts.json" in manifest_names
+    manifest_entry = next(
+        entry for entry in manifest["artifacts"] if entry["name"] == "visual-artifacts.json"
+    )
+    assert manifest_entry["sha256"] == compute_sha256(visuals_path.read_bytes())
+
+
 def test_visual_artifacts_pdf_primary_lists_labels_with_source_page(tmp_path: Path) -> None:
     bundle_path = _write_visual_dual_pdf_bundle(tmp_path)
     output_dir = tmp_path / "out"
@@ -3287,6 +3301,7 @@ def test_visual_artifacts_pdf_primary_lists_labels_with_source_page(tmp_path: Pa
         assert "source_page" in item
         assert item["source_page"] >= 1
         assert "source_slide" not in item
+    _assert_visual_artifacts_manifest_hashes_output(output_dir)
 
 
 def test_visual_artifacts_run_lists_informative_and_boilerplate_with_manifest_hash(
@@ -3297,23 +3312,13 @@ def test_visual_artifacts_run_lists_informative_and_boilerplate_with_manifest_ha
     assert main([str(bundle_path), "--out", str(output_dir)]) == 0
 
     run = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
-    manifest = json.loads((output_dir / "manifest.json").read_text(encoding="utf-8"))
-    visuals_path = output_dir / "visual-artifacts.json"
-    assert visuals_path.is_file()
     _assert_visual_dual_run_labels(run)
     for item in run["visual_artifacts"]["items"]:
         assert item["label"] in {"informative", "boilerplate"}
         assert 0.0 <= item["confidence"] <= 1.0
         assert "source_slide" in item or "source_page" in item
 
-    manifest_names = {entry["name"] for entry in manifest["artifacts"]}
-    assert "visual-artifacts.json" in manifest_names
-    manifest_entry = next(
-        entry for entry in manifest["artifacts"] if entry["name"] == "visual-artifacts.json"
-    )
-    from inv_man_intake.intake.versioning import compute_sha256
-
-    assert manifest_entry["sha256"] == compute_sha256(visuals_path.read_bytes())
+    _assert_visual_artifacts_manifest_hashes_output(output_dir)
 
 
 def test_visual_artifacts_empty_primary_emits_zero_count(tmp_path: Path) -> None:
@@ -3325,15 +3330,7 @@ def test_visual_artifacts_empty_primary_emits_zero_count(tmp_path: Path) -> None
     assert run["visual_artifacts"]["count"] == 0
     assert run["visual_artifacts"]["items"] == []
 
-    visuals_path = output_dir / "visual-artifacts.json"
-    assert visuals_path.is_file()
-    manifest = json.loads((output_dir / "manifest.json").read_text(encoding="utf-8"))
-    manifest_entry = next(
-        entry for entry in manifest["artifacts"] if entry["name"] == "visual-artifacts.json"
-    )
-    from inv_man_intake.intake.versioning import compute_sha256
-
-    assert manifest_entry["sha256"] == compute_sha256(visuals_path.read_bytes())
+    _assert_visual_artifacts_manifest_hashes_output(output_dir)
 
 
 def test_visual_artifacts_extraction_failure_surfaces_warning(
