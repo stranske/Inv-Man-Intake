@@ -83,7 +83,7 @@ from inv_man_intake.performance.contracts import (
 )
 from inv_man_intake.performance.ingest import load_document_timeseries, load_xlsx_timeseries
 from inv_man_intake.performance.metrics import compute_metrics
-from inv_man_intake.performance.normalize import normalize_payload
+from inv_man_intake.performance.normalize import NormalizedPerformancePayload, normalize_payload
 from inv_man_intake.queue.assignment import QueueAssignmentRecord, create_analyst_first_assignment
 from inv_man_intake.scoring.contracts import ScoreComponent, ScoreSubmission
 from inv_man_intake.scoring.engine import compute_score
@@ -186,7 +186,7 @@ class V1SmokeArtifacts:
     threshold_decision: object
     extraction_with_thresholds: ExtractedDocumentResult
     conflict_result: object
-    normalized: object
+    normalized: NormalizedPerformancePayload | None
     metrics: object
     queue_assignment: object
     score: object
@@ -200,6 +200,7 @@ class V1SmokeArtifacts:
     operator_confirmation: OperatorConfirmationRecord | None = None
     operator_confirmation_rejection: str | None = None
     registry_connection: sqlite3.Connection | None = None
+    performance_workbook: Document | None = None
 
 
 @dataclass(frozen=True)
@@ -600,7 +601,7 @@ def _run_pipeline_stages(
         context=performance_context,
         metadata={"package_id": record.package_id},
     ):
-        xlsx_series, deck_series, benchmark_series = _resolve_performance_series(
+        xlsx_payload, deck_series, benchmark_series = _resolve_performance_series(
             smoke_mode=smoke_mode,
             file_entries=file_entries,
             record=record,
@@ -609,6 +610,7 @@ def _run_pipeline_stages(
             document_store=document_store,
             core_repository=core_repository,
         )
+        xlsx_series = xlsx_payload.monthly if xlsx_payload is not None else None
         conflict_result = normalized = metrics = characterization = None
         series_evidence_hash: str | None = None
         applied_operator_confirmation: OperatorConfirmationRecord | None = None
@@ -644,13 +646,17 @@ def _run_pipeline_stages(
             (entry for entry in primary_comparisons if entry[1] is not None),
             primary_comparisons[0],
         )
-        if xlsx_series is not None:
+        if xlsx_payload is not None:
             assert conflict_result is not None
             normalized = normalize_payload(
-                PerformancePayload(monthly=conflict_result.resolved_series)
+                replace(xlsx_payload, monthly=conflict_result.resolved_series)
             )
             metrics = compute_metrics(
-                PerformancePayload(monthly=normalized.monthly),
+                PerformancePayload(
+                    monthly=normalized.monthly,
+                    quarterly=normalized.quarterly,
+                    annual=normalized.annual,
+                ),
                 benchmark_monthly=benchmark_series,
             )
             source_names = _document_source_names(
@@ -919,6 +925,7 @@ def _run_pipeline_stages(
         reconciliation=reconciliation,
         operator_confirmation=applied_operator_confirmation if score is not None else None,
         operator_confirmation_rejection=operator_confirmation_rejection,
+        performance_workbook=workbook_document,
     )
 
 
@@ -1491,7 +1498,7 @@ def _resolve_performance_series(
     content_root: Path | None = None,
     document_store: DocumentStore | None = None,
     core_repository: CoreRepository | None = None,
-) -> tuple[PerformanceSeries | None, PerformanceSeries | None, PerformanceSeries | None]:
+) -> tuple[PerformancePayload | None, PerformanceSeries | None, PerformanceSeries | None]:
     if smoke_mode:
         return _fixture_performance_series()
     if _bundle_has_performance_track_record(file_entries):
@@ -1695,7 +1702,7 @@ def _comparison_details(
     }
 
 
-def _workbook_performance_series(content: bytes) -> PerformanceSeries | None:
+def _workbook_performance_series(content: bytes) -> PerformancePayload | None:
     """Read canonical XLSX rows without guessing units or selecting ambiguous tables.
 
     One sheet must have `as_of` and `value` headers, with optional `frequency`
@@ -1734,7 +1741,7 @@ def _workbook_performance_series(content: bytes) -> PerformanceSeries | None:
                             "value": row.get("value"),
                         }
                     )
-                candidates.append(load_xlsx_timeseries(parsed).monthly)
+                candidates.append(load_xlsx_timeseries(parsed))
             return candidates[0] if len(candidates) == 1 else None
         finally:
             workbook.close()
@@ -1775,7 +1782,9 @@ def _ooxml_zip_kind(content: bytes) -> str:
     return "zip"
 
 
-def _fixture_performance_series() -> tuple[PerformanceSeries, PerformanceSeries, PerformanceSeries]:
+def _fixture_performance_series() -> (
+    tuple[PerformancePayload, PerformanceSeries, PerformanceSeries]
+):
     xlsx = PerformanceSeries(
         "monthly",
         (
@@ -1809,7 +1818,7 @@ def _fixture_performance_series() -> tuple[PerformanceSeries, PerformanceSeries,
             PerformancePoint(as_of=date(2025, 6, 30), value=0.009),
         ),
     )
-    return xlsx, deck, benchmark
+    return PerformancePayload(monthly=xlsx), deck, benchmark
 
 
 #: Minimum-evidence thresholds for production (evidence-backed) scoring.
