@@ -28,12 +28,24 @@ If a management-fee field cannot be parsed as an explicit percent rate, no fact
 is emitted (`facts` is empty) and `facts:management_fee:no_percent_unit` is
 recorded as a run warning.
 
+## Visual artifacts
+
+Each headless `run_pipeline` run classifies embedded PDF/PPTX images after
+primary field extraction and writes `visual-artifacts.json`
+(`visual-artifacts/v1`), recorded in `manifest.json`. `run.json` always includes
+`visual_artifacts.count` (including `0`) and `visual_artifacts.items[]` with
+per-image `label`, `confidence`, and `source_page` or `source_slide` when known.
+Durable runs (`--registry-db`) persist catalog rows in `visual_artifacts` keyed
+by `artifact_id` without duplicating them on repeat ingest. See
+[`docs/contracts/image_classification.md`](docs/contracts/image_classification.md)
+and [`docs/runbooks/headless_ingest.md`](docs/runbooks/headless_ingest.md).
+
 ## Current Capabilities
 
 - Intake contract validation for PDF, PPTX, XLSX, Word, and email-note package inputs.
 - Document registration, versioning, storage, provenance, and correction-history contracts.
 - Extraction provider contracts, fallback orchestration, confidence thresholds, and escalation payloads.
-- Image artifact extraction primitives for PDF/PPTX visual review.
+- PDF/PPTX visual-artifact extraction and informative-vs-boilerplate classification in headless ingest (`visual-artifacts.json`, `run.json` `visual_artifacts`).
 - Performance normalization, metric calculation, and source-conflict escalation.
 - Analyst-first validation queue states, ownership, SLA, audit, and API contracts.
 - Configurable scoring weights, score explainability, red-flag hooks, and regression fixtures.
