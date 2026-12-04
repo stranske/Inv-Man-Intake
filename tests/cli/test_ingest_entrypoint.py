@@ -1485,8 +1485,25 @@ def test_ingest_score_within_class_aum_change_changes_operational_component(
 
 def test_ingest_score_baseline_management_fee_yields_decimal_0_0125(tmp_path: Path) -> None:
     """Ordinary ``1.25%`` management fee must normalize to 0.0125 on the scoring path."""
-    baseline = _run_score(_write_score_bundle(tmp_path, name="bundle-base"), tmp_path / "out-base")
-    fee_field = next(f for f in baseline["fields"] if f["key"] == "terms.management_fee")
+    bundle = json.loads(
+        Path("tests/fixtures/intake/pptx_primary_mixed_bundle.json").read_text(encoding="utf-8")
+    )
+    bundle["files"] = [
+        entry
+        for entry in bundle["files"]
+        if entry["role"] in {"investment_deck", "performance_track_record"}
+    ]
+    deck_name, workbook_name = (entry["file_name"] for entry in bundle["files"])
+    shutil.copyfile(_production_fixture(deck_name), tmp_path / deck_name)
+    _write_performance_workbook(
+        tmp_path / workbook_name,
+        [("2024-01-31", 0.01), ("2024-02-29", -0.01), ("2024-03-31", 0.0)],
+    )
+    bundle_path = tmp_path / "bundle.json"
+    bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
+
+    run = _run_score(bundle_path, tmp_path / "out-base")
+    fee_field = next(f for f in run["fields"] if f["key"] == "terms.management_fee")
     assert fee_field["value"] == "1.25%"
     assert v1_smoke._parse_percent(fee_field["value"]) == pytest.approx(0.0125)
 
