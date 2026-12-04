@@ -46,7 +46,7 @@ colorama==0.4.6 ; sys_platform == 'win32'
     #   tqdm
 colorlog==6.10.1
     # via rapidocr
-coverage==7.17.4
+coverage==7.18.0
     # via pytest-cov
 cuda-bindings==13.3.1 ; sys_platform == 'linux'
     # via torch
@@ -438,7 +438,6 @@ typer==0.24.2
     #   transformers
 typing-extensions==4.15.0
     # via
-    #   anyio
     #   beautifulsoup4
     #   docling-core
     #   huggingface-hub
@@ -449,7 +448,6 @@ typing-extensions==4.15.0
     #   pyee
     #   python-docx
     #   python-pptx
-    #   referencing
     #   torch
     #   typing-inspection
 typing-inspection==0.4.2
