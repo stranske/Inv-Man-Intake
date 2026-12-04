@@ -63,6 +63,23 @@ as final truth. When an analyst corrects a label, persist the override alongside
 Downstream tuning reports should compare overrides against `reason_codes` so common
 false positives and false negatives can be promoted into classifier fixtures.
 
+## Headless run artifacts
+
+Production `inv-man-ingest` runs classify visuals for every supported primary
+(`.pdf` / `.pptx`) immediately after field extraction. Outputs:
+
+- `run.json` → `visual_artifacts.count` (always present, including `0`) and
+  `visual_artifacts.items[]` with `artifact_id`, `label`, `confidence`, and
+  `source_page` or `source_slide` when known.
+- `visual-artifacts.json` (`visual-artifacts/v1`) — the same items with
+  `reason_codes`, `rationale`, and storage metadata; hashed in `manifest.json`.
+- Durable mode (`--registry-db`) persists rows in `visual_artifacts` keyed by
+  `artifact_id` (`INSERT OR IGNORE` keeps repeat ingestions idempotent).
+
+Extraction or classification failures for one primary are recorded as
+`visual_artifacts:extraction_failed:<document_id>:<ExceptionName>` warnings and
+do not abort the rest of the run.
+
 ## Limitations
 
 - The classifier does not decode raster pixels or perform OCR.

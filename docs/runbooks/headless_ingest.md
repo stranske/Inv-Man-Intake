@@ -4,7 +4,7 @@ The `inv-man-ingest` console script runs the full deterministic
 intake → extraction → thresholds → performance → queue → scoring path for a
 single intake bundle. It writes `run.json`, `metadata.json`,
 `threshold-summary.json`, `explainability.json`, `validation-queue.json`,
-`facts.json`, `evidence-<sha256>.json` files, `source/<primary_file_name>`, and `manifest.json`
+`facts.json`, `visual-artifacts.json`, `evidence-<sha256>.json` files, `source/<primary_file_name>`, and `manifest.json`
 to the supplied `--out` directory. It is the production,
 orchestrator-callable counterpart to the `run_v1_smoke_pipeline` test helper;
 both delegate to the single core `inv_man_intake.v1_smoke._run_pipeline_core`,
@@ -73,6 +73,8 @@ Reuse the same pair for every run of a fund. Then:
 - Every field in `run.json` `fields` is written to `extracted_fields` with
   `field_id = "<document_id>:<field key>"`, its value, confidence, source page
   and snippet. Re-running an identical document keeps the original rows.
+- Classified PDF/PPTX images are stored in `visual_artifacts` keyed by
+  `artifact_id`. A second identical ingest inserts no duplicate rows.
 - Analyst corrections are an API call, not a CLI option:
   `FieldProvenanceRepository(connection).append_correction(field_id, ...)`
   appends to `field_corrections`, and `get_latest_value(field_id)` returns the
@@ -152,16 +154,17 @@ closed until an operator explicitly confirms the series:
 
 ## Output directory layout
 
-### 6 named JSON artifacts
+### 7 named JSON artifacts
 
 | File | Contents |
 | --- | --- |
-| `run.json` | Top-level replayable run record: `run_id`, `inputs`, per-field `fields`, `confidence_state`, `escalation_state`, `final_score`, `explainability`, `warnings`, `latency_ms`, `provenance` (per-field evidence pointers), `trace_refs`, `artifact_refs`. |
+| `run.json` | Top-level replayable run record: `run_id`, `inputs`, per-field `fields`, `visual_artifacts` (count + classified image pointers), `confidence_state`, `escalation_state`, `final_score`, `explainability`, `warnings`, `latency_ms`, `provenance` (per-field evidence pointers), `trace_refs`, `artifact_refs`. |
 | `metadata.json` | Package / firm / fund IDs plus per-document metadata (file name, hash, fund, received-at, source channel) and the same `disposition` block as `run.json` `documents[*]`. |
 | `threshold-summary.json` | The `confidence.document.*` summary fields plus the threshold decision (coverage ratio, auto-pass, escalation reason, auto-accept fields). |
 | `explainability.json` | The deterministic `format_explainability_payload` output (per-component weights, contributions, rationale). |
 | `validation-queue.json` | Analyst validation queue items for this run (`pending_triage` items for each escalation reason, such as threshold escalation, performance conflict or operator confirmation required). Re-using an `--out` directory whose queue has saved review progress is rejected. |
 | `facts.json` | The `fact-set/v1` payload for analyst review, including the provenance-backed management fee when available. |
+| `visual-artifacts.json` | The `visual-artifacts/v1` envelope listing every classified PDF/PPTX image with labels, confidence, and source page or slide metadata. |
 
 ### Evidence, source, and manifest
 

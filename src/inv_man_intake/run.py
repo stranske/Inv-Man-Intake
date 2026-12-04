@@ -4,7 +4,7 @@ This module exposes :func:`run_pipeline`, the reusable core that executes the
 deterministic intake -> extraction -> thresholds -> performance -> queue ->
 scoring path for an arbitrary intake bundle. It writes ``run.json``,
 ``metadata.json``, ``threshold-summary.json``, ``explainability.json``,
-``validation-queue.json``, ``facts.json``, standalone ``evidence-<sha256>.json``
+``validation-queue.json``, ``facts.json``, ``visual-artifacts.json``, standalone ``evidence-<sha256>.json``
 files (``evidence-object/v1``), the primary document at ``source/<primary_file_name>``,
 and ``manifest.json`` into an operator-supplied output directory.
 
@@ -43,6 +43,10 @@ from inv_man_intake.emit.fact_file import (
     build_management_fee_fact,
 )
 from inv_man_intake.emit.identity_refs import entity_identity_refs
+from inv_man_intake.emit.visual_artifacts import (
+    build_visual_artifacts_file,
+    build_visual_artifacts_run_section,
+)
 from inv_man_intake.extraction.confidence import ThresholdDecision, load_threshold_config
 from inv_man_intake.extraction.providers.base import SnippetMetadata, SourceLocation
 from inv_man_intake.intake.integration import IntakeRegistrationResult
@@ -63,6 +67,7 @@ ARTIFACT_THRESHOLD = "threshold-summary.json"
 ARTIFACT_EXPLAINABILITY = "explainability.json"
 ARTIFACT_QUEUE = "validation-queue.json"
 ARTIFACT_FACTS = "facts.json"
+ARTIFACT_VISUALS = "visual-artifacts.json"
 NAMED_JSON_ARTIFACTS: tuple[str, ...] = (
     ARTIFACT_RUN,
     ARTIFACT_METADATA,
@@ -70,6 +75,7 @@ NAMED_JSON_ARTIFACTS: tuple[str, ...] = (
     ARTIFACT_EXPLAINABILITY,
     ARTIFACT_QUEUE,
     ARTIFACT_FACTS,
+    ARTIFACT_VISUALS,
 )
 SOURCE_DIR_NAME = "source"
 ARTIFACT_MANIFEST = MANIFEST_NAME
@@ -105,6 +111,9 @@ class RunResult:
     performance: dict[str, Any] = field(default_factory=dict)
     documents: list[dict[str, Any]] = field(default_factory=list)
     reconciliation: dict[str, Any] = field(default_factory=dict)
+    visual_artifacts: dict[str, Any] = field(
+        default_factory=lambda: {"count": 0, "items": []},
+    )
 
     def to_json(self) -> dict[str, Any]:
         """Return the run record as a JSON-serializable dictionary."""
@@ -151,6 +160,7 @@ class RunResult:
             "performance": self.performance,
             "documents": self.documents,
             "reconciliation": self.reconciliation,
+            "visual_artifacts": self.visual_artifacts,
             "fields": self.fields,
             "confidence_state": self.confidence_state,
             "escalation_state": self.escalation_state,
@@ -362,6 +372,7 @@ def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
 
     warnings = (
         _collect_warnings(registration=registration, decision=decision)
+        + list(artifacts.visual_artifact_warnings)
         + (["performance:unavailable"] if artifacts.performance["monthly"] is None else [])
         + (["scoring:unavailable", "run:final_score:missing"] if score is None else [])
     )
@@ -400,7 +411,7 @@ def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
 
     # Mirror every hashed on-disk artifact in manifest.json (facts, source copy,
     # etc.) except manifest.json itself; see docs/contracts/run-contract-v1.md.
-    late_artifact_refs = [ARTIFACT_FACTS]
+    late_artifact_refs = [ARTIFACT_FACTS, ARTIFACT_VISUALS]
     primary_doc = artifacts.core_repository.get_document(extraction.source_doc_id)
     if primary_doc is not None:
         late_artifact_refs.append(f"{SOURCE_DIR_NAME}/{Path(primary_doc.file_name).name}")
@@ -461,6 +472,7 @@ def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
             for disposition in artifacts.document_dispositions
         ],
         reconciliation=dict(artifacts.reconciliation or {}),
+        visual_artifacts=build_visual_artifacts_run_section(artifacts.classified_visual_artifacts),
     )
 
 
@@ -573,6 +585,7 @@ def _write_run_artifacts(
         ARTIFACT_THRESHOLD: _build_threshold_summary(artifacts),
         ARTIFACT_EXPLAINABILITY: result.explainability,
         ARTIFACT_FACTS: build_fact_file(result.facts),
+        ARTIFACT_VISUALS: build_visual_artifacts_file(artifacts.classified_visual_artifacts),
     }
     written: list[Path] = []
     for name in NAMED_JSON_ARTIFACTS:

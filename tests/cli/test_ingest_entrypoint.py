@@ -3074,3 +3074,161 @@ def test_ingest_durable_options_must_be_given_together(
     assert excinfo.value.code != 0
     assert missing in capsys.readouterr().err
     assert not (tmp_path / "out").exists()
+
+
+# --- visual artifacts headless stage (#1149) ---
+
+_VISUAL_INFORMATIVE_BYTES = (
+    b"Portfolio benchmark performance chart Q2 2026 return 9.1% exposure risk table."
+)
+_VISUAL_BOILERPLATE_BYTES = (
+    b"Confidential. For professional investors. Terms of use. All rights reserved."
+)
+_HARBORLINE_DECK = "harborline_strategy_review.pptx"
+
+
+def _augment_pptx_with_dual_visual_images(*, source: Path, target: Path) -> None:
+    import zipfile
+
+    with zipfile.ZipFile(source) as original, zipfile.ZipFile(target, "w") as updated:
+        slide_rels: dict[str, bytes] = {}
+        for info in original.infolist():
+            data = original.read(info.filename)
+            if info.filename.startswith("ppt/slides/_rels/slide") and info.filename.endswith(
+                ".rels"
+            ):
+                slide_rels[info.filename] = data
+            updated.writestr(info, data)
+        updated.writestr("ppt/media/visual_informative.png", _VISUAL_INFORMATIVE_BYTES)
+        updated.writestr("ppt/media/visual_boilerplate.jpg", _VISUAL_BOILERPLATE_BYTES)
+        for rel_path, media_name, rel_id in (
+            ("ppt/slides/_rels/slide1.xml.rels", "visual_informative.png", "rIdVisual1"),
+            ("ppt/slides/_rels/slide2.xml.rels", "visual_boilerplate.jpg", "rIdVisual2"),
+        ):
+            existing = slide_rels.get(
+                rel_path,
+                b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>',
+            ).decode("utf-8")
+            patched = existing.replace(
+                "</Relationships>",
+                (
+                    f'<Relationship Id="{rel_id}" '
+                    'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
+                    f'Target="../media/{media_name}"/></Relationships>'
+                ),
+            )
+            updated.writestr(rel_path, patched.encode("utf-8"))
+
+
+def _write_visual_dual_pptx_bundle(tmp_path: Path) -> Path:
+    deck_path = tmp_path / _HARBORLINE_DECK
+    _augment_pptx_with_dual_visual_images(
+        source=_production_fixture(_HARBORLINE_DECK),
+        target=deck_path,
+    )
+    bundle = json.loads(
+        Path("tests/fixtures/intake/pptx_primary_mixed_bundle.json").read_text(encoding="utf-8")
+    )
+    bundle["package_id"] = f"{bundle['package_id']}_visual_dual"
+    bundle["files"] = [entry for entry in bundle["files"] if entry["file_name"] == _HARBORLINE_DECK]
+    bundle_path = tmp_path / "visual_dual_bundle.json"
+    bundle_path.write_text(json.dumps(bundle, indent=2) + "\n", encoding="utf-8")
+    return bundle_path
+
+
+def _write_pdf_only_bundle(tmp_path: Path, *, pdf_bytes: bytes) -> Path:
+    bundle_path = _write_external_layout_bundle(tmp_path / "bundle-root")
+    payload = json.loads(bundle_path.read_text(encoding="utf-8"))
+    payload["files"] = [
+        entry
+        for entry in payload["files"]
+        if entry["file_name"] == "summit_arc_investment_update.pdf"
+    ]
+    pdf_path = bundle_path.parent / "summit_arc_investment_update.pdf"
+    pdf_path.write_bytes(pdf_bytes)
+    bundle_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return bundle_path
+
+
+def test_visual_artifacts_run_lists_informative_and_boilerplate_with_manifest_hash(
+    tmp_path: Path,
+) -> None:
+    bundle_path = _write_visual_dual_pptx_bundle(tmp_path)
+    output_dir = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output_dir)]) == 0
+
+    run = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
+    manifest = json.loads((output_dir / "manifest.json").read_text(encoding="utf-8"))
+    visuals_path = output_dir / "visual-artifacts.json"
+    assert visuals_path.is_file()
+    labels = {item["label"] for item in run["visual_artifacts"]["items"]}
+    assert labels == {"informative", "boilerplate"}
+    for item in run["visual_artifacts"]["items"]:
+        assert item["label"] in {"informative", "boilerplate"}
+        assert 0.0 <= item["confidence"] <= 1.0
+        assert "source_slide" in item or "source_page" in item
+
+    manifest_names = {entry["name"] for entry in manifest["artifacts"]}
+    assert "visual-artifacts.json" in manifest_names
+    manifest_entry = next(
+        entry for entry in manifest["artifacts"] if entry["name"] == "visual-artifacts.json"
+    )
+    from inv_man_intake.intake.versioning import compute_sha256
+
+    assert manifest_entry["sha256"] == compute_sha256(visuals_path.read_bytes())
+
+
+def test_visual_artifacts_empty_primary_emits_zero_count(tmp_path: Path) -> None:
+    conforming = _production_fixture("summit_arc_investment_update.pdf").read_bytes()
+    bundle_path = _write_pdf_only_bundle(tmp_path, pdf_bytes=conforming)
+    output_dir = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output_dir)]) == 0
+    run = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
+    assert run["visual_artifacts"]["count"] == 0
+    assert run["visual_artifacts"]["items"] == []
+
+
+def test_visual_artifacts_extraction_failure_surfaces_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inv_man_intake import v1_smoke as v1_smoke_module
+
+    def _boom(**_kwargs):  # noqa: ANN003
+        raise RuntimeError("visual extraction broke")
+
+    monkeypatch.setattr(v1_smoke_module, "extract_and_classify_visual_artifacts", _boom)
+    bundle_path = _write_visual_dual_pptx_bundle(tmp_path)
+    output_dir = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output_dir)]) == 0
+    run = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
+    warning_codes = [entry["code"] for entry in run["warnings"]]
+    assert any(code.startswith("visual_artifacts:extraction_failed:") for code in warning_codes)
+
+
+def test_visual_artifacts_durable_registry_is_idempotent(tmp_path: Path) -> None:
+    import sqlite3
+
+    bundle_path = _write_visual_dual_pptx_bundle(tmp_path)
+    assert (
+        main([str(bundle_path), "--out", str(tmp_path / "out-one"), *_durable_args(tmp_path)]) == 0
+    )
+    assert (
+        main([str(bundle_path), "--out", str(tmp_path / "out-two"), *_durable_args(tmp_path)]) == 0
+    )
+    registry_db = tmp_path / "registry" / "reg.sqlite"
+    connection = sqlite3.connect(registry_db)
+    try:
+        count = connection.execute("SELECT COUNT(*) FROM visual_artifacts").fetchone()[0]
+    finally:
+        connection.close()
+    assert count == 2
+    assert (
+        main([str(bundle_path), "--out", str(tmp_path / "out-three"), *_durable_args(tmp_path)])
+        == 0
+    )
+    connection = sqlite3.connect(registry_db)
+    try:
+        repeat_count = connection.execute("SELECT COUNT(*) FROM visual_artifacts").fetchone()[0]
+    finally:
+        connection.close()
+    assert repeat_count == 2

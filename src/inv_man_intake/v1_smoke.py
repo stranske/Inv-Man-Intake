@@ -22,8 +22,12 @@ from inv_man_intake.contracts.intake_contract import PRIMARY_EXTENSIONS
 from inv_man_intake.data.migrations.core_schema import apply_core_schema
 from inv_man_intake.data.migrations.provenance_history import apply_provenance_history_schema
 from inv_man_intake.data.models import Document
-from inv_man_intake.data.provenance import ExtractedFieldRecord
-from inv_man_intake.data.repository import CoreRepository, FieldProvenanceRepository
+from inv_man_intake.data.provenance import ExtractedFieldRecord, VisualArtifactRecord
+from inv_man_intake.data.repository import (
+    CoreRepository,
+    FieldProvenanceRepository,
+    VisualArtifactRepository,
+)
 from inv_man_intake.extraction.confidence import (
     ThresholdConfig,
     attach_threshold_summary,
@@ -40,6 +44,10 @@ from inv_man_intake.extraction.service import (
     build_pyodide_light_service,
     extraction_service_extractor,
     read_pptx_monthly_return_rows,
+)
+from inv_man_intake.images.service import (
+    ClassifiedVisualArtifact,
+    extract_and_classify_visual_artifacts,
 )
 from inv_man_intake.intake.integration import (
     filesystem_content_resolver,
@@ -196,6 +204,8 @@ class V1SmokeArtifacts:
     queue_items: tuple[ValidationQueueItem, ...] = ()
     document_dispositions: tuple[DocumentDisposition, ...] = ()
     primary_extractions: tuple[ExtractedDocumentResult, ...] = ()
+    classified_visual_artifacts: tuple[ClassifiedVisualArtifact, ...] = ()
+    visual_artifact_warnings: tuple[str, ...] = ()
     reconciliation: dict[str, Any] | None = None
     operator_confirmation: OperatorConfirmationRecord | None = None
     operator_confirmation_rejection: str | None = None
@@ -322,6 +332,11 @@ def _run_pipeline_core(
             registry_connection.close()
             raise
     try:
+        visual_artifact_repository = (
+            VisualArtifactRepository(registry_connection)
+            if registry_connection is not None
+            else None
+        )
         artifacts = _run_pipeline_stages(
             fixture_root=fixture_root,
             intake_bundle_file=intake_bundle_file,
@@ -334,6 +349,7 @@ def _run_pipeline_core(
             core_repository=core_repository,
             document_store=document_store,
             field_provenance=field_provenance,
+            visual_artifact_repository=visual_artifact_repository,
         )
     except BaseException:
         if registry_connection is not None:
@@ -393,6 +409,67 @@ def _persist_extracted_fields(
         existing_keys[document_id].add(field.key)
 
 
+def _extract_primary_visual_artifacts(
+    primary_runs: Sequence[tuple[DocumentPlan, bytes, ExtractedDocumentResult]],
+) -> tuple[tuple[ClassifiedVisualArtifact, ...], tuple[str, ...]]:
+    """Classify visuals for every supported primary; failures become warning codes."""
+
+    classified: list[ClassifiedVisualArtifact] = []
+    warnings: list[str] = []
+    for plan, content, _ in primary_runs:
+        extension = Path(plan.document.file_name).suffix.lower().lstrip(".")
+        if extension not in PRIMARY_EXTENSIONS:
+            continue
+        try:
+            classified.extend(
+                extract_and_classify_visual_artifacts(
+                    source_doc_id=plan.document.document_id,
+                    file_name=plan.document.file_name,
+                    content=content,
+                )
+            )
+        except Exception as exc:
+            warnings.append(
+                "visual_artifacts:extraction_failed:"
+                f"{plan.document.document_id}:{type(exc).__name__}"
+            )
+    return tuple(classified), tuple(warnings)
+
+
+def _persist_visual_artifacts(
+    *,
+    visual_artifact_repository: VisualArtifactRepository,
+    primary_runs: Sequence[tuple[DocumentPlan, bytes, ExtractedDocumentResult]],
+    classified: Sequence[ClassifiedVisualArtifact],
+) -> None:
+    """Insert visual artifact catalog rows; identical artifact IDs are ignored."""
+
+    visual_artifact_repository.ensure_schema()
+    document_types = {
+        plan.document.document_id: Path(plan.document.file_name).suffix.lower().lstrip(".")
+        for plan, _, _ in primary_runs
+    }
+    extracted_at = datetime.now(UTC).isoformat()
+    for entry in classified:
+        source = entry.artifact.source
+        source_type = document_types.get(source.source_doc_id, "unknown")
+        visual_artifact_repository.insert_artifact(
+            VisualArtifactRecord(
+                artifact_id=entry.artifact.artifact_id,
+                document_id=source.source_doc_id,
+                source_type=source_type,
+                source_page=source.page_number,
+                source_slide=source.slide_number,
+                source_ref=source.source_ref,
+                storage_path=entry.artifact.storage_path,
+                sha256=entry.artifact.sha256,
+                mime_type=entry.artifact.mime_type,
+                byte_size=entry.artifact.byte_size,
+                extracted_at=extracted_at,
+            )
+        )
+
+
 def _run_pipeline_stages(
     *,
     fixture_root: Path,
@@ -406,6 +483,7 @@ def _run_pipeline_stages(
     core_repository: CoreRepository,
     document_store: DocumentStore,
     field_provenance: FieldProvenanceRepository | None,
+    visual_artifact_repository: VisualArtifactRepository | None,
 ) -> V1SmokeArtifacts:
     """Run every pipeline stage against the supplied registry and document store.
 
@@ -510,6 +588,15 @@ def _run_pipeline_stages(
     primary_content = primary_runs[0][1]
     extraction_result = primary_runs[0][2]
     reconciliation = _primary_reconciliation(primary_runs)
+    classified_visual_artifacts, visual_artifact_warnings = _extract_primary_visual_artifacts(
+        primary_runs
+    )
+    if visual_artifact_repository is not None:
+        _persist_visual_artifacts(
+            visual_artifact_repository=visual_artifact_repository,
+            primary_runs=primary_runs,
+            classified=classified_visual_artifacts,
+        )
 
     # Smoke bundles name synthetic DOCX/EML secondaries that are not checked in, so only
     # the workbook reaches the boundary there; production routes every non-primary.
@@ -916,6 +1003,8 @@ def _run_pipeline_stages(
             queue_items=queue_items,
         ),
         primary_extractions=tuple(result for _, _, result in primary_runs),
+        classified_visual_artifacts=classified_visual_artifacts,
+        visual_artifact_warnings=visual_artifact_warnings,
         reconciliation=reconciliation,
         operator_confirmation=applied_operator_confirmation if score is not None else None,
         operator_confirmation_rejection=operator_confirmation_rejection,

@@ -35,6 +35,7 @@ _KIND_BY_NAME = {
     "threshold-summary.json": "report",
     "explainability.json": "evidence",
     "facts.json": "tracked_variables",
+    "visual-artifacts.json": "evidence",
 }
 
 
