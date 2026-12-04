@@ -1586,6 +1586,18 @@ def test_ingest_score_signed_leading_decimal(tmp_path: Path) -> None:
     assert net_return_evidence["excerpt"] == evidence_pointer["snippet"]
     assert "-.5%" in net_return_evidence["excerpt"]
 
+    document_ids = set(run["inputs"]["document_ids"])
+    for provenance in risk_adjusted["provenance"]:
+        if provenance["source_kind"] != "document":
+            continue
+        assert provenance["source_doc_id"] in document_ids
+        resolved = run["provenance"]["evidence"][provenance["reference"]]
+        assert provenance["source_doc_id"] == resolved["source_doc_id"]
+        assert provenance["source_page"] == resolved["source_page"]
+        if provenance["reference"] == key:
+            assert resolved["snippet"] == evidence_pointer["snippet"]
+            assert field["value"] in resolved["snippet"]
+
 
 def test_ingest_score_key_person_change_changes_only_team_component(tmp_path: Path) -> None:
     baseline = _run_score(_write_score_bundle(tmp_path, name="bundle-base"), tmp_path / "out-base")
