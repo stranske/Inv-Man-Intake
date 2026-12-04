@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -17,6 +18,7 @@ from pathlib import Path
 import pytest
 from scripts.validate_run_contract import main as validate_shared_run_contract
 
+from inv_man_intake import v1_smoke
 from inv_man_intake.cli.ingest import main
 from inv_man_intake.emit.identity_refs import normalize_legacy_identity_refs
 from inv_man_intake.run_manifest import build_manifest
@@ -1550,6 +1552,49 @@ def test_ingest_score_within_class_aum_change_changes_operational_component(
     assert changed["final_score"] != pytest.approx(baseline["final_score"])
 
 
+def test_ingest_score_baseline_management_fee_yields_decimal_0_0125(tmp_path: Path) -> None:
+    """Ordinary ``1.25%`` management fee must normalize to 0.0125 on the scoring path."""
+    bundle = json.loads(
+        Path("tests/fixtures/intake/pptx_primary_mixed_bundle.json").read_text(encoding="utf-8")
+    )
+    bundle["files"] = [
+        entry
+        for entry in bundle["files"]
+        if entry["role"] in {"investment_deck", "performance_track_record"}
+    ]
+    deck_name, workbook_name = (entry["file_name"] for entry in bundle["files"])
+    shutil.copyfile(_production_fixture(deck_name), tmp_path / deck_name)
+    _write_performance_workbook(
+        tmp_path / workbook_name,
+        [("2024-01-31", 0.01), ("2024-02-29", -0.01), ("2024-03-31", 0.0)],
+    )
+    bundle_path = tmp_path / "bundle.json"
+    bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
+
+    output = tmp_path / "out-base"
+    run = _run_score(bundle_path, output)
+    fee_field = next(f for f in run["fields"] if f["key"] == "terms.management_fee")
+    assert fee_field["value"] == "1.25%"
+    fee = v1_smoke._parse_percent(fee_field["value"])
+    assert fee == pytest.approx(0.0125)
+
+    aum_field = next(f for f in run["fields"] if f["key"] == "operations.aum")
+    aum = v1_smoke._parse_aum(aum_field["value"])
+    assert aum is not None
+    aum_score = v1_smoke._clamp01((math.log10(aum) - 6.0) / 4.0)
+    operational_score = round(
+        v1_smoke._clamp01(0.6 * aum_score + 0.4 * v1_smoke._clamp01(1.0 - fee / 0.03)),
+        6,
+    )
+    explainability = json.loads((output / "explainability.json").read_text(encoding="utf-8"))
+    operational = next(
+        item for item in explainability["components"] if item["component"] == "operational_quality"
+    )
+    assert operational["contribution"] == pytest.approx(
+        round(operational["weight"] * operational_score, 6)
+    )
+
+
 def test_ingest_score_fee_change_changes_only_operational_component(tmp_path: Path) -> None:
     baseline = _run_score(_write_score_bundle(tmp_path, name="bundle-base"), tmp_path / "out-base")
     changed = _run_score(
@@ -1598,6 +1643,79 @@ def test_ingest_score_net_return_change_changes_only_risk_adjusted_component(
     ):
         assert changed_scores[component] == pytest.approx(base_scores[component]), component
     assert changed["final_score"] < baseline["final_score"]
+
+
+def test_ingest_score_signed_leading_decimal(tmp_path: Path) -> None:
+    from zipfile import ZipFile
+
+    bundle = json.loads(
+        Path("tests/fixtures/intake/pptx_primary_mixed_bundle.json").read_text(encoding="utf-8")
+    )
+    bundle["files"] = [
+        entry
+        for entry in bundle["files"]
+        if entry["role"] in {"investment_deck", "performance_track_record"}
+    ]
+    deck_name, workbook_name = (entry["file_name"] for entry in bundle["files"])
+    bundle_path = tmp_path / "bundle.json"
+    bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
+
+    with (
+        ZipFile(_production_fixture(deck_name)) as original,
+        ZipFile(tmp_path / deck_name, "w") as updated,
+    ):
+        for member in original.infolist():
+            data = original.read(member)
+            if member.filename == "ppt/slides/slide1.xml":
+                data = data.replace(b"Net return 1y: 8.40%", b"Net Return 1Y: -.5%")
+            updated.writestr(member, data)
+    _write_performance_workbook(
+        tmp_path / workbook_name,
+        [("2024-01-31", 0.01), ("2024-02-29", -0.01), ("2024-03-31", 0.0)],
+    )
+
+    output = tmp_path / "out"
+    run = _run_score(bundle_path, output)
+    explainability = json.loads((output / "explainability.json").read_text(encoding="utf-8"))
+    risk_adjusted = next(
+        item
+        for item in explainability["components"]
+        if item["component"] == "risk_adjusted_returns"
+    )
+
+    key = "performance.net_return_1y"
+    field = next(field for field in run["fields"] if field["key"] == key)
+    assert field["value"] == "-.5%"
+    net_return = v1_smoke._parse_percent(field["value"])
+    assert net_return == pytest.approx(-0.005)
+    # Zero-mean workbook -> Sharpe and Sortino are both 0; risk uses parsed net return.
+    sharpe_like = 0.0
+    risk_score = v1_smoke._clamp01(
+        0.8 * v1_smoke._clamp01(0.5 + sharpe_like / 4.0)
+        + 0.2 * v1_smoke._clamp01(0.5 + net_return / 0.20)
+    )
+    assert risk_adjusted["contribution"] == pytest.approx(risk_adjusted["weight"] * risk_score)
+    evidence_pointer = run["provenance"]["evidence"][key]
+    assert evidence_pointer["snippet"] == "Net Return 1Y: -.5%"
+    assert field["snippet"] == evidence_pointer["snippet"]
+    evidence = [
+        json.loads(path.read_text(encoding="utf-8")) for path in output.glob("evidence-*.json")
+    ]
+    net_return_evidence = next(item for item in evidence if item["fact_ref"] == key)
+    assert net_return_evidence["excerpt"] == evidence_pointer["snippet"]
+    assert "-.5%" in net_return_evidence["excerpt"]
+
+    document_ids = set(run["inputs"]["document_ids"])
+    for provenance in risk_adjusted["provenance"]:
+        if provenance["source_kind"] != "document":
+            continue
+        assert provenance["source_doc_id"] in document_ids
+        resolved = run["provenance"]["evidence"][provenance["reference"]]
+        assert provenance["source_doc_id"] == resolved["source_doc_id"]
+        assert provenance["source_page"] == resolved["source_page"]
+        if provenance["reference"] == key:
+            assert resolved["snippet"] == evidence_pointer["snippet"]
+            assert field["value"] in resolved["snippet"]
 
 
 def test_ingest_score_key_person_change_changes_only_team_component(tmp_path: Path) -> None:
