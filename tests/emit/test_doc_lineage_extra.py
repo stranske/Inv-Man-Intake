@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import pytest
 
-from doc_lineage import cli
-from doc_lineage.emit import reference_run
-
 
 def test_extra_installs_doc_lineage_with_reference_run(
     production_extraction_extra: None,
 ) -> None:
+    from doc_lineage import cli
+    from doc_lineage.emit import reference_run
+
     assert callable(reference_run.emit_reference_run)
 
     with pytest.raises(SystemExit) as exc_info:
