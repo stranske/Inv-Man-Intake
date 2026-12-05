@@ -17,6 +17,26 @@ Each classification returns:
 - `reason_codes`: stable machine-readable heuristic reasons
 - `rationale`: a short analyst-readable explanation
 
+## Headless ingest
+
+`inv-man-ingest` extracts and classifies images from primary PDFs and PPTX
+decks after field extraction. The manifest hashes `visual-artifacts.json`,
+which contains the same `count` and `artifacts` array as the
+`visual_artifacts` section in `run.json`. The count is explicit even when it
+is zero.
+
+Each row includes the classification, `source_doc_id`, `source_ref`, the image
+SHA-256, MIME type and byte size, and `source_page` for PDFs or `source_slide`
+for decks. Source coordinates are 1-based. The PDF extractor uses page `0`
+when it cannot resolve a page link. An unsupported image encoding or color
+space is recorded in `unsupported_reason` and in the run warnings, and a
+document-level extraction error produces a run warning.
+
+In durable mode the SQLite registry keeps one metadata row per stable
+`artifact_id` for reviewer feedback. The headless JSON files and registry
+contain image metadata. The registry's `storage_path` is the suggested path
+from the extractor.
+
 ## Heuristic Signals
 
 Feature set (deterministic, extracted from artifact preview metadata/text):

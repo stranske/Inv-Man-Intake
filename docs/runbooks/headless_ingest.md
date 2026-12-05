@@ -4,7 +4,8 @@ The `inv-man-ingest` console script runs the full deterministic
 intake → extraction → thresholds → performance → queue → scoring path for a
 single intake bundle. It writes `run.json`, `metadata.json`,
 `threshold-summary.json`, `explainability.json`, `validation-queue.json`,
-`facts.json`, `evidence-<sha256>.json` files, `source/<primary_file_name>`, and `manifest.json`
+`facts.json`, `visual-artifacts.json`, `evidence-<sha256>.json` files,
+`source/<primary_file_name>`, and `manifest.json`
 to the supplied `--out` directory. It is the production,
 orchestrator-callable counterpart to the `run_v1_smoke_pipeline` test helper;
 both delegate to the single core `inv_man_intake.v1_smoke._run_pipeline_core`,
@@ -52,9 +53,9 @@ inv-man-ingest "$BUNDLE" --out ./.run-out-2026-03 \
   --registry-db ./.registry/registry.sqlite --document-store ./.registry/documents
 ```
 
-- `--registry-db PATH` opens (or creates) a local SQLite registry and applies the
-  core schema (`apply_core_schema`) and the provenance schema
-  (`apply_provenance_history_schema`) idempotently on every run.
+- `--registry-db PATH` opens (or creates) a local SQLite registry and applies
+  the core, field provenance, visual artifact and image feedback schemas on
+  every run.
 - `--document-store DIR` stores the submitted document bytes in a
   `FilesystemDocumentStore` (`blobs/` and `index/` under `DIR`).
 - Giving one option without the other exits with code `2` and an error naming
@@ -73,6 +74,10 @@ Reuse the same pair for every run of a fund. Then:
 - Every field in `run.json` `fields` is written to `extracted_fields` with
   `field_id = "<document_id>:<field key>"`, its value, confidence, source page
   and snippet. Re-running an identical document keeps the original rows.
+- Visual artifact metadata is written to `visual_artifacts` by stable
+  `artifact_id`. Re-running the same registered documents keeps the original
+  rows and their reviewer feedback. A new `package_id` registers new
+  `document_id`s, so its visual artifacts get new rows with no prior feedback.
 - Analyst corrections are an API call, not a CLI option:
   `FieldProvenanceRepository(connection).append_correction(field_id, ...)`
   appends to `field_corrections`, and `get_latest_value(field_id)` returns the
@@ -152,7 +157,7 @@ closed until an operator explicitly confirms the series:
 
 ## Output directory layout
 
-### 6 named JSON artifacts
+### 7 named JSON artifacts
 
 | File | Contents |
 | --- | --- |
@@ -162,6 +167,12 @@ closed until an operator explicitly confirms the series:
 | `explainability.json` | The deterministic `format_explainability_payload` output (per-component weights, contributions, rationale). |
 | `validation-queue.json` | Analyst validation queue items for this run (`pending_triage` items for each escalation reason, such as threshold escalation, performance conflict or operator confirmation required). Re-using an `--out` directory whose queue has saved review progress is rejected. |
 | `facts.json` | The `fact-set/v1` payload for analyst review, including the provenance-backed management fee when available. |
+| `visual-artifacts.json` | The same `count` and classified `artifacts` inventory as `run.json` `visual_artifacts`. Entries link to a primary PDF page or PPTX slide. For PDFs, `source_page` `0` means the page link was unresolved and does not identify a usable page. |
+
+When no images are extracted, both inventories contain `count: 0` and an empty
+`artifacts` array. A visual extraction failure adds a
+`visual_artifacts:extraction_failed:<document_id>:<exception_type>` run warning.
+The run can still use extracted fields and visuals from other documents.
 
 The `run.json` performance section includes `quarterly` and `annual` arrays when
 those returns are present in the submitted XLSX. Each observation records the
