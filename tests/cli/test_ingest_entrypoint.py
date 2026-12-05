@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import ast
 import hashlib
-import io
 import json
 import math
 import re
 import shutil
+import struct
 import subprocess
 import sys
+import zlib
 from calendar import monthrange
 from collections import Counter
 from datetime import UTC, date, datetime
@@ -109,9 +110,6 @@ def test_ingest_entrypoint_writes_run_and_named_artifacts(tmp_path: Path) -> Non
 
 
 def _write_visual_artifacts_bundle(tmp_path: Path, *, images: str) -> Path:
-    from PIL import Image
-    from PIL.PngImagePlugin import PngInfo
-
     deck = "harborline_strategy_review.pptx"
     bundle = json.loads(
         Path("tests/fixtures/intake/pptx_primary_mixed_bundle.json").read_text(encoding="utf-8")
@@ -130,11 +128,23 @@ def _write_visual_artifacts_bundle(tmp_path: Path, *, images: str) -> Path:
                 (1, "Q2 2026 performance chart: portfolio return 9.1%, benchmark and risk table."),
                 (2, "Confidential. For professional investors. Terms of use. All rights reserved."),
             ):
-                metadata = PngInfo()
-                metadata.add_text("Description", description)
-                png = io.BytesIO()
-                Image.new("RGB", (32, 32)).save(png, format="PNG", pnginfo=metadata)
-                target.writestr(f"ppt/media/image{slide}.png", png.getvalue())
+
+                def chunk(kind: bytes, payload: bytes) -> bytes:
+                    return (
+                        struct.pack(">I", len(payload))
+                        + kind
+                        + payload
+                        + struct.pack(">I", zlib.crc32(kind + payload))
+                    )
+
+                png = (
+                    b"\x89PNG\r\n\x1a\n"
+                    + chunk(b"IHDR", struct.pack(">IIBBBBB", 32, 32, 8, 2, 0, 0, 0))
+                    + chunk(b"tEXt", b"Description\x00" + description.encode("latin-1"))
+                    + chunk(b"IDAT", zlib.compress(bytes(32 * (1 + 32 * 3))))
+                    + chunk(b"IEND", b"")
+                )
+                target.writestr(f"ppt/media/image{slide}.png", png)
                 target.writestr(
                     f"ppt/slides/_rels/slide{slide}.xml.rels",
                     '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
