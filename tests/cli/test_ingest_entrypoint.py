@@ -207,7 +207,6 @@ def test_ingest_visual_artifacts_empty_and_extraction_warning(tmp_path: Path, im
 
 def test_ingest_visual_artifacts_durable_replay_preserves_rows(tmp_path: Path) -> None:
     import sqlite3
-    from contextlib import closing
 
     from inv_man_intake.contracts.image_feedback_contract import ImageFeedbackRecord
     from inv_man_intake.data.repository import VisualArtifactRepository
@@ -224,7 +223,8 @@ def test_ingest_visual_artifacts_durable_replay_preserves_rows(tmp_path: Path) -
     }
     document_id = run["documents"][0]["document_id"]
 
-    with closing(sqlite3.connect(durable_args[1])) as connection:
+    connection = sqlite3.connect(durable_args[1])
+    try:
         repository = VisualArtifactRepository(connection)
         first = repository.list_artifacts(document_id)
         assert len(first) == 2
@@ -242,6 +242,8 @@ def test_ingest_visual_artifacts_durable_replay_preserves_rows(tmp_path: Path) -
         assert main([str(bundle), "--out", str(tmp_path / "second"), *durable_args]) == 0
         assert repository.list_artifacts(document_id) == first
         assert service.list_feedback(first[0].artifact_id) == (feedback,)
+    finally:
+        connection.close()
 
 
 def test_ingest_visual_artifacts_deliberate_break_without_stage_zeros_inventory(
@@ -254,6 +256,8 @@ def test_ingest_visual_artifacts_deliberate_break_without_stage_zeros_inventory(
         test_ingest_visual_artifacts_classifies_and_hashes_manifest_entry(tmp_path)
     with pytest.raises(AssertionError):
         test_ingest_visual_artifacts_durable_replay_preserves_rows(tmp_path)
+    with pytest.raises(AssertionError):
+        test_ingest_visual_artifacts_empty_and_extraction_warning(tmp_path, images="unreadable")
 
 
 @pytest.mark.parametrize(
