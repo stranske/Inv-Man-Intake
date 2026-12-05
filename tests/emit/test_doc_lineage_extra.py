@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
+_OLD_DOC_LINEAGE_PIN = "bcfc2ecb1290eda6c119335928cf018c7b78734b"
 _DOC_LINEAGE_GIT_PIN_RE = re.compile(
     r"Doc-Lineage\.git@([0-9a-f]{40})",
 )
@@ -50,6 +51,36 @@ def test_manager_mosaic_runner_requirements_resolves_without_conflicting_url(
     combined = f"{completed.stdout}\n{completed.stderr}".lower()
     assert completed.returncode == 0, combined
     assert "conflicting" not in combined
+
+
+def test_doc_lineage_old_pin_deliberate_break_lacks_emit_subpackage(tmp_path: Path) -> None:
+    """Issue #1155 deliberate-break gate: the 2026-09-22 pin has no ``doc_lineage.emit`` package."""
+
+    target = tmp_path / "old-pin-site"
+    requirement = (
+        "doc-lineage[ocr] @ "
+        f"git+https://github.com/stranske/Doc-Lineage.git@{_OLD_DOC_LINEAGE_PIN}"
+    )
+    subprocess.check_call(
+        [sys.executable, "-m", "pip", "install", "-q", "--target", str(target), requirement],
+    )
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys\n"
+                f"sys.path.insert(0, {str(target)!r})\n"
+                "import doc_lineage.emit.reference_run  # noqa: F401\n"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    combined = f"{probe.stdout}\n{probe.stderr}"
+    assert probe.returncode != 0, combined
+    assert "ModuleNotFoundError" in combined or "No module named 'doc_lineage.emit" in combined
 
 
 def test_extra_installs_doc_lineage_with_reference_run(
