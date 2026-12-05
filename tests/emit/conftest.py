@@ -42,10 +42,8 @@ def _ensure_extraction_doc_lineage() -> None:
         )
         _clear_doc_lineage_modules()
         if not _ready():
-            raise RuntimeError(
-                "extraction-doc-lineage extra is missing doc_lineage.extract or "
-                "doc_lineage.emit.reference_run after install",
-            )
+            import doc_lineage.emit.reference_run  # noqa: F401
+            import doc_lineage.extract  # noqa: F401
         return
     pytest.importorskip("doc_lineage.extract")
     pytest.importorskip("doc_lineage.emit.reference_run")
