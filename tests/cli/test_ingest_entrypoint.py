@@ -109,6 +109,21 @@ def test_ingest_entrypoint_writes_run_and_named_artifacts(tmp_path: Path) -> Non
         assert (output_dir / name).is_file(), f"missing artifact on disk: {name}"
 
 
+def _assert_zero_visual_artifacts_inventory(output_dir: Path, run: dict[str, object]) -> None:
+    """Headless runs must always emit an explicit empty visual-artifacts inventory (#1149)."""
+
+    inventory = run["visual_artifacts"]
+    assert inventory == {"count": 0, "artifacts": []}
+    assert (
+        json.loads((output_dir / "visual-artifacts.json").read_text(encoding="utf-8")) == inventory
+    )
+    assert "visual-artifacts.json" in run["artifact_refs"]
+    manifest = json.loads((output_dir / "manifest.json").read_text(encoding="utf-8"))
+    entry = next(item for item in manifest["artifacts"] if item["path"] == "visual-artifacts.json")
+    payload = (output_dir / "visual-artifacts.json").read_bytes()
+    assert entry["sha256"] == hashlib.sha256(payload).hexdigest()
+
+
 def _write_visual_artifacts_bundle(tmp_path: Path, *, images: str) -> Path:
     deck = "harborline_strategy_review.pptx"
     bundle = json.loads(
@@ -188,11 +203,7 @@ def test_ingest_visual_artifacts_empty_and_extraction_warning(tmp_path: Path, im
     assert main([str(bundle), "--out", str(out)]) == 0
 
     run = json.loads((out / "run.json").read_text(encoding="utf-8"))
-    assert run["visual_artifacts"] == {"count": 0, "artifacts": []}
-    assert (
-        json.loads((out / "visual-artifacts.json").read_text(encoding="utf-8"))
-        == run["visual_artifacts"]
-    )
+    _assert_zero_visual_artifacts_inventory(out, run)
     warnings = [
         warning["code"]
         for warning in run["warnings"]
@@ -904,7 +915,8 @@ def test_ingest_primary_only_pdf_and_pptx(tmp_path, monkeypatch, primary):
     monkeypatch.setattr(v1_smoke, "_fixture_performance_series", no_fixture_performance)
     output = tmp_path / "out"
     assert main([str(bundle), "--out", str(output)]) == 0
-    result = json.loads((output / "run.json").read_text())
+    result = json.loads((output / "run.json").read_text(encoding="utf-8"))
+    _assert_zero_visual_artifacts_inventory(output, result)
     assert result["performance"]["monthly"] is None
     assert result["performance"]["status"] == "unavailable"
     assert "performance:unavailable" in {warning["code"] for warning in result["warnings"]}
