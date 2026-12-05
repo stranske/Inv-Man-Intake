@@ -28,7 +28,7 @@ def _build_parser() -> argparse.ArgumentParser:
         description=(
             "Run the deterministic intake-to-scoring pipeline with zero data egress. "
             "Writes run.json, metadata.json, threshold-summary.json, explainability.json, "
-            "validation-queue.json, facts.json, evidence-<sha256>.json files, "
+            "validation-queue.json, facts.json, visual-artifacts.json, evidence-<sha256>.json files, "
             "source/<primary_file_name>, and manifest.json to the output directory."
         ),
     )

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from typing import Any, TypeVar
 
@@ -499,27 +499,33 @@ class VisualArtifactRepository:
         return row is not None
 
     def insert_artifact(self, record: VisualArtifactRecord) -> None:
-        self._connection.execute(
-            (
+        self.insert_artifacts((record,))
+
+    def insert_artifacts(self, records: Iterable[VisualArtifactRecord]) -> None:
+        """Insert a batch atomically, retaining any rows already keyed by artifact ID."""
+
+        with self._connection:
+            self._connection.executemany(
                 "INSERT OR IGNORE INTO visual_artifacts (artifact_id, document_id, source_type, source_page, "
                 "source_slide, source_ref, storage_path, sha256, mime_type, byte_size, extracted_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-            ),
-            (
-                record.artifact_id,
-                record.document_id,
-                record.source_type,
-                record.source_page,
-                record.source_slide,
-                record.source_ref,
-                record.storage_path,
-                record.sha256,
-                record.mime_type,
-                record.byte_size,
-                record.extracted_at,
-            ),
-        )
-        self._connection.commit()
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    (
+                        record.artifact_id,
+                        record.document_id,
+                        record.source_type,
+                        record.source_page,
+                        record.source_slide,
+                        record.source_ref,
+                        record.storage_path,
+                        record.sha256,
+                        record.mime_type,
+                        record.byte_size,
+                        record.extracted_at,
+                    )
+                    for record in records
+                ),
+            )
 
     def list_artifacts(self, document_id: str) -> tuple[VisualArtifactRecord, ...]:
         rows = self._connection.execute(

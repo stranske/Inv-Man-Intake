@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import hashlib
+import io
 import json
 import math
 import re
@@ -14,6 +16,7 @@ from collections import Counter
 from datetime import UTC, date, datetime
 from itertools import permutations
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
 from scripts.validate_run_contract import main as validate_shared_run_contract
@@ -36,6 +39,7 @@ _ARTIFACT_FILES = (
     "threshold-summary.json",
     "explainability.json",
     "validation-queue.json",
+    "visual-artifacts.json",
 )
 _KEY_FIELDS = (
     "strategy.asset_class",
@@ -102,6 +106,132 @@ def test_ingest_entrypoint_writes_run_and_named_artifacts(tmp_path: Path) -> Non
     assert exit_code == 0
     for name in _ARTIFACT_FILES:
         assert (output_dir / name).is_file(), f"missing artifact on disk: {name}"
+
+
+def _write_visual_artifacts_bundle(tmp_path: Path, *, images: str) -> Path:
+    from PIL import Image
+    from PIL.PngImagePlugin import PngInfo
+
+    deck = "harborline_strategy_review.pptx"
+    bundle = json.loads(
+        Path("tests/fixtures/intake/pptx_primary_mixed_bundle.json").read_text(encoding="utf-8")
+    )
+    bundle["files"] = [entry for entry in bundle["files"] if entry["file_name"] == deck]
+    bundle_path = tmp_path / "bundle.json"
+    bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
+
+    with ZipFile(_production_fixture(deck)) as source, ZipFile(tmp_path / deck, "w") as target:
+        for entry in source.infolist():
+            target.writestr(entry, source.read(entry))
+        if images == "unreadable":
+            target.writestr("ppt/slides/_rels/slide1.xml.rels", "<Relationships>")
+        elif images == "classified":
+            for slide, description in (
+                (1, "Q2 2026 performance chart: portfolio return 9.1%, benchmark and risk table."),
+                (2, "Confidential. For professional investors. Terms of use. All rights reserved."),
+            ):
+                metadata = PngInfo()
+                metadata.add_text("Description", description)
+                png = io.BytesIO()
+                Image.new("RGB", (32, 32)).save(png, format="PNG", pnginfo=metadata)
+                target.writestr(f"ppt/media/image{slide}.png", png.getvalue())
+                target.writestr(
+                    f"ppt/slides/_rels/slide{slide}.xml.rels",
+                    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/'
+                    f'officeDocument/2006/relationships/image" Target="../media/image{slide}.png"/>'
+                    "</Relationships>",
+                )
+    return bundle_path
+
+
+def test_ingest_visual_artifacts_classifies_and_hashes_manifest_entry(tmp_path: Path) -> None:
+    bundle = _write_visual_artifacts_bundle(tmp_path, images="classified")
+    out = tmp_path / "out"
+    assert main([str(bundle), "--out", str(out)]) == 0
+
+    run = json.loads((out / "run.json").read_text(encoding="utf-8"))
+    visuals = run["visual_artifacts"]
+    assert visuals["count"] == 2
+    rows = visuals["artifacts"]
+    assert [(row["label"], row["source_page"], row["source_slide"]) for row in rows] == [
+        ("informative", None, 1),
+        ("boilerplate", None, 2),
+    ]
+    assert all(0.0 < row["confidence"] <= 1.0 for row in rows)
+    assert {row["source_doc_id"] for row in rows} == {run["documents"][0]["document_id"]}
+
+    name = "visual-artifacts.json"
+    payload = (out / name).read_bytes()
+    assert json.loads(payload) == visuals
+    assert name in run["artifact_refs"]
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    entry = next(entry for entry in manifest["artifacts"] if entry["path"] == name)
+    assert entry["sha256"] == hashlib.sha256(payload).hexdigest()
+    assert entry["kind"] == "data"
+
+
+@pytest.mark.parametrize("images", ["none", "unreadable"])
+def test_ingest_visual_artifacts_empty_and_extraction_warning(tmp_path: Path, images: str) -> None:
+    bundle = _write_visual_artifacts_bundle(tmp_path, images=images)
+    out = tmp_path / "out"
+    assert main([str(bundle), "--out", str(out)]) == 0
+
+    run = json.loads((out / "run.json").read_text(encoding="utf-8"))
+    assert run["visual_artifacts"] == {"count": 0, "artifacts": []}
+    assert (
+        json.loads((out / "visual-artifacts.json").read_text(encoding="utf-8"))
+        == run["visual_artifacts"]
+    )
+    warnings = [
+        warning["code"]
+        for warning in run["warnings"]
+        if warning["code"].startswith("visual_artifacts:")
+    ]
+    if images == "unreadable":
+        document_id = run["documents"][0]["document_id"]
+        assert warnings == [f"visual_artifacts:extraction_failed:{document_id}:ParseError"]
+    else:
+        assert warnings == []
+
+
+def test_ingest_visual_artifacts_durable_replay_preserves_rows(tmp_path: Path) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    from inv_man_intake.contracts.image_feedback_contract import ImageFeedbackRecord
+    from inv_man_intake.data.repository import VisualArtifactRepository
+    from inv_man_intake.images.feedback_service import VisualArtifactFeedbackService
+
+    bundle = _write_visual_artifacts_bundle(tmp_path, images="classified")
+    durable_args = _durable_args(tmp_path)
+    out = tmp_path / "first"
+    assert main([str(bundle), "--out", str(out), *durable_args]) == 0
+    run = json.loads((out / "run.json").read_text(encoding="utf-8"))
+    expected = {
+        row["artifact_id"]: (row["source_slide"], row["sha256"])
+        for row in run["visual_artifacts"]["artifacts"]
+    }
+    document_id = run["documents"][0]["document_id"]
+
+    with closing(sqlite3.connect(durable_args[1])) as connection:
+        repository = VisualArtifactRepository(connection)
+        first = repository.list_artifacts(document_id)
+        assert len(first) == 2
+        assert {row.artifact_id: (row.source_slide, row.sha256) for row in first} == expected
+        assert all(row.source_type == "pptx" and row.source_page is None for row in first)
+        service = VisualArtifactFeedbackService(repository)
+        feedback = ImageFeedbackRecord(
+            artifact_id=first[0].artifact_id,
+            is_informative=True,
+            quality_rank=4,
+            reviewer="analyst",
+            timestamp="2026-03-04T12:00:00Z",
+        )
+        service.record_feedback(feedback)
+        assert main([str(bundle), "--out", str(tmp_path / "second"), *durable_args]) == 0
+        assert repository.list_artifacts(document_id) == first
+        assert service.list_feedback(first[0].artifact_id) == (feedback,)
 
 
 @pytest.mark.parametrize(
