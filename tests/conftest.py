@@ -27,15 +27,6 @@ def ensure_extraction_doc_lineage() -> None:
             pytest.importorskip("doc_lineage.extract")
 
 
-@pytest.fixture(scope="session", autouse=True)
-def _ci_extraction_doc_lineage() -> None:
-    """Install Doc-Lineage once per CI session before production PDF ingest tests run."""
-
-    if os.environ.get("CI") != "true":
-        return
-    ensure_extraction_doc_lineage()
-
-
 @pytest.hookimpl(optionalhook=True)
 def pytest_xdist_auto_num_workers(config: object) -> int:  # pragma: no cover - xdist hook
     """Stabilize CI runs when workflows invoke pytest with ``-n auto``.

@@ -75,8 +75,9 @@ Reuse the same pair for every run of a fund. Then:
   `field_id = "<document_id>:<field key>"`, its value, confidence, source page
   and snippet. Re-running an identical document keeps the original rows.
 - Visual artifact metadata is written to `visual_artifacts` by stable
-  `artifact_id`. Re-running an identical document keeps the original rows and
-  their reviewer feedback.
+  `artifact_id`. Re-running the same registered documents keeps the original
+  rows and their reviewer feedback. A new `package_id` registers new
+  `document_id`s, so its visual artifacts get new rows with no prior feedback.
 - Analyst corrections are an API call, not a CLI option:
   `FieldProvenanceRepository(connection).append_correction(field_id, ...)`
   appends to `field_corrections`, and `get_latest_value(field_id)` returns the
@@ -166,7 +167,7 @@ closed until an operator explicitly confirms the series:
 | `explainability.json` | The deterministic `format_explainability_payload` output (per-component weights, contributions, rationale). |
 | `validation-queue.json` | Analyst validation queue items for this run (`pending_triage` items for each escalation reason, such as threshold escalation, performance conflict or operator confirmation required). Re-using an `--out` directory whose queue has saved review progress is rejected. |
 | `facts.json` | The `fact-set/v1` payload for analyst review, including the provenance-backed management fee when available. |
-| `visual-artifacts.json` | The same `count` and classified `artifacts` inventory as `run.json` `visual_artifacts`. Entries link to a primary PDF page or PPTX slide. |
+| `visual-artifacts.json` | The same `count` and classified `artifacts` inventory as `run.json` `visual_artifacts`. Entries link to a primary PDF page or PPTX slide. For PDFs, `source_page` `0` means the page link was unresolved and does not identify a usable page. |
 
 When no images are extracted, both inventories contain `count: 0` and an empty
 `artifacts` array. A visual extraction failure adds a
