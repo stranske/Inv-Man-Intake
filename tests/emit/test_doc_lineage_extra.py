@@ -8,8 +8,8 @@ import pytest
 def test_extra_installs_doc_lineage_with_reference_run(
     production_extraction_extra: None,
 ) -> None:
+    import doc_lineage.emit.reference_run as reference_run
     from doc_lineage import cli
-    from doc_lineage.emit import reference_run
 
     assert callable(reference_run.emit_reference_run)
 
