@@ -267,7 +267,7 @@ def test_ingest_visual_artifacts_durable_replay_preserves_rows(tmp_path: Path) -
         connection.close()
 
 
-def test_ingest_visual_artifacts_deliberate_break_without_stage_zeros_inventory(
+def test_ingest_visual_artifacts_deliberate_break_without_stage_fails_acceptance(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Deliberate-break guard (#1149): acceptance fails when the images stage is absent."""
