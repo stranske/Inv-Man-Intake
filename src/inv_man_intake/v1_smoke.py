@@ -550,26 +550,29 @@ def _run_pipeline_stages(
         else:
             primary_runs.append((plan, plan_content, plan_result))
 
-        # The primary plan covers PDF and PPTX. Image extraction can still succeed
+        # Visual extraction applies only to PDF/PPTX primaries and can still succeed
         # when the same document needs manual review for field extraction.
         document_id = plan.document.document_id
-        try:
-            visuals = extract_and_classify_visual_artifacts(
-                source_doc_id=document_id,
-                file_name=plan.document.file_name,
-                content=plan_content,
-            )
-        except Exception as error:
-            visual_warnings.append(
-                f"visual_artifacts:extraction_failed:{document_id}:{type(error).__name__}"
-            )
-            continue
-        visual_artifacts.extend(visuals)
-        for item in visuals:
-            if item.artifact.unsupported_reason is not None:
-                visual_warnings.append(
-                    f"visual_artifacts:{item.artifact.unsupported_reason}:{item.artifact.artifact_id}"
+        extension = Path(plan.document.file_name).suffix.lower().lstrip(".")
+        if extension in PRIMARY_EXTENSIONS:
+            try:
+                visuals = extract_and_classify_visual_artifacts(
+                    source_doc_id=document_id,
+                    file_name=plan.document.file_name,
+                    content=plan_content,
                 )
+            except Exception as error:
+                visual_warnings.append(
+                    f"visual_artifacts:extraction_failed:{document_id}:{type(error).__name__}"
+                )
+                continue
+            visual_artifacts.extend(visuals)
+            for item in visuals:
+                if item.artifact.unsupported_reason is not None:
+                    visual_warnings.append(
+                        f"visual_artifacts:{item.artifact.unsupported_reason}:"
+                        f"{item.artifact.artifact_id}"
+                    )
     if not primary_runs:
         raise primary_failures[0][1]
     primary_content = primary_runs[0][1]
