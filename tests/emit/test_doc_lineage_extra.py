@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import subprocess
 import sys
+from importlib.metadata import distribution
 from pathlib import Path
 
 import pytest
@@ -87,6 +90,13 @@ def test_extra_installs_doc_lineage_with_reference_run(
 ) -> None:
     import doc_lineage.emit.reference_run as reference_run
     from doc_lineage import cli
+
+    if os.environ.get("CI") == "true":
+        direct_url = distribution("doc-lineage").read_text("direct_url.json")
+        assert direct_url is not None, "Doc-Lineage must be installed from the pinned Git URL"
+        origin = json.loads(direct_url)
+        assert origin["url"] == "https://github.com/stranske/Doc-Lineage.git"
+        assert origin["vcs_info"]["commit_id"] == _doc_lineage_git_pin()
 
     assert callable(reference_run.emit_reference_run)
 

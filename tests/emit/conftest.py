@@ -26,8 +26,6 @@ def _ensure_extraction_doc_lineage() -> None:
             return False
         return True
 
-    if _ready():
-        return
     if os.environ.get("CI") == "true":
         subprocess.check_call(
             [
