@@ -152,9 +152,9 @@ def test_runbook_named_artifact_inventory_matches_writer(
     )
     named_inventory = inventory[: len(NAMED_JSON_ARTIFACTS)]
     expected_heading = f"### {len(named_inventory)} named JSON artifacts"
-    assert (
-        expected_heading in named_section.splitlines()
-    ), f"expected runbook heading {expected_heading!r}"
+    assert expected_heading in named_section.splitlines(), (
+        f"expected runbook heading {expected_heading!r}"
+    )
 
     file_row = r"^\| `([^`]+)` \|"
     assert tuple(re.findall(file_row, named_section, re.MULTILINE)) == named_inventory

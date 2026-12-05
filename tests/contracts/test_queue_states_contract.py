@@ -77,12 +77,12 @@ def test_documented_states_match_validation_state_literal() -> None:
     extra_in_docs = documented - implemented
     extra_in_code = implemented - documented
 
-    assert (
-        not extra_in_docs
-    ), f"States listed in docs/contracts/queue_states.md but absent from ValidationState: {extra_in_docs}"
-    assert (
-        not extra_in_code
-    ), f"States in ValidationState but absent from docs/contracts/queue_states.md: {extra_in_code}"
+    assert not extra_in_docs, (
+        f"States listed in docs/contracts/queue_states.md but absent from ValidationState: {extra_in_docs}"
+    )
+    assert not extra_in_code, (
+        f"States in ValidationState but absent from docs/contracts/queue_states.md: {extra_in_code}"
+    )
 
 
 def test_transition_matrix_matches_documentation() -> None:
