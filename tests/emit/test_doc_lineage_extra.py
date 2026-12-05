@@ -58,8 +58,7 @@ def test_doc_lineage_old_pin_deliberate_break_lacks_emit_subpackage(tmp_path: Pa
 
     target = tmp_path / "old-pin-site"
     requirement = (
-        "doc-lineage[ocr] @ "
-        f"git+https://github.com/stranske/Doc-Lineage.git@{_OLD_DOC_LINEAGE_PIN}"
+        f"doc-lineage[ocr] @ git+https://github.com/stranske/Doc-Lineage.git@{_OLD_DOC_LINEAGE_PIN}"
     )
     subprocess.check_call(
         [sys.executable, "-m", "pip", "install", "-q", "--target", str(target), requirement],
