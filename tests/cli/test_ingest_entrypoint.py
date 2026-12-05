@@ -247,14 +247,13 @@ def test_ingest_visual_artifacts_durable_replay_preserves_rows(tmp_path: Path) -
 def test_ingest_visual_artifacts_deliberate_break_without_stage_zeros_inventory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Simulates removing the classifier stage; acceptance tests require a non-zero count."""
+    """Deliberate-break guard (#1149): acceptance fails when the images stage is absent."""
 
     monkeypatch.setattr(v1_smoke, "extract_and_classify_visual_artifacts", lambda **_: ())
-    bundle = _write_visual_artifacts_bundle(tmp_path, images="classified")
-    out = tmp_path / "out"
-    assert main([str(bundle), "--out", str(out)]) == 0
-    run = json.loads((out / "run.json").read_text(encoding="utf-8"))
-    assert run["visual_artifacts"] == {"count": 0, "artifacts": []}
+    with pytest.raises(AssertionError):
+        test_ingest_visual_artifacts_classifies_and_hashes_manifest_entry(tmp_path)
+    with pytest.raises(AssertionError):
+        test_ingest_visual_artifacts_durable_replay_preserves_rows(tmp_path)
 
 
 @pytest.mark.parametrize(
