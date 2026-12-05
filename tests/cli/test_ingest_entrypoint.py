@@ -241,6 +241,15 @@ def test_ingest_visual_artifacts_durable_replay_preserves_rows(tmp_path: Path) -
         assert len(first) == 2
         assert {row.artifact_id: (row.source_slide, row.sha256) for row in first} == expected
         assert all(row.source_type == "pptx" and row.source_page is None for row in first)
+
+        def visual_artifact_row_count() -> int:
+            return connection.execute(
+                "SELECT COUNT(*) FROM visual_artifacts WHERE document_id = ?",
+                (document_id,),
+            ).fetchone()[0]
+
+        assert visual_artifact_row_count() == 2
+
         service = VisualArtifactFeedbackService(repository)
         feedback = ImageFeedbackRecord(
             artifact_id=first[0].artifact_id,
@@ -252,6 +261,7 @@ def test_ingest_visual_artifacts_durable_replay_preserves_rows(tmp_path: Path) -
         service.record_feedback(feedback)
         assert main([str(bundle), "--out", str(tmp_path / "second"), *durable_args]) == 0
         assert repository.list_artifacts(document_id) == first
+        assert visual_artifact_row_count() == 2
         assert service.list_feedback(first[0].artifact_id) == (feedback,)
     finally:
         connection.close()
