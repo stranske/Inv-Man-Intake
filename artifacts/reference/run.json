@@ -19,6 +19,7 @@
     "evidence-c4387b42741ccaa9cc4c3185511a6cb4b389a23eb462c0e783b033d442d75ffe.json",
     "evidence-e8f695d745a93b476c29f5fe163001a077944db229797eefa0c27af7c64f54e3.json",
     "facts.json",
+    "visual-artifacts.json",
     "source/summit_arc_investment_update.pdf"
   ],
   "confidence_state": {
@@ -237,9 +238,9 @@
     "validated": true
   },
   "latency": {
-    "wall_ms": 1
+    "wall_ms": 0
   },
-  "latency_ms": 1,
+  "latency_ms": 0,
   "manifest": "artifact:manifest.json",
   "outputs": {
     "artifact_ids": [
@@ -257,6 +258,7 @@
       "evidence-c4387b42741ccaa9cc4c3185511a6cb4b389a23eb462c0e783b033d442d75ffe.json",
       "evidence-e8f695d745a93b476c29f5fe163001a077944db229797eefa0c27af7c64f54e3.json",
       "facts.json",
+      "visual-artifacts.json",
       "source/summit_arc_investment_update.pdf"
     ],
     "manifest_ref": "artifact:manifest.json",
@@ -464,8 +466,12 @@
   "status": "partial",
   "tool": "inv-man-ingest",
   "trace_refs": [
-    "trace:trace_4c274aee09dc427c9edd2501db6c6eb4"
+    "trace:trace_95ed4f0078fa4b86a084cc53748f513e"
   ],
+  "visual_artifacts": {
+    "artifacts": [],
+    "count": 0
+  },
   "warnings": [
     {
       "code": "performance:unavailable",

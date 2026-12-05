@@ -29,6 +29,7 @@ _BYTE_IDENTICAL_ARTIFACTS = (
     "explainability.json",
     "validation-queue.json",
     "facts.json",
+    "visual-artifacts.json",
 )
 
 
@@ -114,6 +115,23 @@ def test_emit_reference_run_writes_derived_run_id(tmp_path: Path) -> None:
     manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
     assert run_payload["run_id"] == expected_run_id
     assert manifest["run_id"] == expected_run_id
+
+
+def test_committed_reference_run_serializes_visual_artifacts() -> None:
+    """Committed reference ``run.json`` must mirror ``visual-artifacts.json`` (#1149)."""
+
+    reference_dir = _repo_root() / "artifacts" / "reference"
+    run_payload = json.loads((reference_dir / "run.json").read_text(encoding="utf-8"))
+    visuals_payload = json.loads(
+        (reference_dir / "visual-artifacts.json").read_text(encoding="utf-8")
+    )
+
+    assert run_payload["visual_artifacts"] == {"count": 0, "artifacts": []}
+    assert visuals_payload == run_payload["visual_artifacts"]
+    assert "visual-artifacts.json" in run_payload["artifact_refs"]
+    manifest = json.loads((reference_dir / "manifest.json").read_text(encoding="utf-8"))
+    entry = next(item for item in manifest["artifacts"] if item["path"] == "visual-artifacts.json")
+    assert entry["kind"] == "data"
 
 
 def test_committed_reference_run_uses_derived_run_id(tmp_path: Path) -> None:

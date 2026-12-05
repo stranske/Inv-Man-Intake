@@ -3,10 +3,28 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+
+
+def ensure_extraction_doc_lineage() -> None:
+    """Match ``scripts/emit_reference_run.sh``: production PDF ingest needs Doc-Lineage."""
+
+    try:
+        import doc_lineage.extract  # noqa: F401
+    except ModuleNotFoundError:
+        if os.environ.get("CI") == "true":
+            subprocess.check_call(
+                [sys.executable, "-m", "pip", "install", "-e", ".[extraction-doc-lineage]"],
+            )
+            import doc_lineage.extract  # noqa: F401
+        else:
+            pytest.importorskip("doc_lineage.extract")
 
 
 @pytest.hookimpl(optionalhook=True)

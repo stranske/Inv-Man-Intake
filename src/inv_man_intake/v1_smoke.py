@@ -22,8 +22,12 @@ from inv_man_intake.contracts.intake_contract import PRIMARY_EXTENSIONS
 from inv_man_intake.data.migrations.core_schema import apply_core_schema
 from inv_man_intake.data.migrations.provenance_history import apply_provenance_history_schema
 from inv_man_intake.data.models import Document
-from inv_man_intake.data.provenance import ExtractedFieldRecord
-from inv_man_intake.data.repository import CoreRepository, FieldProvenanceRepository
+from inv_man_intake.data.provenance import ExtractedFieldRecord, VisualArtifactRecord
+from inv_man_intake.data.repository import (
+    CoreRepository,
+    FieldProvenanceRepository,
+    VisualArtifactRepository,
+)
 from inv_man_intake.extraction.confidence import (
     ThresholdConfig,
     attach_threshold_summary,
@@ -40,6 +44,10 @@ from inv_man_intake.extraction.service import (
     build_pyodide_light_service,
     extraction_service_extractor,
     read_pptx_monthly_return_rows,
+)
+from inv_man_intake.images.service import (
+    ClassifiedVisualArtifact,
+    extract_and_classify_visual_artifacts,
 )
 from inv_man_intake.intake.integration import (
     filesystem_content_resolver,
@@ -201,6 +209,8 @@ class V1SmokeArtifacts:
     operator_confirmation_rejection: str | None = None
     registry_connection: sqlite3.Connection | None = None
     performance_workbook: Document | None = None
+    visual_artifacts: tuple[ClassifiedVisualArtifact, ...] = ()
+    visual_warnings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -298,8 +308,8 @@ def _run_pipeline_core(
     Without ``registry_db``/``document_store_root`` the run uses a throwaway
     in-memory registry and document store. When both are supplied (durable
     mode) the run opens the on-disk SQLite registry, applies the core and
-    provenance migrations, stores document bytes under ``document_store_root``
-    and writes every extracted field to ``extracted_fields``. The durable
+    provenance migrations, and stores document bytes under ``document_store_root``.
+    It writes extracted field and visual artifact records to the registry. The durable
     connection is returned as ``registry_connection``; the caller closes it
     once it has finished reading the registry. It is closed here if the run
     fails.
@@ -336,11 +346,42 @@ def _run_pipeline_core(
             document_store=document_store,
             field_provenance=field_provenance,
         )
+        if registry_connection is not None:
+            _persist_visual_artifacts(registry_connection, artifacts.visual_artifacts)
     except BaseException:
         if registry_connection is not None:
             registry_connection.close()
         raise
     return replace(artifacts, registry_connection=registry_connection)
+
+
+def _persist_visual_artifacts(
+    connection: sqlite3.Connection, visuals: tuple[ClassifiedVisualArtifact, ...]
+) -> None:
+    repository = VisualArtifactRepository(connection)
+    repository.ensure_schema()
+    repository.ensure_feedback_schema()
+    extracted_at = datetime.now(UTC).isoformat()
+    records = []
+    for item in visuals:
+        artifact = item.artifact
+        source = artifact.source
+        records.append(
+            VisualArtifactRecord(
+                artifact_id=artifact.artifact_id,
+                document_id=source.source_doc_id,
+                source_type="pptx" if source.slide_number is not None else "pdf",
+                source_page=source.page_number,
+                source_slide=source.slide_number,
+                source_ref=source.source_ref,
+                storage_path=artifact.storage_path,
+                sha256=artifact.sha256,
+                mime_type=artifact.mime_type,
+                byte_size=artifact.byte_size,
+                extracted_at=extracted_at,
+            )
+        )
+    repository.insert_artifacts(records)
 
 
 def _open_durable_registry(registry_db: Path) -> sqlite3.Connection:
@@ -481,6 +522,8 @@ def _run_pipeline_stages(
     # (key numeric fields and MONTHLY_RETURN rows) rather than ranked by role.
     primary_runs: list[tuple[DocumentPlan, bytes, ExtractedDocumentResult]] = []
     primary_failures: list[tuple[DocumentPlan, ExtractionReviewRequiredError]] = []
+    visual_artifacts: list[ClassifiedVisualArtifact] = []
+    visual_warnings: list[str] = []
     for plan in document_plans:
         if plan.role != ROLE_PRIMARY:
             continue
@@ -504,8 +547,32 @@ def _run_pipeline_stages(
             )
         except ExtractionReviewRequiredError as failure:
             primary_failures.append((plan, failure))
-            continue
-        primary_runs.append((plan, plan_content, plan_result))
+        else:
+            primary_runs.append((plan, plan_content, plan_result))
+
+        # Visual extraction applies only to PDF/PPTX primaries and can still succeed
+        # when the same document needs manual review for field extraction.
+        document_id = plan.document.document_id
+        extension = Path(plan.document.file_name).suffix.lower().lstrip(".")
+        if extension in PRIMARY_EXTENSIONS:
+            try:
+                visuals = extract_and_classify_visual_artifacts(
+                    source_doc_id=document_id,
+                    file_name=plan.document.file_name,
+                    content=plan_content,
+                )
+            except Exception as error:
+                visual_warnings.append(
+                    f"visual_artifacts:extraction_failed:{document_id}:{type(error).__name__}"
+                )
+                continue
+            visual_artifacts.extend(visuals)
+            for item in visuals:
+                if item.artifact.unsupported_reason is not None:
+                    visual_warnings.append(
+                        f"visual_artifacts:{item.artifact.unsupported_reason}:"
+                        f"{item.artifact.artifact_id}"
+                    )
     if not primary_runs:
         raise primary_failures[0][1]
     primary_content = primary_runs[0][1]
@@ -926,6 +993,8 @@ def _run_pipeline_stages(
         operator_confirmation=applied_operator_confirmation if score is not None else None,
         operator_confirmation_rejection=operator_confirmation_rejection,
         performance_workbook=workbook_document,
+        visual_artifacts=tuple(visual_artifacts),
+        visual_warnings=tuple(visual_warnings),
     )
 
 

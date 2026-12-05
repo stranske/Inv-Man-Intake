@@ -4,9 +4,9 @@ This module exposes :func:`run_pipeline`, the reusable core that executes the
 deterministic intake -> extraction -> thresholds -> performance -> queue ->
 scoring path for an arbitrary intake bundle. It writes ``run.json``,
 ``metadata.json``, ``threshold-summary.json``, ``explainability.json``,
-``validation-queue.json``, ``facts.json``, standalone ``evidence-<sha256>.json``
-files (``evidence-object/v1``), the primary document at ``source/<primary_file_name>``,
-and ``manifest.json`` into an operator-supplied output directory.
+``validation-queue.json``, ``facts.json``, ``visual-artifacts.json``, standalone
+``evidence-<sha256>.json`` files (``evidence-object/v1``), the primary document at
+``source/<primary_file_name>``, and ``manifest.json`` into an operator-supplied output directory.
 
 The orchestration itself lives in :func:`inv_man_intake.v1_smoke._run_pipeline_core`,
 which the acceptance smoke (``run_v1_smoke_pipeline``) also delegates to, so the
@@ -45,6 +45,7 @@ from inv_man_intake.emit.fact_file import (
 from inv_man_intake.emit.identity_refs import entity_identity_refs
 from inv_man_intake.extraction.confidence import ThresholdDecision, load_threshold_config
 from inv_man_intake.extraction.providers.base import SnippetMetadata, SourceLocation
+from inv_man_intake.images.service import ClassifiedVisualArtifact
 from inv_man_intake.intake.integration import IntakeRegistrationResult
 from inv_man_intake.intake.models import IngestRecord
 from inv_man_intake.observability.tracing import TraceContext
@@ -63,6 +64,7 @@ ARTIFACT_THRESHOLD = "threshold-summary.json"
 ARTIFACT_EXPLAINABILITY = "explainability.json"
 ARTIFACT_QUEUE = "validation-queue.json"
 ARTIFACT_FACTS = "facts.json"
+ARTIFACT_VISUALS = "visual-artifacts.json"
 NAMED_JSON_ARTIFACTS: tuple[str, ...] = (
     ARTIFACT_RUN,
     ARTIFACT_METADATA,
@@ -70,6 +72,7 @@ NAMED_JSON_ARTIFACTS: tuple[str, ...] = (
     ARTIFACT_EXPLAINABILITY,
     ARTIFACT_QUEUE,
     ARTIFACT_FACTS,
+    ARTIFACT_VISUALS,
 )
 SOURCE_DIR_NAME = "source"
 ARTIFACT_MANIFEST = MANIFEST_NAME
@@ -105,6 +108,10 @@ class RunResult:
     performance: dict[str, Any] = field(default_factory=dict)
     documents: list[dict[str, Any]] = field(default_factory=list)
     reconciliation: dict[str, Any] = field(default_factory=dict)
+    visual_artifacts: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+
+    def visual_artifacts_payload(self) -> dict[str, Any]:
+        return {"count": len(self.visual_artifacts), "artifacts": list(self.visual_artifacts)}
 
     def to_json(self) -> dict[str, Any]:
         """Return the run record as a JSON-serializable dictionary."""
@@ -151,6 +158,7 @@ class RunResult:
             "performance": self.performance,
             "documents": self.documents,
             "reconciliation": self.reconciliation,
+            "visual_artifacts": self.visual_artifacts_payload(),
             "fields": self.fields,
             "confidence_state": self.confidence_state,
             "escalation_state": self.escalation_state,
@@ -374,6 +382,7 @@ def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
                 ]
     warnings = (
         _collect_warnings(registration=registration, decision=decision)
+        + list(artifacts.visual_warnings)
         + (["performance:unavailable"] if performance["monthly"] is None else [])
         + (["scoring:unavailable", "run:final_score:missing"] if score is None else [])
     )
@@ -412,7 +421,7 @@ def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
 
     # Mirror every hashed on-disk artifact in manifest.json (facts, source copy,
     # etc.) except manifest.json itself; see docs/contracts/run-contract-v1.md.
-    late_artifact_refs = [ARTIFACT_FACTS]
+    late_artifact_refs = [ARTIFACT_FACTS, ARTIFACT_VISUALS]
     primary_doc = artifacts.core_repository.get_document(extraction.source_doc_id)
     if primary_doc is not None:
         late_artifact_refs.append(f"{SOURCE_DIR_NAME}/{Path(primary_doc.file_name).name}")
@@ -473,7 +482,30 @@ def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
             for disposition in artifacts.document_dispositions
         ],
         reconciliation=dict(artifacts.reconciliation or {}),
+        visual_artifacts=tuple(
+            _visual_artifact_payload(item) for item in artifacts.visual_artifacts
+        ),
     )
+
+
+def _visual_artifact_payload(item: ClassifiedVisualArtifact) -> dict[str, Any]:
+    artifact = item.artifact
+    classification = item.classification
+    return {
+        "artifact_id": artifact.artifact_id,
+        "source_doc_id": artifact.source.source_doc_id,
+        "source_page": artifact.source.page_number,
+        "source_slide": artifact.source.slide_number,
+        "source_ref": artifact.source.source_ref,
+        "sha256": artifact.sha256,
+        "mime_type": artifact.mime_type,
+        "byte_size": artifact.byte_size,
+        "unsupported_reason": artifact.unsupported_reason,
+        "label": classification.label,
+        "confidence": classification.confidence,
+        "reason_codes": list(classification.reason_codes),
+        "rationale": classification.rationale,
+    }
 
 
 def _source_location_payload(location: SourceLocation | None) -> dict[str, object] | None:
@@ -585,6 +617,7 @@ def _write_run_artifacts(
         ARTIFACT_THRESHOLD: _build_threshold_summary(artifacts),
         ARTIFACT_EXPLAINABILITY: result.explainability,
         ARTIFACT_FACTS: build_fact_file(result.facts),
+        ARTIFACT_VISUALS: result.visual_artifacts_payload(),
     }
     written: list[Path] = []
     for name in NAMED_JSON_ARTIFACTS:
