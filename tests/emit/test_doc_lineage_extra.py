@@ -1,0 +1,18 @@
+"""Verify the extraction-doc-lineage extra installs a Doc-Lineage build with reference-run."""
+
+from __future__ import annotations
+
+import pytest
+
+from doc_lineage import cli
+from doc_lineage.emit import reference_run
+
+
+def test_extra_installs_doc_lineage_with_reference_run(
+    production_extraction_extra: None,
+) -> None:
+    assert callable(reference_run.emit_reference_run)
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(["reference-run", "--help"])
+    assert exc_info.value.code == 0
