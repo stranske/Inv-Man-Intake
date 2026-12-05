@@ -370,7 +370,7 @@ def _persist_visual_artifacts(
             VisualArtifactRecord(
                 artifact_id=artifact.artifact_id,
                 document_id=source.source_doc_id,
-                source_type="pdf" if source.page_number is not None else "pptx",
+                source_type="pptx" if source.slide_number is not None else "pdf",
                 source_page=source.page_number,
                 source_slide=source.slide_number,
                 source_ref=source.source_ref,
