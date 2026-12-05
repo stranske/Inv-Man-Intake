@@ -241,9 +241,9 @@ def test_ddq_required_fields_contract() -> None:
 
     expected_mandatory = {"firm_name", "fund_name", "strategy", "aum", "investment_minimum"}
 
-    assert mandatory_ddq_fields == expected_mandatory, (
-        f"Mandatory DDQ fields mismatch: {mandatory_ddq_fields} != {expected_mandatory}"
-    )
+    assert (
+        mandatory_ddq_fields == expected_mandatory
+    ), f"Mandatory DDQ fields mismatch: {mandatory_ddq_fields} != {expected_mandatory}"
 
 
 def test_ddq_document_type_classification() -> None:
@@ -259,9 +259,9 @@ def test_ddq_document_type_classification() -> None:
 
     for text in ddq_strings:
         doc_type = classify_doc_type(text, standard_library=None)
-        assert doc_type == DocumentType.DDQ, (
-            f"Text '{text}' should be classified as DDQ, got {doc_type}"
-        )
+        assert (
+            doc_type == DocumentType.DDQ
+        ), f"Text '{text}' should be classified as DDQ, got {doc_type}"
 
 
 # Make the library available for other tests

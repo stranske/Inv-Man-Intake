@@ -920,9 +920,7 @@ def _run_pipeline_stages(
         review_queue_outcome=(
             getattr(queue_assignment, "owner_role", "none")
             if smoke_mode
-            else "pending_triage"
-            if queue_items
-            else "none"
+            else "pending_triage" if queue_items else "none"
         ),
         artifact_refs=(
             f"artifact:packages/{record.package_id}/metadata.json",
@@ -1853,9 +1851,9 @@ def _ooxml_zip_kind(content: bytes) -> str:
     return "zip"
 
 
-def _fixture_performance_series() -> tuple[
-    PerformancePayload, PerformanceSeries, PerformanceSeries
-]:
+def _fixture_performance_series() -> (
+    tuple[PerformancePayload, PerformanceSeries, PerformanceSeries]
+):
     xlsx = PerformanceSeries(
         "monthly",
         (
