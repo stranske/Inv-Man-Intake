@@ -56,8 +56,8 @@ def test_manager_mosaic_runner_requirements_resolves_without_conflicting_url(
     assert "conflicting" not in combined
 
 
-def test_doc_lineage_old_pin_deliberate_break_lacks_emit_subpackage(tmp_path: Path) -> None:
-    """Issue #1155 deliberate-break gate: the 2026-09-22 pin has no ``doc_lineage.emit`` package."""
+def test_doc_lineage_old_pin_deliberate_break_lacks_reference_run(tmp_path: Path) -> None:
+    """The 2026-09-22 pin has no ``doc_lineage.emit.reference_run`` module."""
 
     target = tmp_path / "old-pin-site"
     requirement = (
@@ -82,7 +82,8 @@ def test_doc_lineage_old_pin_deliberate_break_lacks_emit_subpackage(tmp_path: Pa
     )
     combined = f"{probe.stdout}\n{probe.stderr}"
     assert probe.returncode != 0, combined
-    assert "ModuleNotFoundError" in combined or "No module named 'doc_lineage.emit" in combined
+    expected_error = "ModuleNotFoundError: No module named 'doc_lineage.emit.reference_run'"
+    assert expected_error in combined, combined
 
 
 def test_extra_installs_doc_lineage_with_reference_run(
