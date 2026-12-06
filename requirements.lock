@@ -64,7 +64,7 @@ dill==0.4.1
     # via multiprocess
 distro==1.9.0
     # via langsmith
-doc-lineage @ git+https://github.com/stranske/Doc-Lineage.git@bcfc2ecb1290eda6c119335928cf018c7b78734b
+doc-lineage @ git+https://github.com/stranske/Doc-Lineage.git@ff64e213e155edf45b91b49b5ad4946d723f520b
     # via inv-man-intake (pyproject.toml)
 doclang==0.7.3
     # via docling-core
@@ -304,7 +304,7 @@ pygments==2.20.0
     #   rich
 pylatexenc==2.11
     # via docling-slim
-pypdf==6.0.0
+pypdf==6.21.4
     # via doc-lineage
 pypdfium2==5.12.1
     # via
@@ -366,8 +366,10 @@ referencing==0.37.0
     #   jsonschema-specifications
 regex==2026.7.19
     # via transformers
-reportlab==4.4.2
-    # via inv-man-intake (pyproject.toml)
+reportlab==4.5.1
+    # via
+    #   inv-man-intake (pyproject.toml)
+    #   doc-lineage
 requests==2.34.2
     # via
     #   docling-slim
