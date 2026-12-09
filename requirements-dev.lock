@@ -21,7 +21,7 @@ attrs==26.1.0
     #   referencing
 beautifulsoup4==4.15.0
     # via docling-slim
-black==26.10.1
+black==26.12.0
     # via inv-man-intake (pyproject.toml)
 certifi==2026.6.17
     # via
