@@ -291,6 +291,8 @@ pygments==2.20.0
     #   rich
 pylatexenc==2.10
     # via docling-slim
+pypdf==7.3.1
+    # via inv-man-intake (pyproject.toml)
 pypdfium2==5.11.0
     # via docling-slim
 pytest==9.2.0
