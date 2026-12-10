@@ -124,6 +124,7 @@ def _assert_returns_reference_monthly_facts(output_dir: Path) -> None:
         assert "as_of" not in fact
         assert fact["period_end"] == period_end
         assert fact["value"] == value
+        assert fact["evidence"]["method"] == "table"
         validator.validate(fact)
 
 
