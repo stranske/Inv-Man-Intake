@@ -39,8 +39,11 @@ from inv_man_intake.emit.evidence_objects import (
 from inv_man_intake.emit.fact_file import (
     MANAGEMENT_FEE_FIELD_KEY,
     MANAGEMENT_FEE_NO_PERCENT_WARNING,
+    PERIOD_RETURN_BASIS_OR_CURRENCY_WARNING,
+    PERIOD_RETURN_ONTOLOGY_KEY,
     build_fact_file,
     build_management_fee_fact,
+    build_period_return_facts,
 )
 from inv_man_intake.emit.identity_refs import entity_identity_refs
 from inv_man_intake.extraction.confidence import ThresholdDecision, load_threshold_config
@@ -419,12 +422,50 @@ def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
             else:
                 facts.append(fee_fact)
 
+    if (
+        performance.get("monthly") is not None
+        and artifacts.performance_workbook is not None
+        and artifacts.normalized is not None
+    ):
+        metadata = artifacts.performance_workbook_monthly_metadata or {}
+        period_points = []
+        for point in artifacts.normalized.monthly.points:
+            row_meta = metadata.get(point.as_of.isoformat(), {})
+            period_points.append(
+                {
+                    "period_end": point.as_of.isoformat(),
+                    "value": point.value,
+                    "sheet": row_meta.get("sheet"),
+                    "row": row_meta.get("row"),
+                    "return_basis": row_meta.get("return_basis"),
+                    "currency": row_meta.get("currency"),
+                }
+            )
+        _, fund_entity_ref = entity_identity_refs(record.firm_id, record.fund_id)
+        workbook_doc = artifacts.performance_workbook
+        return_facts = build_period_return_facts(
+            points=period_points,
+            entity_ref=fund_entity_ref,
+            file_hash=workbook_doc.file_hash,
+            file_name=workbook_doc.file_name,
+        )
+        if period_points and not return_facts:
+            warnings.append(PERIOD_RETURN_BASIS_OR_CURRENCY_WARNING)
+        facts.extend(return_facts)
+
     # Mirror every hashed on-disk artifact in manifest.json (facts, source copy,
     # etc.) except manifest.json itself; see docs/contracts/run-contract-v1.md.
     late_artifact_refs = [ARTIFACT_FACTS, ARTIFACT_VISUALS]
     primary_doc = artifacts.core_repository.get_document(extraction.source_doc_id)
     if primary_doc is not None:
         late_artifact_refs.append(f"{SOURCE_DIR_NAME}/{Path(primary_doc.file_name).name}")
+    performance_workbook_doc = artifacts.performance_workbook
+    if performance_workbook_doc is not None and any(
+        fact.get("ontology_key") == PERIOD_RETURN_ONTOLOGY_KEY for fact in facts
+    ):
+        late_artifact_refs.append(
+            f"{SOURCE_DIR_NAME}/{Path(performance_workbook_doc.file_name).name}"
+        )
 
     return RunResult(
         run_id=run_id,
@@ -645,6 +686,19 @@ def _write_run_artifacts(
         source_path.parent.mkdir(parents=True, exist_ok=True)
         source_path.write_bytes(source_bytes)
         written.append(source_path)
+
+    workbook_doc = artifacts.performance_workbook
+    if workbook_doc is not None and any(
+        fact.get("ontology_key") == PERIOD_RETURN_ONTOLOGY_KEY for fact in result.facts
+    ):
+        workbook_bytes = _primary_document_bytes(
+            document=workbook_doc,
+            document_store=artifacts.document_store,
+        )
+        workbook_source_path = output_dir / SOURCE_DIR_NAME / Path(workbook_doc.file_name).name
+        workbook_source_path.parent.mkdir(parents=True, exist_ok=True)
+        workbook_source_path.write_bytes(workbook_bytes)
+        written.append(workbook_source_path)
 
     # Hash the artifacts as actually written (run.json already carries its
     # ``manifest`` pointer), then record them in a deterministic manifest.json.

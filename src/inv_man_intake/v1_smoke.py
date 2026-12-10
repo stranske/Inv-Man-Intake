@@ -209,6 +209,7 @@ class V1SmokeArtifacts:
     operator_confirmation_rejection: str | None = None
     registry_connection: sqlite3.Connection | None = None
     performance_workbook: Document | None = None
+    performance_workbook_monthly_metadata: dict[str, dict[str, Any]] | None = None
     visual_artifacts: tuple[ClassifiedVisualArtifact, ...] = ()
     visual_warnings: tuple[str, ...] = ()
 
@@ -668,7 +669,12 @@ def _run_pipeline_stages(
         context=performance_context,
         metadata={"package_id": record.package_id},
     ):
-        xlsx_payload, deck_series, benchmark_series = _resolve_performance_series(
+        (
+            xlsx_payload,
+            deck_series,
+            benchmark_series,
+            performance_workbook_monthly_metadata,
+        ) = _resolve_performance_series(
             smoke_mode=smoke_mode,
             file_entries=file_entries,
             record=record,
@@ -993,6 +999,7 @@ def _run_pipeline_stages(
         operator_confirmation=applied_operator_confirmation if score is not None else None,
         operator_confirmation_rejection=operator_confirmation_rejection,
         performance_workbook=workbook_document,
+        performance_workbook_monthly_metadata=performance_workbook_monthly_metadata,
         visual_artifacts=tuple(visual_artifacts),
         visual_warnings=tuple(visual_warnings),
     )
@@ -1567,9 +1574,15 @@ def _resolve_performance_series(
     content_root: Path | None = None,
     document_store: DocumentStore | None = None,
     core_repository: CoreRepository | None = None,
-) -> tuple[PerformancePayload | None, PerformanceSeries | None, PerformanceSeries | None]:
+) -> tuple[
+    PerformancePayload | None,
+    PerformanceSeries | None,
+    PerformanceSeries | None,
+    dict[str, dict[str, Any]] | None,
+]:
     if smoke_mode:
-        return _fixture_performance_series()
+        fixture_payload, deck, benchmark = _fixture_performance_series()
+        return fixture_payload, deck, benchmark, None
     if _bundle_has_performance_track_record(file_entries):
         track_record_name = _performance_track_record_file_name(file_entries)
         if track_record_name is None:
@@ -1607,8 +1620,12 @@ def _resolve_performance_series(
             track_record_bytes,
             file_name=track_record_name,
         )
-        return _workbook_performance_series(track_record_bytes), None, None
-    return None, None, None
+        workbook_read = _workbook_performance_series(track_record_bytes)
+        if workbook_read is None:
+            return None, None, None, None
+        payload, monthly_metadata = workbook_read
+        return payload, None, None, monthly_metadata
+    return None, None, None, None
 
 
 _PERFORMANCE_CONFLICT_REASON = "performance_conflict"
@@ -1771,7 +1788,9 @@ def _comparison_details(
     }
 
 
-def _workbook_performance_series(content: bytes) -> PerformancePayload | None:
+def _workbook_performance_series(
+    content: bytes,
+) -> tuple[PerformancePayload, dict[str, dict[str, Any]]] | None:
     """Read canonical XLSX rows without guessing units or selecting ambiguous tables.
 
     One sheet must have `as_of` and `value` headers, with optional `frequency`
@@ -1794,7 +1813,8 @@ def _workbook_performance_series(content: bytes) -> PerformancePayload | None:
                 if any(names.count(key) > 1 for key in ("as_of", "value", "frequency")):
                     return None
                 parsed = []
-                for values in rows:
+                monthly_metadata: dict[str, dict[str, Any]] = {}
+                for row_number, values in enumerate(rows, start=2):
                     if all(value is None for value in values):
                         continue
                     row = dict(zip(names, values, strict=True))
@@ -1803,15 +1823,33 @@ def _workbook_performance_series(content: bytes) -> PerformancePayload | None:
                         as_of = as_of.date()
                     if isinstance(as_of, date):
                         as_of = as_of.isoformat()
+                    frequency = row.get("frequency", "monthly")
                     parsed.append(
                         {
-                            "frequency": row.get("frequency", "monthly"),
+                            "frequency": frequency,
                             "as_of": as_of,
                             "value": row.get("value"),
                         }
                     )
-                candidates.append(load_xlsx_timeseries(parsed))
-            return candidates[0] if len(candidates) == 1 else None
+                    if str(frequency).strip().lower() == "monthly" and isinstance(as_of, str):
+                        return_basis = row.get("return_basis")
+                        currency = row.get("currency")
+                        monthly_metadata[as_of] = {
+                            "sheet": sheet.title,
+                            "row": row_number,
+                            "return_basis": (
+                                str(return_basis).strip().lower()
+                                if return_basis is not None
+                                else None
+                            ),
+                            "currency": (
+                                str(currency).strip().upper() if currency is not None else None
+                            ),
+                        }
+                candidates.append((load_xlsx_timeseries(parsed), monthly_metadata))
+            if len(candidates) != 1:
+                return None
+            return candidates[0]
         finally:
             workbook.close()
     except (
