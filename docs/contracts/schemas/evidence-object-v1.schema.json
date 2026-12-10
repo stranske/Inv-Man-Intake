@@ -43,8 +43,7 @@
         "llm",
         "computed",
         "fallback",
-        "manual",
-        "workbook"
+        "manual"
       ],
       "description": "How the fact was extracted/produced. This is the field the fleet's best repos are missing (Pension-Data: no method on the evidence link; Inv-Man-Intake: provider_name lives on the document result, not the field)."
     },

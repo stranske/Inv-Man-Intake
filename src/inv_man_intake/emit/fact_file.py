@@ -206,7 +206,7 @@ def build_period_return_facts(
             variable_id=variable_id,
             file_hash=file_hash,
             evidence={
-                "method": "workbook",
+                "method": "table",
                 "excerpt": f"{period_end} {value}",
                 "confidence": None,
             },
