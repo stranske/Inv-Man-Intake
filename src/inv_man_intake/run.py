@@ -459,11 +459,13 @@ def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
     primary_doc = artifacts.core_repository.get_document(extraction.source_doc_id)
     if primary_doc is not None:
         late_artifact_refs.append(f"{SOURCE_DIR_NAME}/{Path(primary_doc.file_name).name}")
-    workbook_doc = artifacts.performance_workbook
-    if workbook_doc is not None and any(
+    performance_workbook_doc = artifacts.performance_workbook
+    if performance_workbook_doc is not None and any(
         fact.get("ontology_key") == PERIOD_RETURN_ONTOLOGY_KEY for fact in facts
     ):
-        late_artifact_refs.append(f"{SOURCE_DIR_NAME}/{Path(workbook_doc.file_name).name}")
+        late_artifact_refs.append(
+            f"{SOURCE_DIR_NAME}/{Path(performance_workbook_doc.file_name).name}"
+        )
 
     return RunResult(
         run_id=run_id,
