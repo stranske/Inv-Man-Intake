@@ -1,0 +1,22 @@
+{
+  "package_id": "pkg_returns_reference_001",
+  "metadata": {
+    "firm_name": "Summit Arc Advisors",
+    "fund_name": "Summit Arc Special Situations",
+    "received_at": "2026-03-04T08:20:00Z",
+    "version_date": "2026-03-04",
+    "source_channel": "internal_forward"
+  },
+  "files": [
+    {
+      "file_name": "summit_arc_investment_update.pdf",
+      "role": "investment_deck",
+      "source_ref": "email:fwd-7421"
+    },
+    {
+      "file_name": "summit_arc_track_record_returns.xlsx",
+      "role": "performance_track_record",
+      "source_ref": "email:fwd-7421"
+    }
+  ]
+}
