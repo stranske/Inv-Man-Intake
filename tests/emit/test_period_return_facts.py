@@ -7,10 +7,13 @@ import json
 import shutil
 from pathlib import Path
 
+import pytest
 from jsonschema import Draft202012Validator
 
 from inv_man_intake.emit.fact_file import PERIOD_RETURN_BASIS_OR_CURRENCY_WARNING
 from inv_man_intake.run import run_pipeline
+
+_NEEDS_EXTRACTION = pytest.mark.usefixtures("production_extraction_extra")
 
 _EXTRACTION_ROOT = Path("tests/fixtures/extraction")
 _RETURNS_BUNDLE = Path("tests/fixtures/intake/returns_reference_bundle.json")
@@ -99,8 +102,7 @@ def _run_returns_reference(tmp_path: Path) -> Path:
     return output_dir
 
 
-def test_returns_reference_run_writes_24_monthly_return_facts(tmp_path: Path) -> None:
-    output_dir = _run_returns_reference(tmp_path)
+def _assert_returns_reference_monthly_facts(output_dir: Path) -> None:
     payload = json.loads((output_dir / "facts.json").read_text(encoding="utf-8"))
     fee_facts = [
         fact for fact in payload["facts"] if fact["ontology_key"] == "fees.management_fee_rate"
@@ -125,6 +127,12 @@ def test_returns_reference_run_writes_24_monthly_return_facts(tmp_path: Path) ->
         validator.validate(fact)
 
 
+@_NEEDS_EXTRACTION
+def test_returns_reference_run_writes_24_monthly_return_facts(tmp_path: Path) -> None:
+    _assert_returns_reference_monthly_facts(_run_returns_reference(tmp_path))
+
+
+@_NEEDS_EXTRACTION
 def test_period_return_facts_cite_the_workbook(tmp_path: Path) -> None:
     bundle_path = _stage_returns_reference_bundle(tmp_path)
     workbook_bytes = (bundle_path.parent / _WORKBOOK_NAME).read_bytes()
@@ -153,6 +161,7 @@ def test_period_return_facts_cite_the_workbook(tmp_path: Path) -> None:
     assert hashlib.sha256(copied_workbook.read_bytes()).hexdigest() == expected_hash
 
 
+@_NEEDS_EXTRACTION
 def test_series_without_basis_gives_no_return_facts(tmp_path: Path) -> None:
     from openpyxl import Workbook
 
@@ -197,6 +206,7 @@ def test_series_without_basis_gives_no_return_facts(tmp_path: Path) -> None:
     assert result.warnings.count(PERIOD_RETURN_BASIS_OR_CURRENCY_WARNING) == 1
 
 
+@_NEEDS_EXTRACTION
 def test_returns_reference_run_is_byte_identical_on_rerun(tmp_path: Path) -> None:
     bundle_path = _stage_returns_reference_bundle(tmp_path)
     out_a = tmp_path / "run-a"
@@ -204,3 +214,30 @@ def test_returns_reference_run_is_byte_identical_on_rerun(tmp_path: Path) -> Non
     run_pipeline(bundle_path, output_dir=out_a)
     run_pipeline(bundle_path, output_dir=out_b)
     assert (out_a / "facts.json").read_bytes() == (out_b / "facts.json").read_bytes()
+
+
+@_NEEDS_EXTRACTION
+def test_period_return_facts_deliberate_break_scaled_value_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #1162 gate: decimal workbook returns must not be rescaled in ``build_period_return_facts``."""
+
+    import inv_man_intake.run as run_module
+
+    baseline = _run_returns_reference(tmp_path / "baseline")
+    _assert_returns_reference_monthly_facts(baseline)
+
+    original_builder = run_module.build_period_return_facts
+
+    def scaled_builder(*args: object, **kwargs: object) -> list[dict[str, object]]:
+        facts = original_builder(*args, **kwargs)  # type: ignore[arg-type]
+        return [{**fact, "value": float(fact["value"]) * 100} for fact in facts]
+
+    monkeypatch.setattr(run_module, "build_period_return_facts", scaled_builder)
+    broken = _run_returns_reference(tmp_path / "broken")
+    with pytest.raises(AssertionError):
+        _assert_returns_reference_monthly_facts(broken)
+
+    monkeypatch.undo()
+    restored = _run_returns_reference(tmp_path / "restored")
+    _assert_returns_reference_monthly_facts(restored)
