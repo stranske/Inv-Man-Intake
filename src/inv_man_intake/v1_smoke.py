@@ -91,7 +91,11 @@ from inv_man_intake.performance.contracts import (
 )
 from inv_man_intake.performance.ingest import load_document_timeseries, load_xlsx_timeseries
 from inv_man_intake.performance.metrics import compute_metrics
-from inv_man_intake.performance.normalize import NormalizedPerformancePayload, normalize_payload
+from inv_man_intake.performance.normalize import (
+    NormalizedPerformancePayload,
+    normalize_monthly_workbook_metadata,
+    normalize_payload,
+)
 from inv_man_intake.queue.assignment import QueueAssignmentRecord, create_analyst_first_assignment
 from inv_man_intake.scoring.contracts import ScoreComponent, ScoreSubmission
 from inv_man_intake.scoring.engine import compute_score
@@ -1624,7 +1628,7 @@ def _resolve_performance_series(
         if workbook_read is None:
             return None, None, None, None
         payload, monthly_metadata = workbook_read
-        return payload, None, None, monthly_metadata
+        return payload, None, None, normalize_monthly_workbook_metadata(monthly_metadata)
     return None, None, None, None
 
 

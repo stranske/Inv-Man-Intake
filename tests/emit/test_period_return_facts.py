@@ -133,6 +133,71 @@ def test_returns_reference_run_writes_24_monthly_return_facts(tmp_path: Path) ->
     _assert_returns_reference_monthly_facts(_run_returns_reference(tmp_path))
 
 
+def _stage_mid_month_observation_bundle(tmp_path: Path) -> tuple[Path, str]:
+    from openpyxl import Workbook
+
+    bundle_root = tmp_path / "mid-month-bundle"
+    bundle_root.mkdir(parents=True, exist_ok=True)
+    payload = json.loads(_RETURNS_BUNDLE.read_text(encoding="utf-8"))
+    shutil.copyfile(
+        _EXTRACTION_ROOT / "summit_arc_investment_update_conforming.pdf",
+        bundle_root / "summit_arc_investment_update.pdf",
+    )
+    workbook_name = "mid_month_returns.xlsx"
+    workbook_path = bundle_root / workbook_name
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "returns"
+    sheet.append(("as_of", "value", "frequency", "return_basis", "currency"))
+    sheet.append(("2024-01-15", 0.0123, "monthly", "net", "USD"))
+    workbook.save(workbook_path)
+    workbook.close()
+    payload["files"] = [
+        {
+            "file_name": "summit_arc_investment_update.pdf",
+            "role": "investment_deck",
+            "source_ref": "email:fwd-7421",
+        },
+        {
+            "file_name": workbook_name,
+            "role": "performance_track_record",
+            "source_ref": "email:fwd-7421",
+        },
+    ]
+    bundle_path = bundle_root / "mid_month_bundle.json"
+    bundle_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return bundle_path, workbook_name
+
+
+@_NEEDS_EXTRACTION
+def test_weekly_review_retain_original_workbook_row_evidence_after_month_end_normalization(
+    tmp_path: Path,
+) -> None:
+    bundle_path, workbook_name = _stage_mid_month_observation_bundle(tmp_path)
+    workbook_bytes = (bundle_path.parent / workbook_name).read_bytes()
+    expected_hash = hashlib.sha256(workbook_bytes).hexdigest()
+    submitted_value = 0.0123
+    submitted_row = 2
+
+    output_dir = tmp_path / "out"
+    run_pipeline(bundle_path, output_dir=output_dir)
+    payload = json.loads((output_dir / "facts.json").read_text(encoding="utf-8"))
+    return_facts = [
+        fact for fact in payload["facts"] if fact["ontology_key"] == "perf.period_return"
+    ]
+    assert len(return_facts) == 1
+    fact = return_facts[0]
+    assert fact["period_end"] == "2024-01-31"
+    assert fact["value"] == submitted_value
+    assert fact["document_id"] == f"document:{expected_hash}"
+    assert fact["evidence"]["source_id"] == expected_hash
+    assert fact["evidence"]["locator"] == {"sheet": "returns", "row": submitted_row}
+
+    copied_workbook = output_dir / "source" / workbook_name
+    assert copied_workbook.is_file()
+    assert hashlib.sha256(copied_workbook.read_bytes()).hexdigest() == expected_hash
+
+
 @_NEEDS_EXTRACTION
 def test_period_return_facts_cite_the_workbook(tmp_path: Path) -> None:
     bundle_path = _stage_returns_reference_bundle(tmp_path)
