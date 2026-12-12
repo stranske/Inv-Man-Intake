@@ -26,12 +26,17 @@ import hashlib
 import json
 import platform
 import struct
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, cast
 
 from inv_man_intake.data.models import Document
+from inv_man_intake.docproc.review_returns import (
+    extract_pdf_page_texts,
+    read_monthly_return_table,
+)
 from inv_man_intake.emit.evidence_objects import (
     build_evidence_objects,
     evidence_object_filename,
@@ -79,6 +84,8 @@ NAMED_JSON_ARTIFACTS: tuple[str, ...] = (
 )
 SOURCE_DIR_NAME = "source"
 ARTIFACT_MANIFEST = MANIFEST_NAME
+_PERFORMANCE_REPORT_ROLE = "performance_report"
+PERIOD_RETURN_TABLE_NOT_FOUND_WARNING = "facts:period_return:table_not_found"
 DEFAULT_THRESHOLD_CONFIG_PATH = (
     Path(__file__).resolve().parents[2] / "config" / "extraction_thresholds.yaml"
 )
@@ -252,9 +259,24 @@ def run_pipeline(
         registry_db=registry_db,
         document_store_root=document_store_root,
     )
+    raw_files = bundle.get("files")
+    bundle_files = (
+        [entry for entry in raw_files if isinstance(entry, dict)]
+        if isinstance(raw_files, list)
+        else []
+    )
     try:
-        result = _build_run_result(artifacts, run_id=derived_run_id)
-        _write_run_artifacts(result=result, artifacts=artifacts, output_dir=output_dir)
+        result = _build_run_result(
+            artifacts,
+            run_id=derived_run_id,
+            bundle_files=bundle_files,
+        )
+        _write_run_artifacts(
+            result=result,
+            artifacts=artifacts,
+            output_dir=output_dir,
+            bundle_files=bundle_files,
+        )
     finally:
         if artifacts.registry_connection is not None:
             artifacts.registry_connection.close()
@@ -300,7 +322,12 @@ def _bundle_file_bytes(*, bundle: dict[str, Any], bundle_root: Path) -> list[tup
     return file_bytes
 
 
-def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
+def _build_run_result(
+    artifacts: V1SmokeArtifacts,
+    *,
+    run_id: str,
+    bundle_files: Sequence[dict[str, Any]] | None = None,
+) -> RunResult:
     record = cast(IngestRecord, artifacts.record)
     score = cast(ScoreResult | None, artifacts.score)
     decision = cast(ThresholdDecision, artifacts.threshold_decision)
@@ -422,6 +449,7 @@ def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
             else:
                 facts.append(fee_fact)
 
+    has_workbook_return_facts = False
     if (
         performance.get("monthly") is not None
         and artifacts.performance_workbook is not None
@@ -451,21 +479,88 @@ def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
         )
         if period_points and not return_facts:
             warnings.append(PERIOD_RETURN_BASIS_OR_CURRENCY_WARNING)
+        has_workbook_return_facts = bool(return_facts)
         facts.extend(return_facts)
+
+    performance_report_docs: list[Document] = []
+    if not has_workbook_return_facts:
+        report_entries = _performance_report_pdf_entries(
+            artifacts=artifacts,
+            bundle_files=bundle_files,
+        )
+        if report_entries:
+            _, fund_entity_ref = entity_identity_refs(record.firm_id, record.fund_id)
+            pdf_return_points: list[dict[str, Any]] = []
+            for report_doc, entry in report_entries:
+                performance_report_docs.append(report_doc)
+                return_row = entry.get("return_row")
+                return_column = entry.get("return_column")
+                currency = entry.get("currency")
+                if (
+                    not isinstance(return_row, str)
+                    or not return_row.strip()
+                    or not isinstance(return_column, str)
+                    or not return_column.strip()
+                ):
+                    warnings.append(
+                        f"{PERIOD_RETURN_TABLE_NOT_FOUND_WARNING}:{report_doc.file_name}"
+                    )
+                    continue
+                pdf_bytes = _primary_document_bytes(
+                    document=report_doc,
+                    document_store=artifacts.document_store,
+                )
+                page_texts = extract_pdf_page_texts(pdf_bytes)
+                observation = read_monthly_return_table(
+                    page_texts,
+                    row_label=return_row,
+                    column_label=return_column,
+                )
+                if observation is None:
+                    warnings.append(
+                        f"{PERIOD_RETURN_TABLE_NOT_FOUND_WARNING}:{report_doc.file_name}"
+                    )
+                    continue
+                pdf_return_points.append(
+                    {
+                        "period_end": observation.period_end,
+                        "as_reported_value": observation.as_reported_value,
+                        "page": observation.page_index,
+                        "return_basis": observation.return_basis,
+                        "currency": currency,
+                        "excerpt": observation.excerpt,
+                        "file_hash": report_doc.file_hash,
+                        "file_name": report_doc.file_name,
+                    }
+                )
+            if pdf_return_points:
+                pdf_return_facts = build_period_return_facts(
+                    points=pdf_return_points,
+                    entity_ref=fund_entity_ref,
+                )
+                if not pdf_return_facts:
+                    warnings.append(PERIOD_RETURN_BASIS_OR_CURRENCY_WARNING)
+                facts.extend(pdf_return_facts)
 
     # Mirror every hashed on-disk artifact in manifest.json (facts, source copy,
     # etc.) except manifest.json itself; see docs/contracts/run-contract-v1.md.
     late_artifact_refs = [ARTIFACT_FACTS, ARTIFACT_VISUALS]
+    seen_source_refs: set[str] = set()
+
+    def _add_source_ref(file_name: str) -> None:
+        source_ref = f"{SOURCE_DIR_NAME}/{Path(file_name).name}"
+        if source_ref not in seen_source_refs:
+            seen_source_refs.add(source_ref)
+            late_artifact_refs.append(source_ref)
+
     primary_doc = artifacts.core_repository.get_document(extraction.source_doc_id)
     if primary_doc is not None:
-        late_artifact_refs.append(f"{SOURCE_DIR_NAME}/{Path(primary_doc.file_name).name}")
+        _add_source_ref(primary_doc.file_name)
     performance_workbook_doc = artifacts.performance_workbook
-    if performance_workbook_doc is not None and any(
-        fact.get("ontology_key") == PERIOD_RETURN_ONTOLOGY_KEY for fact in facts
-    ):
-        late_artifact_refs.append(
-            f"{SOURCE_DIR_NAME}/{Path(performance_workbook_doc.file_name).name}"
-        )
+    if performance_workbook_doc is not None and has_workbook_return_facts:
+        _add_source_ref(performance_workbook_doc.file_name)
+    for report_doc in performance_report_docs:
+        _add_source_ref(report_doc.file_name)
 
     return RunResult(
         run_id=run_id,
@@ -650,6 +745,7 @@ def _write_run_artifacts(
     result: RunResult,
     artifacts: V1SmokeArtifacts,
     output_dir: Path,
+    bundle_files: Sequence[dict[str, Any]] | None = None,
 ) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     named_json_payloads: dict[str, dict[str, Any]] = {
@@ -674,31 +770,43 @@ def _write_run_artifacts(
         _write_json(evidence_path, evidence)
         written.append(evidence_path)
 
+    written_source_names: set[str] = set()
+
+    def _copy_source_document(doc: Document) -> None:
+        safe_name = Path(doc.file_name).name
+        if not safe_name or safe_name in written_source_names:
+            return
+        doc_bytes = _primary_document_bytes(
+            document=doc,
+            document_store=artifacts.document_store,
+        )
+        doc_source_path = output_dir / SOURCE_DIR_NAME / safe_name
+        doc_source_path.parent.mkdir(parents=True, exist_ok=True)
+        doc_source_path.write_bytes(doc_bytes)
+        written.append(doc_source_path)
+        written_source_names.add(safe_name)
+
     primary_doc = artifacts.core_repository.get_document(
         artifacts.extraction_with_thresholds.source_doc_id
     )
     if primary_doc is not None:
-        source_bytes = _primary_document_bytes(
-            document=primary_doc,
-            document_store=artifacts.document_store,
-        )
-        source_path = output_dir / SOURCE_DIR_NAME / Path(primary_doc.file_name).name
-        source_path.parent.mkdir(parents=True, exist_ok=True)
-        source_path.write_bytes(source_bytes)
-        written.append(source_path)
+        _copy_source_document(primary_doc)
 
     workbook_doc = artifacts.performance_workbook
-    if workbook_doc is not None and any(
-        fact.get("ontology_key") == PERIOD_RETURN_ONTOLOGY_KEY for fact in result.facts
-    ):
-        workbook_bytes = _primary_document_bytes(
-            document=workbook_doc,
-            document_store=artifacts.document_store,
-        )
-        workbook_source_path = output_dir / SOURCE_DIR_NAME / Path(workbook_doc.file_name).name
-        workbook_source_path.parent.mkdir(parents=True, exist_ok=True)
-        workbook_source_path.write_bytes(workbook_bytes)
-        written.append(workbook_source_path)
+    has_workbook_return_facts = workbook_doc is not None and any(
+        fact.get("ontology_key") == PERIOD_RETURN_ONTOLOGY_KEY
+        and fact.get("document_id") == f"document:{workbook_doc.file_hash}"
+        for fact in result.facts
+    )
+    if workbook_doc is not None and has_workbook_return_facts:
+        _copy_source_document(workbook_doc)
+
+    if not has_workbook_return_facts:
+        for report_doc, _ in _performance_report_pdf_entries(
+            artifacts=artifacts,
+            bundle_files=bundle_files,
+        ):
+            _copy_source_document(report_doc)
 
     # Hash the artifacts as actually written (run.json already carries its
     # ``manifest`` pointer), then record them in a deterministic manifest.json.
@@ -710,6 +818,39 @@ def _write_run_artifacts(
         root_dir=output_dir,
     )
     _write_json(output_dir / ARTIFACT_MANIFEST, manifest)
+
+
+def _performance_report_pdf_entries(
+    *,
+    artifacts: V1SmokeArtifacts,
+    bundle_files: Sequence[dict[str, Any]] | None,
+) -> list[tuple[Document, dict[str, Any]]]:
+    if not bundle_files:
+        return []
+    record = cast(IngestRecord, artifacts.record)
+    docs_by_name: dict[str, Document] = {}
+    indexed_docs: list[Document | None] = []
+    for document_id in record.document_ids:
+        doc = artifacts.core_repository.get_document(document_id)
+        indexed_docs.append(doc)
+        if doc is not None:
+            docs_by_name.setdefault(doc.file_name, doc)
+
+    selected: list[tuple[Document, dict[str, Any]]] = []
+    for index, entry in enumerate(bundle_files):
+        role = entry.get("role")
+        file_name = entry.get("file_name")
+        if not isinstance(role, str) or role.strip() != _PERFORMANCE_REPORT_ROLE:
+            continue
+        if not isinstance(file_name, str) or Path(file_name).suffix.lower() != ".pdf":
+            continue
+        clean_name = file_name.strip()
+        doc = indexed_docs[index] if index < len(indexed_docs) else None
+        if doc is None or doc.file_name != clean_name:
+            doc = docs_by_name.get(clean_name)
+        if doc is not None:
+            selected.append((doc, entry))
+    return selected
 
 
 def _primary_document_bytes(
