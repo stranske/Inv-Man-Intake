@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from collections.abc import Iterable, Mapping
 from decimal import Decimal, InvalidOperation
@@ -24,6 +25,7 @@ MANAGEMENT_FEE_NO_PERCENT_WARNING = "facts:management_fee:no_percent_unit"
 
 PERIOD_RETURN_ONTOLOGY_KEY = "perf.period_return"
 PERIOD_RETURN_UNIT = "ratio_per_period"
+PERIOD_RETURN_REPORTED_UNIT_PERCENT = "percent_per_period"
 PERIOD_RETURN_BASIS_OR_CURRENCY_WARNING = "facts:period_return:basis_or_currency_unstated"
 
 _EVIDENCE_ID_PREFIX = "evidence:sha256:"
@@ -140,32 +142,49 @@ def build_period_return_facts(
     *,
     points: Iterable[Mapping[str, Any]],
     entity_ref: str,
-    file_hash: str,
-    file_name: str,
+    file_hash: str | None = None,
+    file_name: str | None = None,
 ) -> list[dict[str, Any]]:
     """Build ``tracked-variable/v1`` period-return facts from resolved monthly points."""
     if not entity_ref.strip():
         raise ValueError("entity_ref must be a non-empty canonical entity reference")
-    if not file_hash.strip():
-        raise ValueError("file_hash must be a non-empty SHA-256 hex digest")
-    safe_file_name = Path(file_name).name
-    if not safe_file_name:
-        raise ValueError("file_name must be a non-empty file name")
+    default_file_hash: str | None = None
+    if file_hash is not None:
+        if not file_hash.strip():
+            raise ValueError("file_hash must be a non-empty SHA-256 hex digest")
+        default_file_hash = file_hash.strip()
+    default_file_name: str | None = None
+    if file_name is not None:
+        safe_default_name = Path(file_name).name
+        if not safe_default_name:
+            raise ValueError("file_name must be a non-empty file name")
+        default_file_name = safe_default_name
 
     normalized_points: list[dict[str, Any]] = []
     for point in points:
+        raw_point_hash = point.get("file_hash")
+        point_hash = (
+            raw_point_hash.strip()
+            if isinstance(raw_point_hash, str) and raw_point_hash.strip()
+            else default_file_hash
+        )
+        if not point_hash:
+            raise ValueError("file_hash must be a non-empty SHA-256 hex digest")
+
+        raw_point_name = point.get("file_name")
+        point_name = (
+            Path(raw_point_name).name
+            if isinstance(raw_point_name, str) and Path(raw_point_name).name
+            else default_file_name
+        )
+        if not point_name:
+            raise ValueError("file_name must be a non-empty file name")
+
         period_end = point.get("period_end")
         if not isinstance(period_end, str) or not period_end.strip():
             return []
-        value = point.get("value")
-        if not isinstance(value, (int, float)) or isinstance(value, bool):
-            return []
-        sheet = point.get("sheet")
-        row = point.get("row")
-        if not isinstance(sheet, str) or not sheet.strip():
-            return []
-        if not isinstance(row, int) or isinstance(row, bool) or row < 1:
-            return []
+        clean_period_end = period_end.strip()
+
         basis = point.get("return_basis")
         currency = point.get("currency")
         if not isinstance(basis, str):
@@ -178,14 +197,69 @@ def build_period_return_facts(
         normalized_currency = currency.strip().upper()
         if not _CURRENCY_RE.fullmatch(normalized_currency):
             return []
+
+        raw_page = point.get("page")
+        sheet = point.get("sheet")
+        row = point.get("row")
+        if "page" in point and raw_page is not None:
+            if sheet is not None or row is not None:
+                return []
+            if not isinstance(raw_page, int) or isinstance(raw_page, bool) or raw_page < 0:
+                return []
+            raw_reported = point.get("as_reported_value")
+            if raw_reported is None:
+                raw_reported = point.get("value")
+            if not isinstance(raw_reported, (int, float)) or isinstance(raw_reported, bool):
+                return []
+            as_reported_value = float(raw_reported)
+            if not math.isfinite(as_reported_value):
+                return []
+            canonical_value = float(Decimal(str(as_reported_value)) / Decimal("100"))
+            locator: dict[str, Any] = {"page": raw_page}
+            as_reported_unit = PERIOD_RETURN_REPORTED_UNIT_PERCENT
+            raw_excerpt = point.get("excerpt")
+            excerpt = (
+                raw_excerpt.strip()
+                if isinstance(raw_excerpt, str) and raw_excerpt.strip()
+                else f"{clean_period_end} {as_reported_value}%"
+            )
+            raw_value_text = point.get("value_text")
+            value_text = (
+                raw_value_text.strip()
+                if isinstance(raw_value_text, str) and raw_value_text.strip()
+                else f"{as_reported_value}%"
+            )
+            page_anchor: str | None = f"#page={raw_page + 1}"
+        else:
+            value = point.get("value")
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                return []
+            if not isinstance(sheet, str) or not sheet.strip():
+                return []
+            if not isinstance(row, int) or isinstance(row, bool) or row < 1:
+                return []
+            canonical_value = float(value)
+            as_reported_value = canonical_value
+            locator = {"sheet": sheet.strip(), "row": row}
+            as_reported_unit = PERIOD_RETURN_UNIT
+            excerpt = f"{clean_period_end} {canonical_value}"
+            value_text = str(canonical_value)
+            page_anchor = None
+
         normalized_points.append(
             {
-                "period_end": period_end.strip(),
-                "value": float(value),
-                "sheet": sheet.strip(),
-                "row": row,
+                "period_end": clean_period_end,
+                "value": canonical_value,
+                "as_reported_value": as_reported_value,
+                "as_reported_unit": as_reported_unit,
+                "locator": locator,
+                "excerpt": excerpt,
+                "value_text": value_text,
+                "page_anchor": page_anchor,
                 "return_basis": normalized_basis,
                 "currency": normalized_currency,
+                "file_hash": point_hash,
+                "file_name": point_name,
             }
         )
 
@@ -195,52 +269,56 @@ def build_period_return_facts(
     facts: list[dict[str, Any]] = []
     for point in normalized_points:
         period_end = point["period_end"]
-        value = point["value"]
-        locator = {"sheet": point["sheet"], "row": point["row"]}
+        point_hash = point["file_hash"]
+        point_name = point["file_name"]
+        locator = point["locator"]
         variable_id = _period_return_variable_id(
             entity_ref=entity_ref,
-            file_hash=file_hash,
+            file_hash=point_hash,
             period_end=period_end,
         )
         embedded_evidence = _build_embedded_evidence(
             variable_id=variable_id,
-            file_hash=file_hash,
+            file_hash=point_hash,
             evidence={
                 "method": "table",
-                "excerpt": f"{period_end} {value}",
+                "excerpt": point["excerpt"],
                 "confidence": None,
             },
             locator=locator,
         )
+        mirror_provenance: dict[str, Any] = {
+            "mirror_root": ".",
+            "blob_path": f"source/{point_name}",
+        }
+        if point["page_anchor"] is not None:
+            mirror_provenance["page_anchor"] = point["page_anchor"]
         facts.append(
             {
                 "schema_version": TRACKED_VARIABLE_SCHEMA_VERSION,
                 "variable_id": variable_id,
                 "ontology_key": PERIOD_RETURN_ONTOLOGY_KEY,
                 "entity_ref": entity_ref,
-                "document_id": f"document:{file_hash}",
+                "document_id": f"document:{point_hash}",
                 "status": "asserted",
-                "value": value,
+                "value": point["value"],
                 "unit": PERIOD_RETURN_UNIT,
-                "as_reported_value": value,
-                "as_reported_unit": PERIOD_RETURN_UNIT,
+                "as_reported_value": point["as_reported_value"],
+                "as_reported_unit": point["as_reported_unit"],
                 "period_end": period_end,
                 "frequency": "M",
                 "return_basis": point["return_basis"],
                 "currency": point["currency"],
                 "text_basis": "native",
-                "value_text": str(value),
+                "value_text": point["value_text"],
                 "confidence": None,
                 "evidence": embedded_evidence,
                 "provenance": {
                     "document": {
-                        "source_id": file_hash,
+                        "source_id": point_hash,
                         "locator": dict(locator),
                     },
-                    "mirror": {
-                        "mirror_root": ".",
-                        "blob_path": f"source/{safe_file_name}",
-                    },
+                    "mirror": mirror_provenance,
                 },
             }
         )
@@ -362,6 +440,7 @@ __all__ = [
     "MANAGEMENT_FEE_UNIT",
     "PERIOD_RETURN_BASIS_OR_CURRENCY_WARNING",
     "PERIOD_RETURN_ONTOLOGY_KEY",
+    "PERIOD_RETURN_REPORTED_UNIT_PERCENT",
     "PERIOD_RETURN_UNIT",
     "TRACKED_VARIABLE_SCHEMA_VERSION",
     "build_fact_file",
