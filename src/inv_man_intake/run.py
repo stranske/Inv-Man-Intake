@@ -27,7 +27,7 @@ import json
 import platform
 import struct
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, cast
@@ -266,9 +266,10 @@ def run_pipeline(
         else []
     )
     try:
-        result = _build_run_result(
-            artifacts,
-            run_id=derived_run_id,
+        result = _build_run_result(artifacts, run_id=derived_run_id)
+        result = _with_performance_report_return_facts(
+            result=result,
+            artifacts=artifacts,
             bundle_files=bundle_files,
         )
         _write_run_artifacts(
@@ -322,12 +323,7 @@ def _bundle_file_bytes(*, bundle: dict[str, Any], bundle_root: Path) -> list[tup
     return file_bytes
 
 
-def _build_run_result(
-    artifacts: V1SmokeArtifacts,
-    *,
-    run_id: str,
-    bundle_files: Sequence[dict[str, Any]] | None = None,
-) -> RunResult:
+def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
     record = cast(IngestRecord, artifacts.record)
     score = cast(ScoreResult | None, artifacts.score)
     decision = cast(ThresholdDecision, artifacts.threshold_decision)
@@ -449,7 +445,6 @@ def _build_run_result(
             else:
                 facts.append(fee_fact)
 
-    has_workbook_return_facts = False
     if (
         performance.get("monthly") is not None
         and artifacts.performance_workbook is not None
@@ -479,88 +474,21 @@ def _build_run_result(
         )
         if period_points and not return_facts:
             warnings.append(PERIOD_RETURN_BASIS_OR_CURRENCY_WARNING)
-        has_workbook_return_facts = bool(return_facts)
         facts.extend(return_facts)
-
-    performance_report_docs: list[Document] = []
-    if not has_workbook_return_facts:
-        report_entries = _performance_report_pdf_entries(
-            artifacts=artifacts,
-            bundle_files=bundle_files,
-        )
-        if report_entries:
-            _, fund_entity_ref = entity_identity_refs(record.firm_id, record.fund_id)
-            pdf_return_points: list[dict[str, Any]] = []
-            for report_doc, entry in report_entries:
-                performance_report_docs.append(report_doc)
-                return_row = entry.get("return_row")
-                return_column = entry.get("return_column")
-                currency = entry.get("currency")
-                if (
-                    not isinstance(return_row, str)
-                    or not return_row.strip()
-                    or not isinstance(return_column, str)
-                    or not return_column.strip()
-                ):
-                    warnings.append(
-                        f"{PERIOD_RETURN_TABLE_NOT_FOUND_WARNING}:{report_doc.file_name}"
-                    )
-                    continue
-                pdf_bytes = _primary_document_bytes(
-                    document=report_doc,
-                    document_store=artifacts.document_store,
-                )
-                page_texts = extract_pdf_page_texts(pdf_bytes)
-                observation = read_monthly_return_table(
-                    page_texts,
-                    row_label=return_row,
-                    column_label=return_column,
-                )
-                if observation is None:
-                    warnings.append(
-                        f"{PERIOD_RETURN_TABLE_NOT_FOUND_WARNING}:{report_doc.file_name}"
-                    )
-                    continue
-                pdf_return_points.append(
-                    {
-                        "period_end": observation.period_end,
-                        "as_reported_value": observation.as_reported_value,
-                        "page": observation.page_index,
-                        "return_basis": observation.return_basis,
-                        "currency": currency,
-                        "excerpt": observation.excerpt,
-                        "file_hash": report_doc.file_hash,
-                        "file_name": report_doc.file_name,
-                    }
-                )
-            if pdf_return_points:
-                pdf_return_facts = build_period_return_facts(
-                    points=pdf_return_points,
-                    entity_ref=fund_entity_ref,
-                )
-                if not pdf_return_facts:
-                    warnings.append(PERIOD_RETURN_BASIS_OR_CURRENCY_WARNING)
-                facts.extend(pdf_return_facts)
 
     # Mirror every hashed on-disk artifact in manifest.json (facts, source copy,
     # etc.) except manifest.json itself; see docs/contracts/run-contract-v1.md.
     late_artifact_refs = [ARTIFACT_FACTS, ARTIFACT_VISUALS]
-    seen_source_refs: set[str] = set()
-
-    def _add_source_ref(file_name: str) -> None:
-        source_ref = f"{SOURCE_DIR_NAME}/{Path(file_name).name}"
-        if source_ref not in seen_source_refs:
-            seen_source_refs.add(source_ref)
-            late_artifact_refs.append(source_ref)
-
     primary_doc = artifacts.core_repository.get_document(extraction.source_doc_id)
     if primary_doc is not None:
-        _add_source_ref(primary_doc.file_name)
+        late_artifact_refs.append(f"{SOURCE_DIR_NAME}/{Path(primary_doc.file_name).name}")
     performance_workbook_doc = artifacts.performance_workbook
-    if performance_workbook_doc is not None and has_workbook_return_facts:
-        _add_source_ref(performance_workbook_doc.file_name)
-    for report_doc in performance_report_docs:
-        _add_source_ref(report_doc.file_name)
+    if performance_workbook_doc is not None and any(
+        fact.get("ontology_key") == PERIOD_RETURN_ONTOLOGY_KEY for fact in facts
+    ):
+        late_artifact_refs.append(
+            f"{SOURCE_DIR_NAME}/{Path(performance_workbook_doc.file_name).name}"
+        )
 
     return RunResult(
         run_id=run_id,
@@ -621,6 +549,89 @@ def _build_run_result(
         visual_artifacts=tuple(
             _visual_artifact_payload(item) for item in artifacts.visual_artifacts
         ),
+    )
+
+
+def _with_performance_report_return_facts(
+    *,
+    result: RunResult,
+    artifacts: V1SmokeArtifacts,
+    bundle_files: Sequence[dict[str, Any]],
+) -> RunResult:
+    if any(fact.get("ontology_key") == PERIOD_RETURN_ONTOLOGY_KEY for fact in result.facts):
+        return result
+
+    report_entries = _performance_report_pdf_entries(
+        artifacts=artifacts,
+        bundle_files=bundle_files,
+    )
+    if not report_entries:
+        return result
+
+    record = cast(IngestRecord, artifacts.record)
+    _, fund_entity_ref = entity_identity_refs(record.firm_id, record.fund_id)
+    pdf_return_points: list[dict[str, Any]] = []
+    pdf_warnings: list[str] = []
+    seen_refs = set(result.artifact_refs)
+    added_source_refs: list[str] = []
+
+    for report_doc, entry in report_entries:
+        source_ref = f"{SOURCE_DIR_NAME}/{Path(report_doc.file_name).name}"
+        if source_ref not in seen_refs:
+            seen_refs.add(source_ref)
+            added_source_refs.append(source_ref)
+
+        return_row = entry.get("return_row")
+        return_column = entry.get("return_column")
+        currency = entry.get("currency")
+        if (
+            not isinstance(return_row, str)
+            or not return_row.strip()
+            or not isinstance(return_column, str)
+            or not return_column.strip()
+        ):
+            pdf_warnings.append(f"{PERIOD_RETURN_TABLE_NOT_FOUND_WARNING}:{report_doc.file_name}")
+            continue
+        pdf_bytes = _primary_document_bytes(
+            document=report_doc,
+            document_store=artifacts.document_store,
+        )
+        page_texts = extract_pdf_page_texts(pdf_bytes)
+        observation = read_monthly_return_table(
+            page_texts,
+            row_label=return_row,
+            column_label=return_column,
+        )
+        if observation is None:
+            pdf_warnings.append(f"{PERIOD_RETURN_TABLE_NOT_FOUND_WARNING}:{report_doc.file_name}")
+            continue
+        pdf_return_points.append(
+            {
+                "period_end": observation.period_end,
+                "as_reported_value": observation.as_reported_value,
+                "page": observation.page_index,
+                "return_basis": observation.return_basis,
+                "currency": currency,
+                "excerpt": observation.excerpt,
+                "file_hash": report_doc.file_hash,
+                "file_name": report_doc.file_name,
+            }
+        )
+
+    pdf_return_facts: list[dict[str, Any]] = []
+    if pdf_return_points:
+        pdf_return_facts = build_period_return_facts(
+            points=pdf_return_points,
+            entity_ref=fund_entity_ref,
+        )
+        if not pdf_return_facts:
+            pdf_warnings.append(PERIOD_RETURN_BASIS_OR_CURRENCY_WARNING)
+
+    return replace(
+        result,
+        facts=(*result.facts, *pdf_return_facts),
+        warnings=[*result.warnings, *pdf_warnings],
+        artifact_refs=[*result.artifact_refs, *added_source_refs],
     )
 
 
