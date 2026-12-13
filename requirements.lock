@@ -305,7 +305,9 @@ pygments==2.20.0
 pylatexenc==2.11
     # via docling-slim
 pypdf==6.21.4
-    # via doc-lineage
+    # via
+    #   inv-man-intake (pyproject.toml)
+    #   doc-lineage
 pypdfium2==5.12.1
     # via
     #   doc-lineage
