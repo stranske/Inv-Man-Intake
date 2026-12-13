@@ -148,7 +148,7 @@ def read_monthly_return_table(
                 values.append(float(raw_number))
                 cursor = cell_match.end()
 
-            if len(values) < len(columns):
+            if len(values) <= column_index:
                 continue
 
             month = _MONTH_NAMES[title_match.group(1).casefold()]

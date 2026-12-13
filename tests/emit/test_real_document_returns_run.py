@@ -13,9 +13,14 @@ from pathlib import Path
 import pytest
 from jsonschema import Draft202012Validator
 
+from inv_man_intake.data.models import Document
 from inv_man_intake.docproc.review_returns import read_monthly_return_table
 from inv_man_intake.emit.fact_file import build_period_return_facts
-from inv_man_intake.run import PERIOD_RETURN_TABLE_NOT_FOUND_WARNING, run_pipeline
+from inv_man_intake.run import (
+    PERIOD_RETURN_TABLE_NOT_FOUND_WARNING,
+    _validate_source_document_basenames,
+    run_pipeline,
+)
 
 _FIXTURE_ROOT = Path(__file__).resolve().parents[1] / "fixtures" / "real_documents" / "frtib_c_fund"
 _SCHEMA_DIR = Path(__file__).resolve().parents[2] / "docs" / "contracts" / "schemas"
@@ -187,10 +192,51 @@ def test_read_monthly_return_table_bare_percent_header_and_edge_cases() -> None:
         is None
     )
 
+    # An unavailable trailing fund value must not reject an earlier requested column.
+    page_with_trailing_unavailable = (
+        "February 2024 Returns and Benchmark Differences (%) "
+        "Fixed Income (F Fund) Large Cap (C Fund) Small Mid Cap (S Fund) "
+        "TSP Fund (Gross) -1.25 5.34 -"
+    )
+    trailing_obs = read_monthly_return_table(
+        [page_with_trailing_unavailable],
+        row_label="TSP Fund (Gross)",
+        column_label="C Fund",
+    )
+    assert trailing_obs is not None
+    assert trailing_obs.period_end == "2024-02-29"
+    assert trailing_obs.as_reported_value == 5.34
+    assert trailing_obs.return_basis == "gross"
+    assert trailing_obs.excerpt == "TSP Fund (Gross) -1.25 5.34"
+    assert (
+        read_monthly_return_table(
+            [page_with_trailing_unavailable],
+            row_label="TSP Fund (Gross)",
+            column_label="S Fund",
+        )
+        is None
+    )
+
+    # An unavailable preceding cell must not shift later values into the requested column.
+    page_with_leading_unavailable = (
+        "February 2024 Returns and Benchmark Differences (%) "
+        "Fixed Income (F Fund) Large Cap (C Fund) Small Mid Cap (S Fund) "
+        "TSP Fund (Gross) - 5.34 4.10"
+    )
+    assert (
+        read_monthly_return_table(
+            [page_with_leading_unavailable],
+            row_label="TSP Fund (Gross)",
+            column_label="C Fund",
+        )
+        is None
+    )
+
 
 def test_build_period_return_facts_multi_document_page_points() -> None:
     hash_a = "a" * 64
     hash_b = "b" * 64
+    default_hash = "d" * 64
     facts = build_period_return_facts(
         points=[
             {
@@ -213,20 +259,72 @@ def test_build_period_return_facts_multi_document_page_points() -> None:
                 "file_hash": hash_b,
                 "file_name": "frtib-ipr-2026-04.pdf",
             },
+            {
+                "period_end": "2026-05-31",
+                "as_reported_value": 1.5,
+                "page": 2,
+                "return_basis": "net",
+                "currency": "USD",
+            },
         ],
         entity_ref="fund:tsp_c_fund",
+        file_hash=default_hash,
+        file_name="default-report.pdf",
     )
-    assert len(facts) == 2
+    assert len(facts) == 3
     assert facts[0]["document_id"] == f"document:{hash_a}"
     assert facts[0]["provenance"]["document"]["source_id"] == hash_a
+    assert facts[0]["provenance"]["mirror"]["blob_path"] == "source/frtib-ipr-2025-05.pdf"
     assert facts[0]["evidence"]["locator"] == {"page": 0}
     assert facts[0]["as_reported_value"] == 6.29
     assert facts[0]["as_reported_unit"] == "percent_per_period"
     assert facts[0]["value"] == pytest.approx(0.0629, abs=1e-12)
     assert facts[1]["document_id"] == f"document:{hash_b}"
     assert facts[1]["provenance"]["document"]["source_id"] == hash_b
+    assert facts[1]["provenance"]["mirror"]["blob_path"] == "source/frtib-ipr-2026-04.pdf"
     assert facts[1]["evidence"]["locator"] == {"page": 5}
     assert facts[1]["value"] == pytest.approx(0.1049, abs=1e-12)
+    assert facts[2]["document_id"] == f"document:{default_hash}"
+    assert facts[2]["provenance"]["document"]["source_id"] == default_hash
+    assert facts[2]["provenance"]["mirror"]["blob_path"] == "source/default-report.pdf"
+    assert facts[2]["evidence"]["locator"] == {"page": 2}
+    assert facts[2]["value"] == pytest.approx(0.015, abs=1e-12)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"page": -1},
+        {"page": True},
+        {"page": False},
+        {"as_reported_value": float("nan")},
+        {"as_reported_value": float("inf")},
+        {"as_reported_value": float("-inf")},
+        {"page": 0, "sheet": "Monthly"},
+        {"page": 0, "row": 2},
+        {"page": 0, "sheet": "Monthly", "row": 2},
+    ],
+)
+def test_build_period_return_facts_rejects_invalid_page_points(
+    overrides: dict[str, object],
+) -> None:
+    point: dict[str, object] = {
+        "period_end": "2025-05-31",
+        "as_reported_value": 6.29,
+        "page": 0,
+        "return_basis": "net",
+        "currency": "USD",
+    }
+    point.update(overrides)
+    assert (
+        build_period_return_facts(
+            points=[point],
+            entity_ref="fund:tsp_c_fund",
+            file_hash="a" * 64,
+            file_name="frtib-ipr-2025-05.pdf",
+        )
+        == []
+    )
 
 
 @_NEEDS_EXTRACTION
@@ -270,3 +368,85 @@ def test_missing_table_in_performance_report_warns_and_emits_no_fact(tmp_path: P
         warning.startswith(PERIOD_RETURN_TABLE_NOT_FOUND_WARNING) and target_name in warning
         for warning in result.warnings
     )
+
+
+def test_same_basename_distinct_performance_reports_rejected_before_writing(
+    tmp_path: Path,
+) -> None:
+    bundle_root = tmp_path / "bundle"
+    (bundle_root / "a").mkdir(parents=True)
+    (bundle_root / "b").mkdir(parents=True)
+    shutil.copyfile(_FIXTURE_ROOT / "frtib-ipr-2025-05.pdf", bundle_root / "a" / "report.pdf")
+    shutil.copyfile(_FIXTURE_ROOT / "frtib-ipr-2025-06.pdf", bundle_root / "b" / "report.pdf")
+    bundle_payload = {
+        "package_id": "pkg_duplicate_source_basename",
+        "metadata": {
+            "firm_name": "Federal Retirement Thrift Investment Board",
+            "fund_name": "TSP C Fund",
+            "received_at": "2026-12-12T00:00:00Z",
+            "version_date": "2026-05-28",
+            "source_channel": "other",
+        },
+        "files": [
+            {
+                "file_name": "a/report.pdf",
+                "role": "performance_report",
+                "return_row": "TSP Fund (Net)",
+                "return_column": "C Fund",
+                "currency": "USD",
+                "source_ref": "public:dup-a",
+            },
+            {
+                "file_name": "b/report.pdf",
+                "role": "performance_report",
+                "return_row": "TSP Fund (Net)",
+                "return_column": "C Fund",
+                "currency": "USD",
+                "source_ref": "public:dup-b",
+            },
+        ],
+    }
+    bundle_path = bundle_root / "bundle.json"
+    bundle_path.write_text(json.dumps(bundle_payload, indent=2) + "\n", encoding="utf-8")
+
+    output_dir = tmp_path / "out"
+    with pytest.raises(ValueError, match=r"report\.pdf"):
+        run_pipeline(bundle_path, output_dir=output_dir)
+    assert not output_dir.exists()
+
+
+def test_validate_source_document_basenames_allows_same_hash_and_rejects_distinct() -> None:
+    doc_a = Document(
+        document_id="pkg:doc:0",
+        fund_id="fund_1",
+        file_name="a/report.pdf",
+        file_hash="a" * 64,
+        received_at="2026-12-12T00:00:00Z",
+        version_date="2026-05-28",
+        source_channel="other",
+        created_at="2026-12-12T00:00:00Z",
+    )
+    same_bytes = Document(
+        document_id="pkg:doc:1",
+        fund_id="fund_1",
+        file_name="b/report.pdf",
+        file_hash="a" * 64,
+        received_at="2026-12-12T00:00:00Z",
+        version_date="2026-05-28",
+        source_channel="other",
+        created_at="2026-12-12T00:00:00Z",
+    )
+    distinct_bytes = Document(
+        document_id="pkg:doc:2",
+        fund_id="fund_1",
+        file_name="b/report.pdf",
+        file_hash="b" * 64,
+        received_at="2026-12-12T00:00:00Z",
+        version_date="2026-05-28",
+        source_channel="other",
+        created_at="2026-12-12T00:00:00Z",
+    )
+
+    _validate_source_document_basenames([doc_a, same_bytes])
+    with pytest.raises(ValueError, match=r"report\.pdf"):
+        _validate_source_document_basenames([doc_a, distinct_bytes])

@@ -240,6 +240,7 @@ def run_pipeline(
     resolved_threshold_path = threshold_config_path or DEFAULT_THRESHOLD_CONFIG_PATH
     bundle_bytes = bundle_path.read_bytes()
     file_bytes = _bundle_file_bytes(bundle=bundle, bundle_root=bundle_path.parent)
+    _validate_distinct_bundle_basenames(file_bytes)
     derived_run_id = derive_run_id(
         bundle_bytes=bundle_bytes,
         file_bytes=file_bytes,
@@ -321,6 +322,22 @@ def _bundle_file_bytes(*, bundle: dict[str, Any], bundle_root: Path) -> list[tup
             continue
         file_bytes.append((file_name, (bundle_root / file_name).read_bytes()))
     return file_bytes
+
+
+def _validate_distinct_bundle_basenames(file_bytes: Sequence[tuple[str, bytes]]) -> None:
+    seen_by_basename: dict[str, tuple[str, str]] = {}
+    for file_name, content in file_bytes:
+        basename = Path(file_name.strip()).name
+        if not basename:
+            continue
+        digest = hashlib.sha256(content).hexdigest()
+        existing = seen_by_basename.get(basename)
+        if existing is not None and existing[1] != digest:
+            raise ValueError(
+                f"bundle contains distinct documents sharing source basename {basename!r}: "
+                f"{existing[0]!r} and {file_name!r}"
+            )
+        seen_by_basename.setdefault(basename, (file_name, digest))
 
 
 def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
@@ -751,6 +768,52 @@ def _build_threshold_summary(artifacts: V1SmokeArtifacts) -> dict[str, Any]:
     }
 
 
+def _source_documents_to_copy(
+    *,
+    result: RunResult,
+    artifacts: V1SmokeArtifacts,
+    bundle_files: Sequence[dict[str, Any]] | None,
+) -> list[Document]:
+    documents: list[Document] = []
+    primary_doc = artifacts.core_repository.get_document(
+        artifacts.extraction_with_thresholds.source_doc_id
+    )
+    if primary_doc is not None:
+        documents.append(primary_doc)
+
+    workbook_doc = artifacts.performance_workbook
+    has_workbook_return_facts = workbook_doc is not None and any(
+        fact.get("ontology_key") == PERIOD_RETURN_ONTOLOGY_KEY
+        and fact.get("document_id") == f"document:{workbook_doc.file_hash}"
+        for fact in result.facts
+    )
+    if workbook_doc is not None and has_workbook_return_facts:
+        documents.append(workbook_doc)
+
+    if not has_workbook_return_facts:
+        for report_doc, _ in _performance_report_pdf_entries(
+            artifacts=artifacts,
+            bundle_files=bundle_files,
+        ):
+            documents.append(report_doc)
+    return documents
+
+
+def _validate_source_document_basenames(documents: Sequence[Document]) -> None:
+    seen_by_basename: dict[str, Document] = {}
+    for doc in documents:
+        safe_name = Path(doc.file_name).name
+        if not safe_name:
+            continue
+        existing = seen_by_basename.get(safe_name)
+        if existing is not None and existing.file_hash != doc.file_hash:
+            raise ValueError(
+                f"distinct source documents share basename {safe_name!r}: "
+                f"{existing.file_name!r} and {doc.file_name!r}"
+            )
+        seen_by_basename.setdefault(safe_name, doc)
+
+
 def _write_run_artifacts(
     *,
     result: RunResult,
@@ -758,6 +821,13 @@ def _write_run_artifacts(
     output_dir: Path,
     bundle_files: Sequence[dict[str, Any]] | None = None,
 ) -> None:
+    source_documents = _source_documents_to_copy(
+        result=result,
+        artifacts=artifacts,
+        bundle_files=bundle_files,
+    )
+    _validate_source_document_basenames(source_documents)
+
     output_dir.mkdir(parents=True, exist_ok=True)
     named_json_payloads: dict[str, dict[str, Any]] = {
         ARTIFACT_RUN: result.to_json(),
@@ -781,11 +851,18 @@ def _write_run_artifacts(
         _write_json(evidence_path, evidence)
         written.append(evidence_path)
 
-    written_source_names: set[str] = set()
+    written_source_hashes: dict[str, str] = {}
 
     def _copy_source_document(doc: Document) -> None:
         safe_name = Path(doc.file_name).name
-        if not safe_name or safe_name in written_source_names:
+        if not safe_name:
+            return
+        existing_hash = written_source_hashes.get(safe_name)
+        if existing_hash is not None:
+            if existing_hash != doc.file_hash:
+                raise ValueError(
+                    f"distinct source documents share basename {safe_name!r}: {doc.file_name!r}"
+                )
             return
         doc_bytes = _primary_document_bytes(
             document=doc,
@@ -795,29 +872,10 @@ def _write_run_artifacts(
         doc_source_path.parent.mkdir(parents=True, exist_ok=True)
         doc_source_path.write_bytes(doc_bytes)
         written.append(doc_source_path)
-        written_source_names.add(safe_name)
+        written_source_hashes[safe_name] = doc.file_hash
 
-    primary_doc = artifacts.core_repository.get_document(
-        artifacts.extraction_with_thresholds.source_doc_id
-    )
-    if primary_doc is not None:
-        _copy_source_document(primary_doc)
-
-    workbook_doc = artifacts.performance_workbook
-    has_workbook_return_facts = workbook_doc is not None and any(
-        fact.get("ontology_key") == PERIOD_RETURN_ONTOLOGY_KEY
-        and fact.get("document_id") == f"document:{workbook_doc.file_hash}"
-        for fact in result.facts
-    )
-    if workbook_doc is not None and has_workbook_return_facts:
-        _copy_source_document(workbook_doc)
-
-    if not has_workbook_return_facts:
-        for report_doc, _ in _performance_report_pdf_entries(
-            artifacts=artifacts,
-            bundle_files=bundle_files,
-        ):
-            _copy_source_document(report_doc)
+    for source_doc in source_documents:
+        _copy_source_document(source_doc)
 
     # Hash the artifacts as actually written (run.json already carries its
     # ``manifest`` pointer), then record them in a deterministic manifest.json.
