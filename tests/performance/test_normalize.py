@@ -18,6 +18,7 @@ from inv_man_intake.performance.normalize import (
     describe_normalization_contract,
     detect_missing_months,
     normalize_date_input,
+    normalize_monthly_workbook_metadata,
     normalize_payload,
     normalize_series,
 )
@@ -97,6 +98,44 @@ def test_normalize_series_rejects_duplicate_period_collapses() -> None:
         normalize_series(monthly)
 
     assert str(exc.value) == "monthly[1].as_of normalizes to duplicate period 2025-01-31"
+
+
+def test_normalize_payload_and_workbook_metadata_reject_duplicate_period_collision() -> None:
+    payload = PerformancePayload(
+        monthly=PerformanceSeries(
+            "monthly",
+            (
+                PerformancePoint(as_of=date(2025, 1, 1), value=0.01),
+                PerformancePoint(as_of=date(2025, 1, 15), value=0.02),
+            ),
+        )
+    )
+
+    with pytest.raises(ValueError) as payload_exc:
+        normalize_payload(payload)
+
+    assert str(payload_exc.value) == "monthly[1].as_of normalizes to duplicate period 2025-01-31"
+
+    colliding_metadata = {
+        "2025-01-01": {"sheet": "Sheet", "row": 2, "return_basis": "net", "currency": "USD"},
+        "2025-01-15": {"sheet": "Sheet", "row": 3, "return_basis": "net", "currency": "USD"},
+    }
+    with pytest.raises(ValueError) as metadata_exc:
+        normalize_monthly_workbook_metadata(colliding_metadata)
+
+    assert (
+        str(metadata_exc.value)
+        == "monthly workbook metadata normalizes to duplicate period 2025-01-31"
+    )
+
+    distinct_metadata = {
+        "2025-01-10": {"sheet": "Sheet", "row": 2, "return_basis": "net", "currency": "USD"},
+        "2025-02-12": {"sheet": "Sheet", "row": 3, "return_basis": "net", "currency": "USD"},
+    }
+    assert normalize_monthly_workbook_metadata(distinct_metadata) == {
+        "2025-01-31": {"sheet": "Sheet", "row": 2, "return_basis": "net", "currency": "USD"},
+        "2025-02-28": {"sheet": "Sheet", "row": 3, "return_basis": "net", "currency": "USD"},
+    }
 
 
 def test_detect_missing_months_normalizes_monthly_series_inputs() -> None:

@@ -2368,6 +2368,173 @@ def test_ingest_performance_unavailable_for_unparseable_rows(tmp_path: Path, row
     assert any(warning["code"] == "performance:unavailable" for warning in run["warnings"])
 
 
+@pytest.mark.parametrize(
+    ("rows", "include_frequency"),
+    [
+        pytest.param([("2025-01-01", 0.01), ("2025-01-15", 0.02)], False, id="iso-text"),
+        pytest.param([(date(2025, 1, 1), 0.01), (date(2025, 1, 15), 0.02)], False, id="excel-date"),
+        pytest.param(
+            [
+                ("2025-01-10", 0.015, "monthly"),
+                ("2025-02-12", -0.008, "monthly"),
+                ("2025-03-18", 0.022, "monthly"),
+                ("2025-01-01", 0.01, "quarterly"),
+                ("2025-01-15", 0.02, "quarterly"),
+            ],
+            True,
+            id="quarterly",
+        ),
+    ],
+)
+def test_ingest_retains_artifacts_when_workbook_dates_normalize_to_duplicate_period(
+    tmp_path: Path, rows: list[tuple[object, ...]], include_frequency: bool
+) -> None:
+    """A reporting-period collision preserves artifacts and raw workbook evidence (#1180)."""
+    from inv_man_intake.storage.document_store import FilesystemDocumentStore
+
+    bundle_path = _write_external_layout_bundle(tmp_path / "bundle-root")
+    workbook_name = "summit_arc_track_record.xlsx"
+    primary_name = "summit_arc_investment_update.pdf"
+    workbook_path = bundle_path.parent / workbook_name
+    _write_performance_workbook(workbook_path, rows, include_frequency=include_frequency)
+    workbook_bytes = workbook_path.read_bytes()
+    workbook_sha256 = hashlib.sha256(workbook_bytes).hexdigest()
+    primary_bytes = (bundle_path.parent / primary_name).read_bytes()
+    primary_sha256 = hashlib.sha256(primary_bytes).hexdigest()
+
+    output_dir = tmp_path / "output"
+    durable_args = _durable_args(tmp_path)
+    assert main([str(bundle_path), "--out", str(output_dir), *durable_args]) == 0
+
+    for name in (*_ARTIFACT_FILES, "facts.json", "manifest.json"):
+        assert (output_dir / name).is_file(), f"missing artifact on disk: {name}"
+
+    run = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
+    metadata = json.loads((output_dir / "metadata.json").read_text(encoding="utf-8"))
+    facts_payload = json.loads((output_dir / "facts.json").read_text(encoding="utf-8"))
+    manifest = json.loads((output_dir / "manifest.json").read_text(encoding="utf-8"))
+
+    # Accepted primary document artifacts and extracted fields are preserved.
+    extracted_keys = {field["key"] for field in run["fields"]}
+    assert set(_KEY_FIELDS) <= extracted_keys
+    assert run["evidence_refs"]
+    evidence_files = sorted(output_dir.glob("evidence-*.json"))
+    evidence_ids = {
+        json.loads(path.read_text(encoding="utf-8"))["evidence_id"] for path in evidence_files
+    }
+    assert set(run["evidence_refs"]) == evidence_ids
+    copied_primary = output_dir / "source" / primary_name
+    assert copied_primary.is_file()
+    assert hashlib.sha256(copied_primary.read_bytes()).hexdigest() == primary_sha256
+    assert copied_primary.read_bytes() == primary_bytes
+    assert any(
+        fact["ontology_key"] == "fees.management_fee_rate" for fact in facts_payload["facts"]
+    )
+    assert not any(fact["ontology_key"] == "perf.period_return" for fact in facts_payload["facts"])
+
+    manifest_paths = {entry["path"] for entry in manifest["artifacts"]}
+    assert {*_ARTIFACT_FILES, "facts.json", f"source/{primary_name}"} <= manifest_paths
+    assert {path.name for path in evidence_files} <= manifest_paths
+
+    # Performance falls back to the existing unavailable contract with workbook attribution.
+    performance = run["performance"]
+    assert performance["status"] == "unavailable"
+    assert performance["source"] == "submitted_workbook"
+    assert performance["monthly"] is None
+    assert performance["metrics"] is None
+    assert run["final_score"] is None
+    assert any(warning["code"] == "performance:unavailable" for warning in run["warnings"])
+
+    docs_by_name = {doc["file_name"]: doc for doc in metadata["documents"]}
+    assert docs_by_name[primary_name]["file_hash"] == primary_sha256
+    assert docs_by_name[primary_name]["disposition"]["role"] == "primary"
+    assert docs_by_name[primary_name]["disposition"]["status"] == "analysed"
+
+    workbook_meta = docs_by_name[workbook_name]
+    workbook_doc_id = workbook_meta["document_id"]
+    assert workbook_meta["file_hash"] == workbook_sha256
+    assert workbook_meta["disposition"] == {
+        "document_id": workbook_doc_id,
+        "file_name": workbook_name,
+        "role": "performance_workbook",
+        "status": "unavailable",
+        "reason": "performance_unavailable",
+        "field_count": None,
+        "queue_item_id": None,
+    }
+    assert performance["comparison"]["status"] == "unavailable"
+    assert performance["comparison"]["reason"] == "workbook_unavailable"
+    assert performance["comparison"]["workbook_source"] == {
+        "document_id": workbook_doc_id,
+        "file_name": workbook_name,
+    }
+
+    # Raw workbook bytes remain persisted in the document store without alteration.
+    store = FilesystemDocumentStore(tmp_path / "document-store")
+    workbook_key = f"{metadata['fund_id']}/{workbook_doc_id}"
+    versions = store.list_versions(workbook_key)
+    assert len(versions) == 1
+    assert store.get(workbook_key, versions[-1].version_id) == workbook_bytes
+
+
+@pytest.mark.parametrize("include_quarters", [False, True], ids=["monthly", "mixed-frequency"])
+def test_ingest_distinct_reporting_periods_normalize_to_expected_performance(
+    tmp_path: Path, include_quarters: bool
+) -> None:
+    """Distinct reporting periods normalize to the expected performance values (#1180)."""
+    bundle_path = _write_external_layout_bundle(tmp_path / "bundle-root")
+    workbook_name = "summit_arc_track_record.xlsx"
+    monthly_rows = [("2025-01-10", 0.015), ("2025-02-12", -0.008), ("2025-03-18", 0.022)]
+    rows: list[tuple[object, ...]] = list(monthly_rows)
+    if include_quarters:
+        rows = [(as_of, value, "monthly") for as_of, value in monthly_rows]
+        rows.extend([("2025-01-01", 0.01, "quarterly"), ("2025-04-15", 0.02, "quarterly")])
+    _write_performance_workbook(
+        bundle_path.parent / workbook_name, rows, include_frequency=include_quarters
+    )
+    output_dir = tmp_path / "output"
+    assert main([str(bundle_path), "--out", str(output_dir)]) == 0
+
+    run = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
+    performance = run["performance"]
+    assert performance["status"] == "available"
+    assert performance["source"] == "submitted_workbook"
+    assert performance["monthly"] == [
+        {"as_of": "2025-01-31", "value": 0.015},
+        {"as_of": "2025-02-28", "value": -0.008},
+        {"as_of": "2025-03-31", "value": 0.022},
+    ]
+    if include_quarters:
+        assert performance["quarterly"] == [
+            {"as_of": "2025-03-31", "value": 0.01, "source_file_name": workbook_name},
+            {"as_of": "2025-06-30", "value": 0.02, "source_file_name": workbook_name},
+        ]
+    assert performance["metrics"] is not None
+    assert performance["metrics"]["observation_count"] == 3
+    assert isinstance(run["final_score"], float)
+    assert not any(warning["code"] == "performance:unavailable" for warning in run["warnings"])
+
+
+def test_ingest_normalize_boundary_propagates_unrelated_value_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only duplicate-period normalization collisions are routed to unavailable performance."""
+    from inv_man_intake.run import run_pipeline
+
+    bundle_path = _write_external_layout_bundle(tmp_path / "bundle-root")
+    _write_performance_workbook(
+        bundle_path.parent / "summit_arc_track_record.xlsx",
+        [("2025-01-10", 0.015), ("2025-02-12", -0.008)],
+    )
+
+    def raise_unrelated(_metadata):
+        raise ValueError("unexpected workbook metadata normalization error")
+
+    monkeypatch.setattr(v1_smoke, "normalize_monthly_workbook_metadata", raise_unrelated)
+    with pytest.raises(ValueError, match="unexpected workbook metadata normalization error"):
+        run_pipeline(bundle_path, output_dir=tmp_path / "output")
+
+
 def test_ingest_performance_smoke_retains_fixture_returns(v1_smoke_artifacts) -> None:
     assert [point["value"] for point in v1_smoke_artifacts.performance["monthly"]] == [
         0.021,
