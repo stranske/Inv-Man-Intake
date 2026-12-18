@@ -2368,8 +2368,16 @@ def test_ingest_performance_unavailable_for_unparseable_rows(tmp_path: Path, row
     assert any(warning["code"] == "performance:unavailable" for warning in run["warnings"])
 
 
+@pytest.mark.parametrize(
+    "workbook_dates",
+    [
+        ("2025-01-01", "2025-01-15"),
+        (date(2025, 1, 1), date(2025, 1, 15)),
+    ],
+    ids=["iso-text", "excel-date"],
+)
 def test_ingest_retains_artifacts_when_workbook_dates_normalize_to_duplicate_period(
-    tmp_path: Path,
+    tmp_path: Path, workbook_dates: tuple[str, str] | tuple[date, date]
 ) -> None:
     """Two valid dates in one reporting month keep artifacts and raw workbook evidence (#1180)."""
     from inv_man_intake.storage.document_store import FilesystemDocumentStore
@@ -2380,7 +2388,7 @@ def test_ingest_retains_artifacts_when_workbook_dates_normalize_to_duplicate_per
     workbook_path = bundle_path.parent / workbook_name
     _write_performance_workbook(
         workbook_path,
-        [("2025-01-01", 0.01), ("2025-01-15", 0.02)],
+        [(workbook_dates[0], 0.01), (workbook_dates[1], 0.02)],
     )
     workbook_bytes = workbook_path.read_bytes()
     workbook_sha256 = hashlib.sha256(workbook_bytes).hexdigest()
