@@ -15,7 +15,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from xml.etree.ElementTree import ParseError
 
 from inv_man_intake.contracts.intake_contract import PRIMARY_EXTENSIONS
@@ -44,11 +44,15 @@ from inv_man_intake.extraction.service import (
     build_pyodide_light_service,
     extraction_service_extractor,
     read_pptx_monthly_return_rows,
+    read_pptx_ordered_slides,
 )
 from inv_man_intake.images.service import (
     ClassifiedVisualArtifact,
     extract_and_classify_visual_artifacts,
 )
+
+if TYPE_CHECKING:
+    from inv_man_intake.extraction.service import OrderedPptxSlide
 from inv_man_intake.intake.integration import (
     filesystem_content_resolver,
     register_intake_bundle_file,
@@ -527,6 +531,7 @@ def _run_pipeline_stages(
     # (key numeric fields and MONTHLY_RETURN rows) rather than ranked by role.
     primary_runs: list[tuple[DocumentPlan, bytes, ExtractedDocumentResult]] = []
     primary_failures: list[tuple[DocumentPlan, ExtractionReviewRequiredError]] = []
+    pptx_slides_by_doc: dict[str, tuple[OrderedPptxSlide, ...]] = {}
     visual_artifacts: list[ClassifiedVisualArtifact] = []
     visual_warnings: list[str] = []
     for plan in document_plans:
@@ -540,15 +545,21 @@ def _run_pipeline_stages(
             fixture_root=fixture_root,
             document_store=document_store,
         )
+        document_id = plan.document.document_id
+        extension = Path(plan.document.file_name).suffix.lower().lstrip(".")
+        pptx_slides = read_pptx_ordered_slides(plan_content) if extension == "pptx" else None
+        if pptx_slides is not None:
+            pptx_slides_by_doc[document_id] = pptx_slides
         try:
             plan_result = _run_extraction_smoke(
                 tracer=tracer,
                 trace_context=extraction_context,
-                source_doc_id=plan.document.document_id,
+                source_doc_id=document_id,
                 primary_file_name=plan.document.file_name,
                 content=plan_content,
                 correlation_id=correlation_id,
                 smoke_mode=smoke_mode,
+                ordered_slides=pptx_slides,
             )
         except ExtractionReviewRequiredError as failure:
             primary_failures.append((plan, failure))
@@ -557,14 +568,13 @@ def _run_pipeline_stages(
 
         # Visual extraction applies only to PDF/PPTX primaries and can still succeed
         # when the same document needs manual review for field extraction.
-        document_id = plan.document.document_id
-        extension = Path(plan.document.file_name).suffix.lower().lstrip(".")
         if extension in PRIMARY_EXTENSIONS:
             try:
                 visuals = extract_and_classify_visual_artifacts(
                     source_doc_id=document_id,
                     file_name=plan.document.file_name,
                     content=plan_content,
+                    ordered_slides=pptx_slides,
                 )
             except Exception as error:
                 visual_warnings.append(
@@ -708,6 +718,7 @@ def _run_pipeline_stages(
                 primary_document=plan.document,
                 primary_content=plan_content,
                 workbook_document=workbook_document,
+                ordered_slides=pptx_slides_by_doc.get(plan.document.document_id),
             )
             plan_conflict = None
             if xlsx_series is not None:
@@ -1396,6 +1407,7 @@ def _run_extraction_smoke(
     content: bytes,
     correlation_id: str,
     smoke_mode: bool = True,
+    ordered_slides: Sequence[OrderedPptxSlide] | None = None,
 ) -> ExtractedDocumentResult:
     if smoke_mode:
         # This historical smoke corpus contains a deliberately minimal pseudo-PDF
@@ -1422,15 +1434,15 @@ def _run_extraction_smoke(
         primary_extractor=extraction_service_extractor(service),
         tracer=tracer,
     )
-    result = orchestrator.run(
-        {
-            "id": f"{source_doc_id}:extract",
-            "document_id": source_doc_id,
-            "content": content,
-            "correlation_id": correlation_id,
-        },
-        trace_context=trace_context,
-    )
+    payload: dict[str, Any] = {
+        "id": f"{source_doc_id}:extract",
+        "document_id": source_doc_id,
+        "content": content,
+        "correlation_id": correlation_id,
+    }
+    if ordered_slides is not None:
+        payload["ordered_slides"] = ordered_slides
+    result = orchestrator.run(payload, trace_context=trace_context)
     if not result.resolved:
         payload = result.escalation_payload or {}
         raise ExtractionReviewRequiredError(
@@ -1660,6 +1672,7 @@ def _document_comparison_series(
     primary_document: Document,
     primary_content: bytes,
     workbook_document: Document | None,
+    ordered_slides: Sequence[OrderedPptxSlide] | None = None,
 ) -> tuple[PerformanceSeries | None, dict[str, Any]]:
     """Return the document series to compare with the workbook, plus why it is (un)available.
 
@@ -1697,7 +1710,11 @@ def _document_comparison_series(
         return unavailable("workbook_unavailable")
     if Path(primary_document.file_name).suffix.lower() != ".pptx":
         return unavailable("unsupported_document_format")
-    extracted = read_pptx_monthly_return_rows(primary_document.document_id, primary_content)
+    extracted = read_pptx_monthly_return_rows(
+        primary_document.document_id,
+        primary_content,
+        ordered_slides=ordered_slides,
+    )
     if extracted is None:
         return unavailable("unsupported_document_format")
     details["document_row_count"] = len(extracted.rows)

@@ -8,6 +8,7 @@ import posixpath
 import re
 import zipfile
 import zlib
+from collections.abc import Sequence
 from dataclasses import dataclass
 from xml.etree import ElementTree as ET
 
@@ -40,6 +41,26 @@ _MONTHLY_RETURN_PATTERN = re.compile(
     r"^MONTHLY_RETURN as_of=(?P<as_of>[0-9]{4}-[0-9]{2}-[0-9]{2})"
     r" value=(?P<value>[-+]?[0-9]+(?:\.[0-9]+)?) frequency=monthly$"
 )
+
+
+@dataclass(frozen=True)
+class OrderedPptxSlide:
+    """One PowerPoint slide resolved in displayed presentation order."""
+
+    position: int
+    part_path: str
+    rels_path: str
+    text: str
+    logical_lines: tuple[str, ...]
+
+
+def slide_rels_path(part_path: str) -> str:
+    """Return the OPC relationship part path for a slide XML member."""
+
+    directory, filename = posixpath.split(part_path)
+    if directory:
+        return f"{directory}/_rels/{filename}.rels"
+    return f"_rels/{filename}.rels"
 
 
 @dataclass(frozen=True)
@@ -89,15 +110,20 @@ class PptxPrimaryExtractionProvider:
         return "pptx-primary"
 
     def extract(self, source_doc_id: str, content: bytes) -> ExtractedDocumentResult:
-        slide_texts = self._slide_texts(content)
+        return self.extract_from_slides(source_doc_id, self.ordered_slides(content))
+
+    def extract_from_slides(
+        self, source_doc_id: str, slides: Sequence[OrderedPptxSlide]
+    ) -> ExtractedDocumentResult:
+        """Extract canonical v1 fields from pre-resolved presentation-ordered slides."""
 
         fields: list[ExtractedField] = []
         seen_keys: set[str] = set()
-        for slide_index, text in slide_texts:
+        for slide in slides:
             for key, pattern, confidence in self._PATTERNS:
                 if key in seen_keys:
                     continue
-                match = re.search(pattern, text, flags=re.IGNORECASE)
+                match = re.search(pattern, slide.text, flags=re.IGNORECASE)
                 if not match:
                     continue
                 seen_keys.add(key)
@@ -107,11 +133,11 @@ class PptxPrimaryExtractionProvider:
                         value=match.group(1).strip().rstrip("."),
                         confidence=confidence,
                         source_doc_id=source_doc_id,
-                        source_page=slide_index,
+                        source_page=slide.position,
                         method=self.name,
                         location=SourceLocation(
                             source_doc_id=source_doc_id,
-                            source_page=slide_index,
+                            source_page=slide.position,
                         ),
                         snippet=match.group(0).strip(),
                         snippet_metadata=SnippetMetadata(
@@ -138,10 +164,17 @@ class PptxPrimaryExtractionProvider:
         guessed at; values are decimal returns, never percentages.
         """
 
+        return self.monthly_return_rows_from_slides(source_doc_id, self.ordered_slides(content))
+
+    def monthly_return_rows_from_slides(
+        self, source_doc_id: str, slides: Sequence[OrderedPptxSlide]
+    ) -> MonthlyReturnRows:
+        """Read explicit ``MONTHLY_RETURN`` rows from presentation-ordered slides."""
+
         rows: list[MonthlyReturnRow] = []
         unsupported: list[str] = []
-        for slide_index, logical_lines in self._slide_logical_lines(content):
-            for raw_line in logical_lines:
+        for slide in slides:
+            for raw_line in slide.logical_lines:
                 line = raw_line.strip()
                 if not line.startswith(_MONTHLY_RETURN_PREFIX):
                     continue
@@ -155,7 +188,7 @@ class PptxPrimaryExtractionProvider:
                         as_of=match.group("as_of"),
                         value=value,
                         source_doc_id=source_doc_id,
-                        source_page=slide_index,
+                        source_page=slide.position,
                         snippet=line,
                     )
                 )
@@ -179,7 +212,9 @@ class PptxPrimaryExtractionProvider:
         return lines
 
     @classmethod
-    def _slide_logical_lines(cls, content: bytes) -> list[tuple[int, tuple[str, ...]]]:
+    def ordered_slides(cls, content: bytes) -> tuple[OrderedPptxSlide, ...]:
+        """Read PowerPoint slides once in displayed presentation order."""
+
         if not content.startswith(b"PK\x03\x04"):
             raise UnsupportedDocumentFormatError("pptx-primary only supports PPTX bytes")
         try:
@@ -190,12 +225,20 @@ class PptxPrimaryExtractionProvider:
             names = zf.namelist()
             if "ppt/presentation.xml" not in names:
                 raise UnsupportedDocumentFormatError("pptx-primary only supports PPTX bytes")
-            slides: list[tuple[int, tuple[str, ...]]] = []
-            for slide_index, name in cls._presentation_ordered_slides(zf, names):
-                root = cls._read_xml_member(zf, name)
-                slides.append((slide_index, tuple(cls._logical_lines_from_root(root))))
-        slides.sort(key=lambda item: item[0])
-        return slides
+            slides: list[OrderedPptxSlide] = []
+            for position, part_path in cls._presentation_ordered_slides(zf, names):
+                root = cls._read_xml_member(zf, part_path)
+                runs = [node.text or "" for node in root.iter(_TEXT_TAG)]
+                slides.append(
+                    OrderedPptxSlide(
+                        position=position,
+                        part_path=part_path,
+                        rels_path=slide_rels_path(part_path),
+                        text="\n".join(run for run in runs if run.strip()),
+                        logical_lines=tuple(cls._logical_lines_from_root(root)),
+                    )
+                )
+        return tuple(slides)
 
     @staticmethod
     def _read_xml_member(zf: zipfile.ZipFile, name: str) -> ET.Element:
@@ -236,8 +279,10 @@ class PptxPrimaryExtractionProvider:
                 slide_match = _SLIDE_NAME_PATTERN.match(name)
                 if slide_match is not None:
                     fallback.append((int(slide_match.group("index")), name))
+            fallback.sort(key=lambda item: item[0])
             return fallback
-        if _PRESENTATION_RELS_PART not in names:
+        names_set = set(names)
+        if _PRESENTATION_RELS_PART not in names_set:
             raise UnsupportedDocumentFormatError("pptx-primary only supports PPTX bytes")
         relationships = cls._read_xml_member(zf, _PRESENTATION_RELS_PART)
         targets: dict[str, str] = {}
@@ -246,44 +291,38 @@ class PptxPrimaryExtractionProvider:
             target = relationship.get("Target")
             if not rel_id or not target:
                 continue
-            if target.startswith("/"):
-                part = posixpath.normpath(target.lstrip("/"))
+            if relationship.get("TargetMode", "").lower() == "external":
+                continue
+            rel_type = relationship.get("Type")
+            if rel_type is not None and not rel_type.endswith("/slide"):
+                continue
+            normalized_target = target.replace("\\", "/")
+            if normalized_target.startswith("/"):
+                part = posixpath.normpath(normalized_target.lstrip("/"))
             else:
-                part = posixpath.normpath(posixpath.join("ppt", target))
+                part = posixpath.normpath(posixpath.join("ppt", normalized_target))
             targets[rel_id] = part
         ordered: list[tuple[int, str]] = []
         for position, slide_id in enumerate(slide_id_list.iter(_SLIDE_ID_TAG), start=1):
             slide_part = targets.get(slide_id.get(_RELATIONSHIP_ID_ATTR, ""))
-            if slide_part is None or slide_part not in names:
+            if slide_part is None or slide_part not in names_set:
                 raise UnsupportedDocumentFormatError("pptx-primary only supports PPTX bytes")
             ordered.append((position, slide_part))
         return ordered
 
-    @classmethod
-    def _slide_texts(cls, content: bytes) -> list[tuple[int, str]]:
-        if not content.startswith(b"PK\x03\x04"):
-            raise UnsupportedDocumentFormatError("pptx-primary only supports PPTX bytes")
-        try:
-            archive = zipfile.ZipFile(io.BytesIO(content))
-        except zipfile.BadZipFile as exc:
-            raise UnsupportedDocumentFormatError("pptx-primary only supports PPTX bytes") from exc
-        with archive as zf:
-            names = zf.namelist()
-            if "ppt/presentation.xml" not in names:
-                raise UnsupportedDocumentFormatError("pptx-primary only supports PPTX bytes")
-            slides: list[tuple[int, str]] = []
-            for name in names:
-                slide_match = _SLIDE_NAME_PATTERN.match(name)
-                if slide_match is None:
-                    continue
-                slide_index = int(slide_match.group("index"))
-                try:
-                    root = ET.fromstring(zf.read(name))
-                except (ET.ParseError, UnicodeDecodeError) as exc:
-                    raise UnsupportedDocumentFormatError(
-                        "pptx-primary only supports PPTX bytes"
-                    ) from exc
-                runs = [node.text or "" for node in root.iter(_TEXT_TAG)]
-                slides.append((slide_index, "\n".join(run for run in runs if run.strip())))
-        slides.sort(key=lambda item: item[0])
-        return slides
+
+def resolve_pptx_slide_parts(archive: zipfile.ZipFile) -> tuple[tuple[int, str, str], ...]:
+    """Return ``(position, part_path, rels_path)`` records in presentation order."""
+
+    ordered = PptxPrimaryExtractionProvider._presentation_ordered_slides(
+        archive, archive.namelist()
+    )
+    return tuple(
+        (position, part_path, slide_rels_path(part_path)) for position, part_path in ordered
+    )
+
+
+def read_ordered_pptx_slides(content: bytes) -> tuple[OrderedPptxSlide, ...]:
+    """Read PowerPoint slides in displayed presentation order."""
+
+    return PptxPrimaryExtractionProvider.ordered_slides(content)
