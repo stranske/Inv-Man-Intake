@@ -1569,6 +1569,10 @@ def _require_valid_performance_track_record_bytes(content: bytes, *, file_name: 
         raise ValueError(f"performance track record {file_name} must be xlsx bytes, got {kind}")
 
 
+def _is_duplicate_period_normalization_error(exc: ValueError) -> bool:
+    return "normalizes to duplicate period " in str(exc)
+
+
 def _resolve_performance_series(
     *,
     smoke_mode: bool,
@@ -1628,7 +1632,14 @@ def _resolve_performance_series(
         if workbook_read is None:
             return None, None, None, None
         payload, monthly_metadata = workbook_read
-        return payload, None, None, normalize_monthly_workbook_metadata(monthly_metadata)
+        try:
+            normalized_metadata = normalize_monthly_workbook_metadata(monthly_metadata)
+            normalize_payload(payload)
+        except ValueError as exc:
+            if not _is_duplicate_period_normalization_error(exc):
+                raise
+            return None, None, None, None
+        return payload, None, None, normalized_metadata
     return None, None, None, None
 
 
