@@ -3649,3 +3649,103 @@ def test_ingest_pptx_reordered_presentation_aligns_field_image_and_return_citati
         if entry["document_evidence"] is not None
     }
     assert audit_pages == {"2024-01-31": 1, "2024-02-29": 2}
+
+
+def _set_member_compression_method(path: Path, member: str, method: int) -> None:
+    """Patch one ZIP member's local and central-directory compression method."""
+    import io
+    import zipfile
+
+    content = path.read_bytes()
+    raw = bytearray(content)
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        info = archive.getinfo(member)
+    method_bytes = method.to_bytes(2, "little")
+    raw[info.header_offset + 8 : info.header_offset + 10] = method_bytes
+    member_bytes = member.encode("utf-8")
+    search_from = 0
+    while True:
+        cd_pos = raw.find(b"PK\x01\x02", search_from)
+        assert cd_pos != -1, f"central directory entry not found for {member}"
+        name_len = int.from_bytes(raw[cd_pos + 28 : cd_pos + 30], "little")
+        extra_len = int.from_bytes(raw[cd_pos + 30 : cd_pos + 32], "little")
+        comment_len = int.from_bytes(raw[cd_pos + 32 : cd_pos + 34], "little")
+        local_offset = int.from_bytes(raw[cd_pos + 42 : cd_pos + 46], "little")
+        entry_name = bytes(raw[cd_pos + 46 : cd_pos + 46 + name_len])
+        if local_offset == info.header_offset and entry_name == member_bytes:
+            raw[cd_pos + 10 : cd_pos + 12] = method_bytes
+            path.write_bytes(bytes(raw))
+            return
+        search_from = cd_pos + 46 + name_len + extra_len + comment_len
+
+
+def test_production_pptx_unsupported_zip_compression_routes_to_review_alongside_valid_primary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unsupported ZIP compression on a PPTX slide routes only that deck to review."""
+    import shutil
+    import zipfile
+
+    from inv_man_intake.extraction.providers.pptx_primary import PptxPrimaryExtractionProvider
+    from inv_man_intake.workflow_validation import load_validation_queue
+
+    bundle = json.loads(
+        Path("tests/fixtures/intake/pptx_primary_mixed_bundle.json").read_text(encoding="utf-8")
+    )
+    valid_deck_name = "harborline_strategy_review.pptx"
+    broken_deck_name = "a_unsupported_compression.pptx"
+    workbook_name = "harborline_performance_snapshot.xlsx"
+    bundle["files"] = [
+        {
+            "file_name": broken_deck_name,
+            "role": "investment_deck",
+            "source_ref": "email:unsupported-zip-deck",
+        },
+        *[
+            entry
+            for entry in bundle["files"]
+            if entry["file_name"] in {valid_deck_name, workbook_name}
+        ],
+    ]
+    bundle_dir = tmp_path / "bundle"
+    bundle_dir.mkdir()
+    bundle_path = bundle_dir / "bundle.json"
+    bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
+
+    shutil.copy2(_FIXTURE_EXTRACTION / valid_deck_name, bundle_dir / valid_deck_name)
+    shutil.copy2(_FIXTURE_EXTRACTION / valid_deck_name, bundle_dir / broken_deck_name)
+    _set_member_compression_method(bundle_dir / broken_deck_name, "ppt/slides/slide1.xml", method=9)
+    _write_performance_workbook(bundle_dir / workbook_name, list(_SCORE_ROWS))
+
+    with (
+        zipfile.ZipFile(bundle_dir / broken_deck_name) as archive,
+        pytest.raises(NotImplementedError),
+    ):
+        archive.read("ppt/slides/slide1.xml")
+
+    valid_bytes = (bundle_dir / valid_deck_name).read_bytes()
+    valid_traversal_calls = 0
+    real_ordered_slides = PptxPrimaryExtractionProvider.ordered_slides
+
+    def counting_ordered_slides(content: bytes):
+        nonlocal valid_traversal_calls
+        if content == valid_bytes:
+            valid_traversal_calls += 1
+        return real_ordered_slides(content)
+
+    monkeypatch.setattr(PptxPrimaryExtractionProvider, "ordered_slides", counting_ordered_slides)
+
+    output_dir = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output_dir)]) == 0
+    assert valid_traversal_calls == 1
+
+    run = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
+    dispositions = {row["file_name"]: row["disposition"] for row in run["documents"]}
+    assert dispositions[broken_deck_name]["status"] == "review_required"
+    assert dispositions[broken_deck_name]["reason"] == "incomplete-extraction"
+    assert dispositions[valid_deck_name]["status"] == "analysed"
+
+    fields = {field["key"]: field for field in run["fields"]}
+    assert fields["strategy.asset_class"]["value"] == "credit"
+    queue = load_validation_queue(output_dir / "validation-queue.json")
+    assert "incomplete-extraction" in {item.escalation_reason for item in queue}

@@ -15,7 +15,10 @@ from inv_man_intake.extraction.providers.base import (
 )
 from inv_man_intake.extraction.providers.pdf_primary import UnsupportedDocumentFormatError
 from inv_man_intake.extraction.providers.pptx_primary import PptxPrimaryExtractionProvider
-from inv_man_intake.extraction.service import read_pptx_monthly_return_rows
+from inv_man_intake.extraction.service import (
+    read_pptx_monthly_return_rows,
+    read_pptx_ordered_slides,
+)
 
 _FIXTURE_ROOT = Path("tests/fixtures/extraction")
 
@@ -379,3 +382,43 @@ def test_pptx_extract_rejects_bad_crc_member(member: str) -> None:
         PptxPrimaryExtractionProvider().extract("doc_bad_crc", content)
 
     assert isinstance(excinfo.value.__cause__, zipfile.BadZipFile)
+
+
+def _set_zip_member_compression_method(content: bytes, member: str, method: int) -> bytes:
+    """Patch one ZIP member's local and central-directory compression method."""
+    raw = bytearray(content)
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        info = archive.getinfo(member)
+    method_bytes = method.to_bytes(2, "little")
+    raw[info.header_offset + 8 : info.header_offset + 10] = method_bytes
+    member_bytes = member.encode("utf-8")
+    search_from = 0
+    while True:
+        cd_pos = raw.find(b"PK\x01\x02", search_from)
+        assert cd_pos != -1, f"central directory entry not found for {member}"
+        name_len = int.from_bytes(raw[cd_pos + 28 : cd_pos + 30], "little")
+        extra_len = int.from_bytes(raw[cd_pos + 30 : cd_pos + 32], "little")
+        comment_len = int.from_bytes(raw[cd_pos + 32 : cd_pos + 34], "little")
+        local_offset = int.from_bytes(raw[cd_pos + 42 : cd_pos + 46], "little")
+        entry_name = bytes(raw[cd_pos + 46 : cd_pos + 46 + name_len])
+        if local_offset == info.header_offset and entry_name == member_bytes:
+            raw[cd_pos + 10 : cd_pos + 12] = method_bytes
+            return bytes(raw)
+        search_from = cd_pos + 46 + name_len + extra_len + comment_len
+
+
+@pytest.mark.parametrize(
+    "member",
+    ["ppt/presentation.xml", _RELS_PART, "ppt/slides/slide1.xml"],
+)
+def test_pptx_rejects_unsupported_zip_compression_member(member: str) -> None:
+    content = _set_zip_member_compression_method(_ordered_deck(), member, method=9)
+    with zipfile.ZipFile(io.BytesIO(content)) as archive, pytest.raises(NotImplementedError):
+        archive.read(member)
+
+    with pytest.raises(UnsupportedDocumentFormatError, match="only supports PPTX bytes") as excinfo:
+        PptxPrimaryExtractionProvider().extract("doc_unsupported_zip", content)
+
+    assert isinstance(excinfo.value.__cause__, NotImplementedError)
+    assert read_pptx_ordered_slides(content) is None
+    assert read_pptx_monthly_return_rows("doc_unsupported_zip", content) is None

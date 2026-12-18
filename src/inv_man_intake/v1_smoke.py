@@ -547,7 +547,14 @@ def _run_pipeline_stages(
         )
         document_id = plan.document.document_id
         extension = Path(plan.document.file_name).suffix.lower().lstrip(".")
-        pptx_slides = read_pptx_ordered_slides(plan_content) if extension == "pptx" else None
+        pptx_slides: tuple[OrderedPptxSlide, ...] | None = None
+        if extension == "pptx":
+            try:
+                pptx_slides = read_pptx_ordered_slides(plan_content)
+            except Exception:
+                # Defer any preliminary read failure to document-level extraction recovery
+                # so sibling primaries in the bundle continue uninterrupted.
+                pptx_slides = None
         if pptx_slides is not None:
             pptx_slides_by_doc[document_id] = pptx_slides
         try:

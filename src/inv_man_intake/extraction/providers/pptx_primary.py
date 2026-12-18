@@ -245,8 +245,9 @@ class PptxPrimaryExtractionProvider:
         """Parse one package member, rejecting corrupt members as unsupported PPTX bytes.
 
         ``namelist`` comes from the central directory, so a listed member can still
-        fail its CRC or decompression on read; those failures and malformed XML all
-        mean the deck is unreadable rather than an ingest-aborting crash.
+        fail its CRC, decompression, or encryption checks on read; those failures
+        and malformed XML all mean the deck is unreadable rather than an
+        ingest-aborting crash.
         """
 
         try:
@@ -255,6 +256,9 @@ class PptxPrimaryExtractionProvider:
             zipfile.BadZipFile,
             zlib.error,
             EOFError,
+            NotImplementedError,
+            RuntimeError,
+            OSError,
             ET.ParseError,
             UnicodeDecodeError,
         ) as exc:
