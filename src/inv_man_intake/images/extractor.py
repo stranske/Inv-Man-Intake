@@ -5,15 +5,22 @@ from __future__ import annotations
 import binascii
 import hashlib
 import io
+import posixpath
 import re
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
+from inv_man_intake.extraction.providers.pptx_primary import resolve_pptx_slide_parts
 from inv_man_intake.images.models import ArtifactSource, ImageGeometry, VisualArtifact
 from inv_man_intake.images.png import PngEncodeError, rebuild_flate_raster_to_png
+
+if TYPE_CHECKING:
+    from inv_man_intake.extraction.providers.pptx_primary import OrderedPptxSlide
 
 _PDF_OBJECT_PATTERN = re.compile(rb"(\d+)\s+\d+\s+obj(.*?)endobj", re.DOTALL)
 _PDF_STREAM_PATTERN = re.compile(rb"stream\r?\n(.*?)\r?\nendstream", re.DOTALL)
@@ -58,6 +65,7 @@ def extract_visual_artifacts(
     source_doc_id: str,
     file_name: str,
     content: bytes,
+    ordered_slides: Sequence[OrderedPptxSlide] | None = None,
 ) -> tuple[VisualArtifact, ...]:
     """Extract visual artifacts from PDF/PPTX bytes with stable IDs and hashes."""
 
@@ -65,7 +73,11 @@ def extract_visual_artifacts(
     if suffix == ".pdf":
         return _extract_pdf_artifacts(source_doc_id=source_doc_id, content=content)
     if suffix == ".pptx":
-        return _extract_pptx_artifacts(source_doc_id=source_doc_id, content=content)
+        return _extract_pptx_artifacts(
+            source_doc_id=source_doc_id,
+            content=content,
+            ordered_slides=ordered_slides,
+        )
     raise UnsupportedVisualSourceError(f"unsupported visual source type: {suffix or '<none>'}")
 
 
@@ -148,14 +160,20 @@ def _extract_pdf_artifacts(*, source_doc_id: str, content: bytes) -> tuple[Visua
     return tuple(artifacts)
 
 
-def _extract_pptx_artifacts(*, source_doc_id: str, content: bytes) -> tuple[VisualArtifact, ...]:
+def _extract_pptx_artifacts(
+    *,
+    source_doc_id: str,
+    content: bytes,
+    ordered_slides: Sequence[OrderedPptxSlide] | None = None,
+) -> tuple[VisualArtifact, ...]:
     artifacts: list[VisualArtifact] = []
     with zipfile.ZipFile(io.BytesIO(content)) as archive:
-        slide_targets = _collect_slide_targets(archive)
+        archive_names = set(archive.namelist())
+        slide_targets = _collect_slide_targets(archive, ordered_slides=ordered_slides)
 
-        for slide_number in sorted(slide_targets):
-            for source_ref, media_path in sorted(slide_targets[slide_number]):
-                if media_path not in archive.namelist():
+        for slide_number, entries in slide_targets:
+            for source_ref, media_path in sorted(entries):
+                if media_path not in archive_names:
                     continue
                 payload = archive.read(media_path)
                 extension = Path(media_path).suffix.lower().removeprefix(".")
@@ -349,16 +367,34 @@ def _decode_pdf_image(
     return _DecodedImage(_OCTET_STREAM, stream, geometry, UNSUPPORTED_ENCODING)
 
 
-def _collect_slide_targets(archive: zipfile.ZipFile) -> dict[int, tuple[tuple[str, str], ...]]:
-    by_slide: dict[int, tuple[tuple[str, str], ...]] = {}
-    slide_rels = sorted(
-        path
-        for path in archive.namelist()
-        if path.startswith("ppt/slides/_rels/") and path.endswith(".xml.rels")
-    )
-    for rel_path in slide_rels:
-        slide_number = _slide_number(rel_path)
-        if slide_number is None:
+def _collect_slide_targets(
+    archive: zipfile.ZipFile,
+    ordered_slides: Sequence[OrderedPptxSlide] | None = None,
+) -> list[tuple[int, tuple[tuple[str, str], ...]]]:
+    archive_names = set(archive.namelist())
+    slide_parts: tuple[tuple[int, str, str], ...]
+    if ordered_slides is not None:
+        slide_parts = tuple(
+            (slide.position, slide.part_path, slide.rels_path) for slide in ordered_slides
+        )
+    elif "ppt/presentation.xml" in archive_names:
+        slide_parts = resolve_pptx_slide_parts(archive)
+    else:
+        fallback_parts: list[tuple[int, str, str]] = []
+        for rel_path in archive_names:
+            if not (rel_path.startswith("ppt/slides/_rels/") and rel_path.endswith(".xml.rels")):
+                continue
+            slide_number = _slide_number(rel_path)
+            if slide_number is None:
+                continue
+            slide_filename = posixpath.basename(rel_path).removesuffix(".rels")
+            fallback_parts.append((slide_number, f"ppt/slides/{slide_filename}", rel_path))
+        fallback_parts.sort(key=lambda item: item[0])
+        slide_parts = tuple(fallback_parts)
+
+    targets: list[tuple[int, tuple[tuple[str, str], ...]]] = []
+    for slide_number, part_path, rel_path in slide_parts:
+        if rel_path not in archive_names:
             continue
         root = ET.fromstring(archive.read(rel_path))
         entries: list[tuple[str, str]] = []
@@ -366,26 +402,30 @@ def _collect_slide_targets(archive: zipfile.ZipFile) -> dict[int, tuple[tuple[st
             rel_type = rel.attrib.get("Type", "")
             if not rel_type.endswith("/image"):
                 continue
+            if rel.attrib.get("TargetMode", "").lower() == "external":
+                continue
             source_ref = rel.attrib.get("Id", "")
             target = rel.attrib.get("Target", "")
-            resolved = _resolve_slide_target(target)
+            if not target:
+                continue
+            resolved = _resolve_slide_target(part_path, target)
             entries.append((source_ref, resolved))
-        by_slide[slide_number] = tuple(entries)
-    return by_slide
+        targets.append((slide_number, tuple(entries)))
+    return targets
 
 
 def _slide_number(rel_path: str) -> int | None:
-    match = re.search(r"slide(\d+)\.xml\.rels$", rel_path)
+    match = re.search(r"slide([1-9][0-9]*)\.xml\.rels$", rel_path)
     if match is None:
         return None
     return int(match.group(1))
 
 
-def _resolve_slide_target(target: str) -> str:
+def _resolve_slide_target(part_path: str, target: str) -> str:
     normalized = target.replace("\\", "/")
-    while normalized.startswith("../"):
-        normalized = normalized.removeprefix("../")
-    return f"ppt/{normalized}"
+    if normalized.startswith("/"):
+        return posixpath.normpath(normalized.lstrip("/"))
+    return posixpath.normpath(posixpath.join(posixpath.dirname(part_path), normalized))
 
 
 def _mime_from_extension(extension: str) -> str:

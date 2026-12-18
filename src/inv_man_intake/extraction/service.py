@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 
@@ -12,7 +12,12 @@ from inv_man_intake.extraction.providers.base import (
 )
 
 if TYPE_CHECKING:
-    from inv_man_intake.extraction.providers.pptx_primary import MonthlyReturnRows
+    from inv_man_intake.extraction.providers.pptx_primary import (
+        MonthlyReturnRows,
+    )
+    from inv_man_intake.extraction.providers.pptx_primary import (
+        OrderedPptxSlide as OrderedPptxSlide,
+    )
 
 
 @runtime_checkable
@@ -161,14 +166,34 @@ def build_pyodide_light_service(
     return DefaultExtractionService(backend=PyodideLightTransportBackend(provider))
 
 
-def read_pptx_monthly_return_rows(source_doc_id: str, content: bytes) -> MonthlyReturnRows | None:
-    """Read explicit ``MONTHLY_RETURN`` slide rows; ``None`` when the deck is unreadable."""
+def read_pptx_ordered_slides(content: bytes) -> tuple[OrderedPptxSlide, ...] | None:
+    """Read presentation-ordered PPTX slide records; ``None`` when the deck is unreadable."""
 
     from inv_man_intake.extraction.providers.pdf_primary import UnsupportedDocumentFormatError
     from inv_man_intake.extraction.providers.pptx_primary import PptxPrimaryExtractionProvider
 
     try:
-        return PptxPrimaryExtractionProvider().monthly_return_rows(source_doc_id, content)
+        return PptxPrimaryExtractionProvider.ordered_slides(content)
+    except UnsupportedDocumentFormatError:
+        return None
+
+
+def read_pptx_monthly_return_rows(
+    source_doc_id: str,
+    content: bytes,
+    *,
+    ordered_slides: Sequence[OrderedPptxSlide] | None = None,
+) -> MonthlyReturnRows | None:
+    """Read explicit ``MONTHLY_RETURN`` slide rows; ``None`` when the deck is unreadable."""
+
+    from inv_man_intake.extraction.providers.pdf_primary import UnsupportedDocumentFormatError
+    from inv_man_intake.extraction.providers.pptx_primary import PptxPrimaryExtractionProvider
+
+    provider = PptxPrimaryExtractionProvider()
+    if ordered_slides is not None:
+        return provider.monthly_return_rows_from_slides(source_doc_id, ordered_slides)
+    try:
+        return provider.monthly_return_rows(source_doc_id, content)
     except UnsupportedDocumentFormatError:
         return None
 
@@ -218,6 +243,21 @@ def extraction_service_extractor(
         content = payload["content"]
         if not isinstance(content, (bytes, bytearray)):
             raise TypeError("document content must be bytes")
+        ordered_slides = payload.get("ordered_slides")
+        if ordered_slides is not None and isinstance(service, DefaultExtractionService):
+            backend = service.backend
+            if isinstance(backend, ProviderTransportBackend):
+                extract_from_slides = getattr(backend.provider, "extract_from_slides", None)
+                if callable(extract_from_slides):
+                    return {
+                        "result": cast(
+                            ExtractedDocumentResult,
+                            extract_from_slides(
+                                source_doc_id=str(payload["document_id"]),
+                                slides=ordered_slides,
+                            ),
+                        )
+                    }
         return {
             "result": service.extract(
                 source_doc_id=str(payload["document_id"]),
@@ -244,4 +284,5 @@ __all__ = [
     "ensure_extraction_service",
     "extraction_service_extractor",
     "read_pptx_monthly_return_rows",
+    "read_pptx_ordered_slides",
 ]
