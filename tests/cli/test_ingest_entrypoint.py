@@ -2369,27 +2369,34 @@ def test_ingest_performance_unavailable_for_unparseable_rows(tmp_path: Path, row
 
 
 @pytest.mark.parametrize(
-    "workbook_dates",
+    ("rows", "include_frequency"),
     [
-        ("2025-01-01", "2025-01-15"),
-        (date(2025, 1, 1), date(2025, 1, 15)),
+        pytest.param([("2025-01-01", 0.01), ("2025-01-15", 0.02)], False, id="iso-text"),
+        pytest.param([(date(2025, 1, 1), 0.01), (date(2025, 1, 15), 0.02)], False, id="excel-date"),
+        pytest.param(
+            [
+                ("2025-01-10", 0.015, "monthly"),
+                ("2025-02-12", -0.008, "monthly"),
+                ("2025-03-18", 0.022, "monthly"),
+                ("2025-01-01", 0.01, "quarterly"),
+                ("2025-01-15", 0.02, "quarterly"),
+            ],
+            True,
+            id="quarterly",
+        ),
     ],
-    ids=["iso-text", "excel-date"],
 )
 def test_ingest_retains_artifacts_when_workbook_dates_normalize_to_duplicate_period(
-    tmp_path: Path, workbook_dates: tuple[str, str] | tuple[date, date]
+    tmp_path: Path, rows: list[tuple[object, ...]], include_frequency: bool
 ) -> None:
-    """Two valid dates in one reporting month keep artifacts and raw workbook evidence (#1180)."""
+    """A reporting-period collision preserves artifacts and raw workbook evidence (#1180)."""
     from inv_man_intake.storage.document_store import FilesystemDocumentStore
 
     bundle_path = _write_external_layout_bundle(tmp_path / "bundle-root")
     workbook_name = "summit_arc_track_record.xlsx"
     primary_name = "summit_arc_investment_update.pdf"
     workbook_path = bundle_path.parent / workbook_name
-    _write_performance_workbook(
-        workbook_path,
-        [(workbook_dates[0], 0.01), (workbook_dates[1], 0.02)],
-    )
+    _write_performance_workbook(workbook_path, rows, include_frequency=include_frequency)
     workbook_bytes = workbook_path.read_bytes()
     workbook_sha256 = hashlib.sha256(workbook_bytes).hexdigest()
     primary_bytes = (bundle_path.parent / primary_name).read_bytes()
@@ -2470,14 +2477,20 @@ def test_ingest_retains_artifacts_when_workbook_dates_normalize_to_duplicate_per
     assert store.get(workbook_key, versions[-1].version_id) == workbook_bytes
 
 
-def test_ingest_distinct_reporting_months_normalize_to_expected_performance(
-    tmp_path: Path,
+@pytest.mark.parametrize("include_quarters", [False, True], ids=["monthly", "mixed-frequency"])
+def test_ingest_distinct_reporting_periods_normalize_to_expected_performance(
+    tmp_path: Path, include_quarters: bool
 ) -> None:
-    """Distinct mid-month workbook dates still normalize to expected performance values (#1180)."""
+    """Distinct reporting periods normalize to the expected performance values (#1180)."""
     bundle_path = _write_external_layout_bundle(tmp_path / "bundle-root")
+    workbook_name = "summit_arc_track_record.xlsx"
+    monthly_rows = [("2025-01-10", 0.015), ("2025-02-12", -0.008), ("2025-03-18", 0.022)]
+    rows: list[tuple[object, ...]] = list(monthly_rows)
+    if include_quarters:
+        rows = [(as_of, value, "monthly") for as_of, value in monthly_rows]
+        rows.extend([("2025-01-01", 0.01, "quarterly"), ("2025-04-15", 0.02, "quarterly")])
     _write_performance_workbook(
-        bundle_path.parent / "summit_arc_track_record.xlsx",
-        [("2025-01-10", 0.015), ("2025-02-12", -0.008), ("2025-03-18", 0.022)],
+        bundle_path.parent / workbook_name, rows, include_frequency=include_quarters
     )
     output_dir = tmp_path / "output"
     assert main([str(bundle_path), "--out", str(output_dir)]) == 0
@@ -2491,6 +2504,11 @@ def test_ingest_distinct_reporting_months_normalize_to_expected_performance(
         {"as_of": "2025-02-28", "value": -0.008},
         {"as_of": "2025-03-31", "value": 0.022},
     ]
+    if include_quarters:
+        assert performance["quarterly"] == [
+            {"as_of": "2025-03-31", "value": 0.01, "source_file_name": workbook_name},
+            {"as_of": "2025-06-30", "value": 0.02, "source_file_name": workbook_name},
+        ]
     assert performance["metrics"] is not None
     assert performance["metrics"]["observation_count"] == 3
     assert isinstance(run["final_score"], float)
