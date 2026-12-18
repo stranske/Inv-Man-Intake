@@ -10,6 +10,8 @@ const PRODUCTION_PACKET_MODULES = [
   "extraction/doc_type.py",
   "extraction/service.py",
   "extraction/providers/base.py",
+  "extraction/providers/pdf_primary.py",
+  "extraction/providers/pptx_primary.py",
   "intake/standard_elements.py",
   "performance/contracts.py",
   "performance/conflict_resolver.py",

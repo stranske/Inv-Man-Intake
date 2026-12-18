@@ -2860,11 +2860,12 @@ def _break_member_crc(path: Path, member: str) -> None:
 
 
 def test_production_bad_crc_presentation_part_leaves_comparison_unavailable(
-    tmp_path: Path,
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """#1091: an unreadable deck manifest makes the optional comparison unavailable, not fatal."""
+    """#1091 + #1179: bad-CRC presentation manifest fails deck extraction cleanly without BadZipFile."""
     import zipfile
 
+    from inv_man_intake.extraction.service import read_pptx_monthly_return_rows
     from inv_man_intake.workflow_validation import load_validation_queue
 
     bundle_path = _write_external_layout_bundle(tmp_path / "bundle")
@@ -2872,9 +2873,8 @@ def test_production_bad_crc_presentation_part_leaves_comparison_unavailable(
     primary_entry = next(
         entry for entry in payload["files"] if entry["role"] != "performance_track_record"
     )
-    (bundle_path.parent / primary_entry["file_name"]).unlink()
-    primary_entry["file_name"] = "submitted-deck.pptx"
-    deck_path = bundle_path.parent / primary_entry["file_name"]
+    deck_name = "submitted-deck.pptx"
+    deck_path = bundle_path.parent / deck_name
     # 2-of-20 conflicting rows would escalate if the comparison could read the deck.
     _write_pptx_with_slide_lines(
         _FIXTURE_EXTRACTION / "harborline_strategy_review.pptx",
@@ -2883,7 +2883,6 @@ def test_production_bad_crc_presentation_part_leaves_comparison_unavailable(
         layout="run",
     )
     _break_member_crc(deck_path, "ppt/presentation.xml")
-    bundle_path.write_text(json.dumps(payload))
     workbook_name = "summit_arc_track_record.xlsx"
     _write_performance_workbook(
         bundle_path.parent / workbook_name,
@@ -2896,12 +2895,34 @@ def test_production_bad_crc_presentation_part_leaves_comparison_unavailable(
             archive.read(name) for name in archive.namelist() if name.startswith("ppt/slides/slide")
         )
 
+    assert read_pptx_monthly_return_rows("doc_bad_crc", deck_path.read_bytes()) is None
+
+    # Sole-primary bad-CRC deck routes cleanly to incomplete-extraction (no unhandled BadZipFile).
+    sole_bundle_payload = {
+        **payload,
+        "files": [
+            {**primary_entry, "file_name": deck_name},
+            next(
+                entry for entry in payload["files"] if entry["role"] == "performance_track_record"
+            ),
+        ],
+    }
+    sole_bundle_path = bundle_path.parent / "sole_bad_crc_bundle.json"
+    sole_bundle_path.write_text(json.dumps(sole_bundle_payload))
+    assert main([str(sole_bundle_path), "--out", str(tmp_path / "sole-out")]) == 1
+    assert "incomplete-extraction" in capsys.readouterr().err
+
+    # Alongside a valid primary PDF, ingest exits 0, queues incomplete-extraction for the corrupt
+    # deck, keeps workbook returns intact, and never raises BadZipFile or performance_conflict.
+    payload["files"].append(
+        {"file_name": deck_name, "role": "investment_deck", "source_ref": "email:corrupt-deck"}
+    )
+    bundle_path.write_text(json.dumps(payload))
+
     output = tmp_path / "out"
     assert main([str(bundle_path), "--out", str(output)]) == 0
 
     run = json.loads((output / "run.json").read_text())
-    fields = {field["key"]: field for field in run["fields"]}
-    assert fields["strategy.asset_class"]["value"] == "credit"
     performance = run["performance"]
     assert [point["value"] for point in performance["monthly"]] == _CONFLICT_WORKBOOK_VALUES
     assert [point["as_of"] for point in performance["monthly"]] == _CONFLICT_WORKBOOK_DATES
@@ -2910,11 +2931,14 @@ def test_production_bad_crc_presentation_part_leaves_comparison_unavailable(
     assert comparison["status"] == "unavailable"
     assert comparison["reason"] == "unsupported_document_format"
     assert comparison["workbook_source"]["file_name"] == workbook_name
-    assert comparison["document_source"]["file_name"] == primary_entry["file_name"]
     assert comparison["overlap_count"] == comparison["conflict_count"] == 0
     assert comparison["escalate"] is False and comparison["audit"] == []
+    dispositions = {row["file_name"]: row["disposition"] for row in run["documents"]}
+    assert dispositions[deck_name]["status"] == "review_required"
+    assert dispositions[deck_name]["reason"] == "incomplete-extraction"
     queue = load_validation_queue(output / "validation-queue.json")
     assert "performance_conflict" not in {item.escalation_reason for item in queue}
+    assert "incomplete-extraction" in {item.escalation_reason for item in queue}
 
 
 # --- #1125: every supported primary is processed; every document gets a disposition ---
@@ -3438,3 +3462,290 @@ def test_ingest_durable_options_must_be_given_together(
     assert excinfo.value.code != 0
     assert missing in capsys.readouterr().err
     assert not (tmp_path / "out").exists()
+
+
+def _png_with_description(description: str) -> bytes:
+    def chunk(kind: bytes, payload: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(payload))
+            + kind
+            + payload
+            + struct.pack(">I", zlib.crc32(kind + payload))
+        )
+
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", 32, 32, 8, 2, 0, 0, 0))
+        + chunk(b"tEXt", b"Description\x00" + description.encode("latin-1"))
+        + chunk(b"IDAT", zlib.compress(bytes(32 * (1 + 32 * 3))))
+        + chunk(b"IEND", b"")
+    )
+
+
+def test_ingest_pptx_reordered_presentation_aligns_field_image_and_return_citations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1179: headless ingest uses one presentation-order traversal for fields, images, and returns."""
+    from inv_man_intake.extraction.providers.pptx_primary import PptxPrimaryExtractionProvider
+
+    bundle = json.loads(
+        Path("tests/fixtures/intake/pptx_primary_mixed_bundle.json").read_text(encoding="utf-8")
+    )
+    deck_name = "harborline_strategy_review.pptx"
+    workbook_name = "harborline_performance_snapshot.xlsx"
+    bundle["files"] = [
+        entry for entry in bundle["files"] if entry["file_name"] in {deck_name, workbook_name}
+    ]
+    bundle_dir = tmp_path / "bundle"
+    bundle_dir.mkdir()
+    bundle_path = bundle_dir / "bundle.json"
+    bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
+    _write_performance_workbook(bundle_dir / workbook_name, list(_SCORE_ROWS))
+
+    slide_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide"
+    image_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
+    presentation = (
+        '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<p:sldIdLst><p:sldId id="256" r:id="rId7"/><p:sldId id="257" r:id="rId2"/>'
+        "</p:sldIdLst></p:presentation>"
+    )
+    presentation_rels = (
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        f'<Relationship Id="rId2" Type="{slide_type}" Target="slides/slide2.xml"/>'
+        f'<Relationship Id="rId7" Type="{slide_type}" Target="/ppt/slides/slide7.xml"/>'
+        "</Relationships>"
+    )
+
+    def slide_xml(*lines: str) -> str:
+        paragraphs = "".join(f"<a:p><a:r><a:t>{line}</a:t></a:r></a:p>" for line in lines)
+        return (
+            '<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+            'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+            f"<p:cSld><p:spTree><p:sp><p:txBody>{paragraphs}</p:txBody></p:sp></p:spTree></p:cSld>"
+            "</p:sld>"
+        )
+
+    def image_rels(rel_id: str, target: str) -> str:
+        return (
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            f'<Relationship Id="{rel_id}" Type="{image_type}" Target="{target}"/>'
+            "</Relationships>"
+        )
+
+    with ZipFile(bundle_dir / deck_name, "w") as archive:
+        archive.writestr("ppt/presentation.xml", presentation)
+        archive.writestr("ppt/_rels/presentation.xml.rels", presentation_rels)
+        # Unreferenced slide1 sorts first by filename and must not leak fields, returns, or images.
+        archive.writestr(
+            "ppt/slides/slide1.xml",
+            slide_xml(
+                "Strategy asset class: orphan-class",
+                "Key person risk: orphan-risk",
+                "MONTHLY_RETURN as_of=2024-03-31 value=0.99 frequency=monthly",
+            ),
+        )
+        archive.writestr(
+            "ppt/slides/_rels/slide1.xml.rels",
+            image_rels("rIdOrphan", "../media/orphan.png"),
+        )
+        # Displayed slide 2 (lower filename index than slide7).
+        archive.writestr(
+            "ppt/slides/slide2.xml",
+            slide_xml(
+                "Strategy asset class: equity",
+                "AUM: $750M",
+                "Key person risk: founder-dependent",
+                "MONTHLY_RETURN as_of=2024-02-29 value=-0.07 frequency=monthly",
+            ),
+        )
+        archive.writestr(
+            "ppt/slides/_rels/slide2.xml.rels",
+            image_rels("rIdBoiler", "../media/image2.png"),
+        )
+        # Displayed slide 1 (higher filename index than slide2).
+        archive.writestr(
+            "ppt/slides/slide7.xml",
+            slide_xml(
+                "Strategy asset class: credit",
+                "Management fee: 1.25%",
+                "Net return 1y: 8.40%",
+                "MONTHLY_RETURN as_of=2024-01-31 value=0.12 frequency=monthly",
+            ),
+        )
+        archive.writestr(
+            "ppt/slides/_rels/slide7.xml.rels",
+            image_rels("rIdChart", "../media/image7.png"),
+        )
+        image7_png = _png_with_description(
+            "Q2 2026 performance chart: portfolio return 9.1%, benchmark and risk table."
+        )
+        image2_png = _png_with_description(
+            "Confidential. For professional investors. Terms of use. All rights reserved."
+        )
+        archive.writestr(
+            "ppt/media/orphan.png",
+            _png_with_description("Q1 2026 orphan performance chart: return 99%, benchmark."),
+        )
+        archive.writestr("ppt/media/image7.png", image7_png)
+        archive.writestr("ppt/media/image2.png", image2_png)
+
+    traversal_calls = 0
+    real_ordered_slides = PptxPrimaryExtractionProvider.ordered_slides
+
+    def counting_ordered_slides(content: bytes):
+        nonlocal traversal_calls
+        traversal_calls += 1
+        return real_ordered_slides(content)
+
+    monkeypatch.setattr(PptxPrimaryExtractionProvider, "ordered_slides", counting_ordered_slides)
+
+    output_dir = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output_dir)]) == 0
+    assert traversal_calls == 1
+
+    run = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
+    fields = {field["key"]: field for field in run["fields"]}
+    assert {key: (fields[key]["value"], fields[key]["source_page"]) for key in _KEY_FIELDS} == {
+        "strategy.asset_class": ("credit", 1),
+        "terms.management_fee": ("1.25%", 1),
+        "performance.net_return_1y": ("8.40%", 1),
+        "operations.aum": ("$750M", 2),
+        "team.key_person_risk": ("founder-dependent", 2),
+    }
+
+    evidence = run["provenance"]["evidence"]
+    for key in _KEY_FIELDS:
+        expected_slide = fields[key]["source_page"]
+        assert fields[key]["location"]["source_page"] == expected_slide
+        assert evidence[key]["source_page"] == expected_slide
+        assert evidence[key]["location"]["source_page"] == expected_slide
+
+    evidence_objects = [
+        json.loads(path.read_text(encoding="utf-8")) for path in output_dir.glob("evidence-*.json")
+    ]
+    assert evidence_objects
+    assert all("orphan" not in json.dumps(item) for item in evidence_objects)
+
+    visuals = run["visual_artifacts"]
+    assert visuals == json.loads((output_dir / "visual-artifacts.json").read_text(encoding="utf-8"))
+    assert visuals["count"] == 2
+    assert [
+        (row["label"], row["source_slide"], row["source_ref"], row["sha256"])
+        for row in visuals["artifacts"]
+    ] == [
+        ("informative", 1, "rIdChart", hashlib.sha256(image7_png).hexdigest()),
+        ("boilerplate", 2, "rIdBoiler", hashlib.sha256(image2_png).hexdigest()),
+    ]
+
+    comparison = run["performance"]["comparison"]
+    assert comparison["status"] == "comparable"
+    assert comparison["document_row_count"] == 2
+    assert comparison["conflict_count"] == 0
+    assert comparison["escalate"] is False
+    audit_pages = {
+        entry["workbook_as_of"]: entry["document_evidence"]["source_page"]
+        for entry in comparison["audit"]
+        if entry["document_evidence"] is not None
+    }
+    assert audit_pages == {"2024-01-31": 1, "2024-02-29": 2}
+
+
+def _set_member_compression_method(path: Path, member: str, method: int) -> None:
+    """Patch one ZIP member's local and central-directory compression method."""
+    import io
+    import zipfile
+
+    content = path.read_bytes()
+    raw = bytearray(content)
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        info = archive.getinfo(member)
+    method_bytes = method.to_bytes(2, "little")
+    raw[info.header_offset + 8 : info.header_offset + 10] = method_bytes
+    member_bytes = member.encode("utf-8")
+    search_from = 0
+    while True:
+        cd_pos = raw.find(b"PK\x01\x02", search_from)
+        assert cd_pos != -1, f"central directory entry not found for {member}"
+        name_len = int.from_bytes(raw[cd_pos + 28 : cd_pos + 30], "little")
+        extra_len = int.from_bytes(raw[cd_pos + 30 : cd_pos + 32], "little")
+        comment_len = int.from_bytes(raw[cd_pos + 32 : cd_pos + 34], "little")
+        local_offset = int.from_bytes(raw[cd_pos + 42 : cd_pos + 46], "little")
+        entry_name = bytes(raw[cd_pos + 46 : cd_pos + 46 + name_len])
+        if local_offset == info.header_offset and entry_name == member_bytes:
+            raw[cd_pos + 10 : cd_pos + 12] = method_bytes
+            path.write_bytes(bytes(raw))
+            return
+        search_from = cd_pos + 46 + name_len + extra_len + comment_len
+
+
+def test_production_pptx_unsupported_zip_compression_routes_to_review_alongside_valid_primary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unsupported ZIP compression on a PPTX slide routes only that deck to review."""
+    import shutil
+    import zipfile
+
+    from inv_man_intake.extraction.providers.pptx_primary import PptxPrimaryExtractionProvider
+    from inv_man_intake.workflow_validation import load_validation_queue
+
+    bundle = json.loads(
+        Path("tests/fixtures/intake/pptx_primary_mixed_bundle.json").read_text(encoding="utf-8")
+    )
+    valid_deck_name = "harborline_strategy_review.pptx"
+    broken_deck_name = "a_unsupported_compression.pptx"
+    workbook_name = "harborline_performance_snapshot.xlsx"
+    bundle["files"] = [
+        {
+            "file_name": broken_deck_name,
+            "role": "investment_deck",
+            "source_ref": "email:unsupported-zip-deck",
+        },
+        *[
+            entry
+            for entry in bundle["files"]
+            if entry["file_name"] in {valid_deck_name, workbook_name}
+        ],
+    ]
+    bundle_dir = tmp_path / "bundle"
+    bundle_dir.mkdir()
+    bundle_path = bundle_dir / "bundle.json"
+    bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
+
+    shutil.copy2(_FIXTURE_EXTRACTION / valid_deck_name, bundle_dir / valid_deck_name)
+    shutil.copy2(_FIXTURE_EXTRACTION / valid_deck_name, bundle_dir / broken_deck_name)
+    _set_member_compression_method(bundle_dir / broken_deck_name, "ppt/slides/slide1.xml", method=9)
+    _write_performance_workbook(bundle_dir / workbook_name, list(_SCORE_ROWS))
+
+    with (
+        zipfile.ZipFile(bundle_dir / broken_deck_name) as archive,
+        pytest.raises(NotImplementedError),
+    ):
+        archive.read("ppt/slides/slide1.xml")
+
+    valid_bytes = (bundle_dir / valid_deck_name).read_bytes()
+    valid_traversal_calls = 0
+    real_ordered_slides = PptxPrimaryExtractionProvider.ordered_slides
+
+    def counting_ordered_slides(content: bytes):
+        nonlocal valid_traversal_calls
+        if content == valid_bytes:
+            valid_traversal_calls += 1
+        return real_ordered_slides(content)
+
+    monkeypatch.setattr(PptxPrimaryExtractionProvider, "ordered_slides", counting_ordered_slides)
+
+    output_dir = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output_dir)]) == 0
+    assert valid_traversal_calls == 1
+
+    run = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
+    dispositions = {row["file_name"]: row["disposition"] for row in run["documents"]}
+    assert dispositions[broken_deck_name]["status"] == "review_required"
+    assert dispositions[broken_deck_name]["reason"] == "incomplete-extraction"
+    assert dispositions[valid_deck_name]["status"] == "analysed"
+
+    fields = {field["key"]: field for field in run["fields"]}
+    assert fields["strategy.asset_class"]["value"] == "credit"
+    queue = load_validation_queue(output_dir / "validation-queue.json")
+    assert "incomplete-extraction" in {item.escalation_reason for item in queue}

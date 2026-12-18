@@ -15,7 +15,10 @@ from inv_man_intake.extraction.providers.base import (
 )
 from inv_man_intake.extraction.providers.pdf_primary import UnsupportedDocumentFormatError
 from inv_man_intake.extraction.providers.pptx_primary import PptxPrimaryExtractionProvider
-from inv_man_intake.extraction.service import read_pptx_monthly_return_rows
+from inv_man_intake.extraction.service import (
+    read_pptx_monthly_return_rows,
+    read_pptx_ordered_slides,
+)
 
 _FIXTURE_ROOT = Path("tests/fixtures/extraction")
 
@@ -252,3 +255,170 @@ def test_pptx_monthly_return_rows_reject_unresolvable_slide_order(
         PptxPrimaryExtractionProvider().monthly_return_rows("doc_bad_order", content)
 
     assert read_pptx_monthly_return_rows("doc_bad_order", content) is None
+
+
+def test_pptx_extract_follows_presentation_order_and_excludes_unreferenced_slides() -> None:
+    provider = PptxPrimaryExtractionProvider()
+    slide_template = (
+        '<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+        "<p:cSld><p:spTree><p:sp><p:txBody>{paragraphs}</p:txBody></p:sp></p:spTree></p:cSld>"
+        "</p:sld>"
+    )
+
+    def slide_xml(*lines: str) -> str:
+        paragraphs = "".join(f"<a:p><a:r><a:t>{line}</a:t></a:r></a:p>" for line in lines)
+        return slide_template.format(paragraphs=paragraphs)
+
+    presentation = (
+        '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<p:sldIdLst><p:sldId id="256" r:id="rId7"/><p:sldId id="257" r:id="rId2"/>'
+        "</p:sldIdLst></p:presentation>"
+    )
+    slide_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide"
+    rels = (
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        f'<Relationship Id="rId2" Type="{slide_type}" Target="slides/slide2.xml"/>'
+        f'<Relationship Id="rId7" Type="{slide_type}" Target="/ppt/slides/slide7.xml"/>'
+        "</Relationships>"
+    )
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("ppt/presentation.xml", presentation)
+        archive.writestr("ppt/_rels/presentation.xml.rels", rels)
+        # Unreferenced slide1 sorts first by filename and must produce no facts or rows.
+        archive.writestr(
+            "ppt/slides/slide1.xml",
+            slide_xml(
+                "Strategy asset class: orphan-class",
+                "Key person risk: orphan-risk",
+                "MONTHLY_RETURN as_of=2024-03-31 value=0.99 frequency=monthly",
+            ),
+        )
+        # Displayed slide 2 (lower filename index than slide7).
+        archive.writestr(
+            "ppt/slides/slide2.xml",
+            slide_xml(
+                "Strategy asset class: equity",
+                "AUM: $750M",
+                "MONTHLY_RETURN as_of=2024-02-29 value=0.02 frequency=monthly",
+            ),
+        )
+        # Displayed slide 1 (higher filename index than slide2).
+        archive.writestr(
+            "ppt/slides/slide7.xml",
+            slide_xml(
+                "Strategy asset class: credit",
+                "Management fee: 1.25%",
+                "MONTHLY_RETURN as_of=2024-01-31 value=0.01 frequency=monthly",
+            ),
+        )
+    content = buffer.getvalue()
+
+    ordered = provider.ordered_slides(content)
+    assert [(slide.position, slide.part_path, slide.rels_path) for slide in ordered] == [
+        (1, "ppt/slides/slide7.xml", "ppt/slides/_rels/slide7.xml.rels"),
+        (2, "ppt/slides/slide2.xml", "ppt/slides/_rels/slide2.xml.rels"),
+    ]
+
+    extracted = provider.extract("doc_reordered", content)
+    fields = {field.key: field for field in extracted.fields}
+    assert set(fields) == {"strategy.asset_class", "terms.management_fee", "operations.aum"}
+    assert fields["strategy.asset_class"].value == "credit"
+    assert fields["strategy.asset_class"].source_page == 1
+    assert fields["strategy.asset_class"].location is not None
+    assert fields["strategy.asset_class"].location.source_page == 1
+    assert fields["terms.management_fee"].value == "1.25%"
+    assert fields["terms.management_fee"].source_page == 1
+    assert fields["operations.aum"].value == "$750M"
+    assert fields["operations.aum"].source_page == 2
+    assert provider.extract_from_slides("doc_reordered", ordered) == extracted
+
+    returns = provider.monthly_return_rows("doc_reordered", content)
+    assert [(row.as_of, row.source_page) for row in returns.rows] == [
+        ("2024-01-31", 1),
+        ("2024-02-29", 2),
+    ]
+    assert provider.monthly_return_rows_from_slides("doc_reordered", ordered) == returns
+
+
+def test_pptx_empty_authoritative_slide_list_excludes_unreferenced_slides() -> None:
+    provider = PptxPrimaryExtractionProvider()
+    presentation = (
+        '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+        "<p:sldIdLst/></p:presentation>"
+    )
+    rels = '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>'
+    slide = (
+        '<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+        "<p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>"
+        "Strategy asset class: orphan"
+        "</a:t></a:r></a:p><a:p><a:r><a:t>"
+        "MONTHLY_RETURN as_of=2024-01-31 value=0.01 frequency=monthly"
+        "</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+    )
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("ppt/presentation.xml", presentation)
+        archive.writestr("ppt/_rels/presentation.xml.rels", rels)
+        archive.writestr("ppt/slides/slide1.xml", slide)
+    content = buffer.getvalue()
+
+    assert provider.ordered_slides(content) == ()
+    assert provider.extract("doc_empty", content).fields == ()
+    assert provider.monthly_return_rows("doc_empty", content).rows == ()
+
+
+@pytest.mark.parametrize(
+    "member",
+    ["ppt/presentation.xml", _RELS_PART, "ppt/slides/slide1.xml"],
+)
+def test_pptx_extract_rejects_bad_crc_member(member: str) -> None:
+    content = _ordered_deck(corrupt_member=member)
+
+    with pytest.raises(UnsupportedDocumentFormatError, match="only supports PPTX bytes") as excinfo:
+        PptxPrimaryExtractionProvider().extract("doc_bad_crc", content)
+
+    assert isinstance(excinfo.value.__cause__, zipfile.BadZipFile)
+
+
+def _set_zip_member_compression_method(content: bytes, member: str, method: int) -> bytes:
+    """Patch one ZIP member's local and central-directory compression method."""
+    raw = bytearray(content)
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        info = archive.getinfo(member)
+    method_bytes = method.to_bytes(2, "little")
+    raw[info.header_offset + 8 : info.header_offset + 10] = method_bytes
+    member_bytes = member.encode("utf-8")
+    search_from = 0
+    while True:
+        cd_pos = raw.find(b"PK\x01\x02", search_from)
+        assert cd_pos != -1, f"central directory entry not found for {member}"
+        name_len = int.from_bytes(raw[cd_pos + 28 : cd_pos + 30], "little")
+        extra_len = int.from_bytes(raw[cd_pos + 30 : cd_pos + 32], "little")
+        comment_len = int.from_bytes(raw[cd_pos + 32 : cd_pos + 34], "little")
+        local_offset = int.from_bytes(raw[cd_pos + 42 : cd_pos + 46], "little")
+        entry_name = bytes(raw[cd_pos + 46 : cd_pos + 46 + name_len])
+        if local_offset == info.header_offset and entry_name == member_bytes:
+            raw[cd_pos + 10 : cd_pos + 12] = method_bytes
+            return bytes(raw)
+        search_from = cd_pos + 46 + name_len + extra_len + comment_len
+
+
+@pytest.mark.parametrize(
+    "member",
+    ["ppt/presentation.xml", _RELS_PART, "ppt/slides/slide1.xml"],
+)
+def test_pptx_rejects_unsupported_zip_compression_member(member: str) -> None:
+    content = _set_zip_member_compression_method(_ordered_deck(), member, method=9)
+    with zipfile.ZipFile(io.BytesIO(content)) as archive, pytest.raises(NotImplementedError):
+        archive.read(member)
+
+    with pytest.raises(UnsupportedDocumentFormatError, match="only supports PPTX bytes") as excinfo:
+        PptxPrimaryExtractionProvider().extract("doc_unsupported_zip", content)
+
+    assert isinstance(excinfo.value.__cause__, NotImplementedError)
+    assert read_pptx_ordered_slides(content) is None
+    assert read_pptx_monthly_return_rows("doc_unsupported_zip", content) is None
