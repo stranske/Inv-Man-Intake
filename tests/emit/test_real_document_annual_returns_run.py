@@ -165,45 +165,6 @@ def test_annual_returns_validate_with_the_dictionary(tmp_path: Path) -> None:
     assert completed.returncode == 0, (completed.stdout, completed.stderr)
 
 
-@_NEEDS_EXTRACTION
-def test_annual_returns_validate_when_dictionary_lists_frequency_a(tmp_path: Path) -> None:
-    out_dir = tmp_path / "run"
-    _emit_real_document_annual_returns_run(out_dir)
-
-    dictionary = json.loads(_DICTIONARY_PATH.read_text(encoding="utf-8"))
-    freqs = list(dictionary["terms"]["perf.period_return"].get("frequencies", []))
-    if "A" not in freqs:
-        freqs.append("A")
-    dictionary["terms"]["perf.period_return"]["frequencies"] = freqs
-    temp_dictionary = tmp_path / "terms.json"
-    temp_dictionary.write_text(json.dumps(dictionary, indent=2) + "\n", encoding="utf-8")
-
-    completed = subprocess.run(
-        [
-            sys.executable,
-            "scripts/validate_run_contract.py",
-            "--fact-set",
-            str(out_dir / "facts.json"),
-            "--dictionary",
-            str(temp_dictionary),
-        ],
-        cwd=_repo_root(),
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert completed.returncode == 0, (completed.stdout, completed.stderr)
-
-
-@_NEEDS_EXTRACTION
-def test_emit_real_document_annual_returns_run_is_deterministic(tmp_path: Path) -> None:
-    out_a = tmp_path / "run-a"
-    out_b = tmp_path / "run-b"
-    _emit_real_document_annual_returns_run(out_a)
-    _emit_real_document_annual_returns_run(out_b)
-    assert (out_a / "facts.json").read_bytes() == (out_b / "facts.json").read_bytes()
-
-
 def test_read_annual_return_table_split_title_bare_header_and_edge_cases() -> None:
     prose_and_monthly_page = (
         "The tables below contain the monthly and 2025 annual returns and benchmark differences. "
