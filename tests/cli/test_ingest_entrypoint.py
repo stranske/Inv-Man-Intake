@@ -3474,6 +3474,194 @@ def test_ingest_durable_registry_accumulates_document_versions(tmp_path: Path) -
     assert versions[0].file_hash != versions[1].file_hash
 
 
+def test_ingest_durable_registry_rejects_same_firm_fund_id_collision(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#1193: same-firm occupied fallback fund_id fails closed without mutating durable state."""
+    import sqlite3
+
+    from inv_man_intake import run as run_module
+    from inv_man_intake.data.repository import CoreRepository
+    from inv_man_intake.emit import identity_refs as identity_refs_module
+    from inv_man_intake.storage.document_store import FilesystemDocumentStore
+
+    def _write_delivery(
+        *,
+        name: str,
+        package_id: str,
+        fund_name: str,
+        fund_id: str | None = None,
+        received_at: str = "2026-03-04T08:20:00Z",
+        version_date: str = "2026-03-04",
+        pdf_replacements: tuple[tuple[bytes, bytes], ...] = (),
+    ) -> Path:
+        bundle_path = _write_score_bundle(tmp_path, name=name, pdf_replacements=pdf_replacements)
+        payload = json.loads(bundle_path.read_text(encoding="utf-8"))
+        payload["package_id"] = package_id
+        payload["metadata"]["fund_name"] = fund_name
+        if fund_id is None:
+            payload["metadata"].pop("fund_id", None)
+        else:
+            payload["metadata"]["fund_id"] = fund_id
+        payload["metadata"]["received_at"] = received_at
+        payload["metadata"]["version_date"] = version_date
+        bundle_path.write_text(json.dumps(payload), encoding="utf-8")
+        return bundle_path
+
+    durable_args = _durable_args(tmp_path)
+    registry_db = tmp_path / "registry" / "reg.sqlite"
+    store_root = tmp_path / "document-store"
+
+    income_bundle = _write_delivery(
+        name="income",
+        package_id="pkg_durable_income_001",
+        fund_name="Income",
+        fund_id="fund_global_opportunities",
+    )
+    income_out = tmp_path / "out-income"
+    assert main([str(income_bundle), "--out", str(income_out), *durable_args]) == 0
+    capsys.readouterr()
+
+    income_meta = json.loads((income_out / "metadata.json").read_text(encoding="utf-8"))
+    income_run = json.loads((income_out / "run.json").read_text(encoding="utf-8"))
+    assert income_meta["fund_id"] == "fund_global_opportunities"
+    assert "fund:global_opportunities" in income_run["identity_refs"]
+
+    connection = sqlite3.connect(registry_db)
+    try:
+        repository = CoreRepository(connection)
+        original_fund = repository.get_fund("fund_global_opportunities")
+        assert original_fund is not None
+        assert original_fund.fund_name == "Income"
+        original_rows = repository.count_core_rows()
+        assert original_rows == (1, 1, 2)
+        original_dump = tuple(connection.iterdump())
+        original_docs = repository.list_document_versions(
+            "fund_global_opportunities", "summit_arc_investment_update.pdf"
+        )
+        assert len(original_docs) == 1
+        pdf_doc_key = f"fund_global_opportunities/{original_docs[0].document_id}"
+    finally:
+        connection.close()
+
+    original_store_files = {
+        path.relative_to(store_root): path.read_bytes()
+        for path in store_root.rglob("*")
+        if path.is_file()
+    }
+    original_store_versions = FilesystemDocumentStore(store_root).list_versions(pdf_doc_key)
+    assert len(original_store_versions) == 1
+
+    # Second delivery: same firm, different vehicle whose fallback ID collides.
+    colliding_bundle = _write_delivery(
+        name="global-collision",
+        package_id="pkg_durable_global_collision",
+        fund_name="Global Opportunities",
+        fund_id=None,
+        received_at="2026-03-10T09:00:00Z",
+        version_date="2026-03-10",
+        pdf_replacements=((b"credit", b"quant"),),
+    )
+    minted_refs: list[tuple[str, str]] = []
+    real_entity_identity_refs = identity_refs_module.entity_identity_refs
+
+    def _recording_entity_identity_refs(firm_id: str, fund_id: str) -> tuple[str, str]:
+        minted_refs.append((firm_id, fund_id))
+        return real_entity_identity_refs(firm_id, fund_id)
+
+    monkeypatch.setattr(
+        identity_refs_module, "entity_identity_refs", _recording_entity_identity_refs
+    )
+    monkeypatch.setattr(run_module, "entity_identity_refs", _recording_entity_identity_refs)
+
+    collision_out = tmp_path / "out-collision"
+    assert main([str(colliding_bundle), "--out", str(collision_out), *durable_args]) == 1
+    assert "identity_resolution_error" in capsys.readouterr().err
+    assert minted_refs == []
+    assert not (collision_out / "run.json").exists()
+
+    # Reopen the SQLite registry and filesystem store to confirm zero mutation.
+    reopened_connection = sqlite3.connect(registry_db)
+    try:
+        reopened_repository = CoreRepository(reopened_connection)
+        assert reopened_repository.count_core_rows() == original_rows
+        assert reopened_repository.get_fund("fund_global_opportunities") == original_fund
+        assert tuple(reopened_connection.iterdump()) == original_dump
+    finally:
+        reopened_connection.close()
+
+    reopened_store = FilesystemDocumentStore(store_root)
+    assert reopened_store.list_versions(pdf_doc_key) == original_store_versions
+    assert {
+        path.relative_to(store_root): path.read_bytes()
+        for path in store_root.rglob("*")
+        if path.is_file()
+    } == original_store_files
+
+    monkeypatch.undo()
+
+    # Third delivery: genuine name variant resolves to the original fund.
+    alias_bundle = _write_delivery(
+        name="income-alias",
+        package_id="pkg_durable_income_alias",
+        fund_name="Income LP",
+        fund_id=None,
+        received_at="2026-04-06T09:00:00Z",
+        version_date="2026-04-06",
+        pdf_replacements=((b"credit", b"quant"),),
+    )
+    alias_out = tmp_path / "out-alias"
+    assert main([str(alias_bundle), "--out", str(alias_out), *durable_args]) == 0
+    alias_meta = json.loads((alias_out / "metadata.json").read_text(encoding="utf-8"))
+    assert alias_meta["fund_id"] == "fund_global_opportunities"
+
+    alias_connection = sqlite3.connect(registry_db)
+    try:
+        alias_repository = CoreRepository(alias_connection)
+        assert alias_repository.count_core_rows() == (1, 1, 4)
+        aliased_fund = alias_repository.get_fund("fund_global_opportunities")
+        assert aliased_fund is not None
+        assert aliased_fund.fund_name == "Income"
+        aliases = json.loads(aliased_fund.aliases_json or "[]")
+        assert {"name": "Income", "normalized": "income"} in aliases
+        assert {"name": "Income LP", "normalized": "income"} in aliases
+        pdf_versions = alias_repository.list_document_versions(
+            "fund_global_opportunities", "summit_arc_investment_update.pdf"
+        )
+        assert [version.version_date for version in pdf_versions] == ["2026-03-04", "2026-04-06"]
+    finally:
+        alias_connection.close()
+
+    # Fourth delivery: explicit distinct fund ID registers a separate vehicle.
+    distinct_bundle = _write_delivery(
+        name="global-distinct",
+        package_id="pkg_durable_global_distinct",
+        fund_name="Global Opportunities",
+        fund_id="fund_global_opportunities_distinct",
+        received_at="2026-05-05T09:00:00Z",
+        version_date="2026-05-05",
+    )
+    distinct_out = tmp_path / "out-distinct"
+    assert main([str(distinct_bundle), "--out", str(distinct_out), *durable_args]) == 0
+    distinct_meta = json.loads((distinct_out / "metadata.json").read_text(encoding="utf-8"))
+    distinct_run = json.loads((distinct_out / "run.json").read_text(encoding="utf-8"))
+    assert distinct_meta["fund_id"] == "fund_global_opportunities_distinct"
+    assert "fund:global_opportunities_distinct" in distinct_run["identity_refs"]
+
+    final_connection = sqlite3.connect(registry_db)
+    try:
+        final_repository = CoreRepository(final_connection)
+        assert final_repository.count_core_rows() == (1, 2, 6)
+        distinct_fund = final_repository.get_fund("fund_global_opportunities_distinct")
+        assert distinct_fund is not None
+        assert distinct_fund.fund_name == "Global Opportunities"
+        assert final_repository.get_fund("fund_global_opportunities") == aliased_fund
+    finally:
+        final_connection.close()
+
+
 def test_ingest_durable_registry_writes_field_provenance(tmp_path: Path) -> None:
     """#1127: every run.json field is persisted and corrections append without overwriting."""
     import sqlite3
