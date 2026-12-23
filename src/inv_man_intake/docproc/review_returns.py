@@ -29,6 +29,10 @@ _TITLE_RE = re.compile(
     r"\b(" + "|".join(_MONTH_NAMES) + r")\s+(\d{4})\s+Returns\s+and\s+Benchmark\s+Differences\b",
     re.IGNORECASE,
 )
+_ANNUAL_TITLE_RE = re.compile(
+    r"\b(\d{4})\s+Annu\s*al\s+Returns\s+and\s+Benchmark\s+Differences\b",
+    re.IGNORECASE,
+)
 _ANY_TABLE_TITLE_RE = re.compile(
     r"\bReturns\s+and\s+Benchmark\s+Differences\b",
     re.IGNORECASE,
@@ -168,6 +172,82 @@ def read_monthly_return_table(
     return None
 
 
+def read_annual_return_table(
+    page_texts: Sequence[str],
+    *,
+    row_label: str,
+    column_label: str,
+) -> MonthlyReturnObservation | None:
+    """Read one calendar-year return cell from ``<Year> Annual Returns and Benchmark Differences``.
+
+    Returns the zero-based page index, the ISO ``YYYY-12-31`` period end for
+    the title's year, the printed percent value as a float, the return basis
+    derived from ``row_label`` (``net`` or ``gross``), and the matched row text
+    as the excerpt; or ``None`` when no matching table, row, or column is found.
+    """
+    normalized_row = " ".join(row_label.split())
+    normalized_column = " ".join(column_label.split()).casefold()
+    if not normalized_row or not normalized_column:
+        return None
+
+    return_basis = _parse_return_basis(normalized_row)
+    if return_basis is None:
+        return None
+
+    row_pattern = _row_label_pattern(normalized_row)
+
+    for page_index, page_text in enumerate(page_texts):
+        if not page_text:
+            continue
+        for title_match in _ANNUAL_TITLE_RE.finditer(page_text):
+            next_title = _ANY_TABLE_TITLE_RE.search(page_text, title_match.end())
+            table_end = next_title.start() if next_title is not None else len(page_text)
+            table_text = page_text[title_match.end() : table_end]
+
+            row_match = row_pattern.search(table_text)
+            if row_match is None:
+                continue
+
+            header_region = table_text[: row_match.start()]
+            columns = [
+                " ".join(match.group(1).split()).casefold()
+                for match in _COLUMN_HEADER_RE.finditer(header_region)
+            ]
+            if not columns or normalized_column not in columns:
+                continue
+            column_index = columns.index(normalized_column)
+
+            has_percent_header = _PERCENT_HEADER_RE.search(header_region) is not None
+            cell_pattern = _BARE_OR_PERCENT_CELL_RE if has_percent_header else _PERCENT_CELL_RE
+
+            values: list[float] = []
+            cursor = row_match.end()
+            for _ in range(len(columns)):
+                cell_match = cell_pattern.match(table_text, cursor)
+                if cell_match is None:
+                    break
+                raw_number = cell_match.group(1).replace("\u2212", "-")
+                values.append(float(raw_number))
+                cursor = cell_match.end()
+
+            if len(values) <= column_index:
+                continue
+
+            year = int(title_match.group(1))
+            period_end = f"{year:04d}-12-31"
+            excerpt = " ".join(table_text[row_match.start() : cursor].split())
+
+            return MonthlyReturnObservation(
+                page_index=page_index,
+                period_end=period_end,
+                as_reported_value=values[column_index],
+                return_basis=return_basis,
+                excerpt=excerpt,
+            )
+
+    return None
+
+
 def _parse_return_basis(row_label: str) -> str | None:
     lowered = row_label.casefold()
     has_net = "(net)" in lowered
@@ -190,5 +270,6 @@ def _row_label_pattern(row_label: str) -> re.Pattern[str]:
 __all__ = [
     "MonthlyReturnObservation",
     "extract_pdf_page_texts",
+    "read_annual_return_table",
     "read_monthly_return_table",
 ]

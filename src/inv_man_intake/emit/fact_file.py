@@ -31,6 +31,7 @@ PERIOD_RETURN_BASIS_OR_CURRENCY_WARNING = "facts:period_return:basis_or_currency
 _EVIDENCE_ID_PREFIX = "evidence:sha256:"
 _PERCENT_RATE_RE = re.compile(r"^(?:\d+(?:\.\d+)?|\.\d+)%$")
 _VALID_RETURN_BASES = frozenset({"net", "gross"})
+_VALID_PERIOD_FREQUENCIES = frozenset({"D", "W", "M", "Q", "A"})
 _CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 
 
@@ -144,10 +145,16 @@ def build_period_return_facts(
     entity_ref: str,
     file_hash: str | None = None,
     file_name: str | None = None,
+    frequency: str = "M",
 ) -> list[dict[str, Any]]:
-    """Build ``tracked-variable/v1`` period-return facts from resolved monthly points."""
+    """Build ``tracked-variable/v1`` period-return facts from resolved return points."""
     if not entity_ref.strip():
         raise ValueError("entity_ref must be a non-empty canonical entity reference")
+    if not isinstance(frequency, str) or frequency.strip().upper() not in _VALID_PERIOD_FREQUENCIES:
+        raise ValueError(
+            f"frequency must be one of {sorted(_VALID_PERIOD_FREQUENCIES)}, got {frequency!r}"
+        )
+    default_frequency = frequency.strip().upper()
     default_file_hash: str | None = None
     if file_hash is not None:
         if not file_hash.strip():
@@ -161,6 +168,7 @@ def build_period_return_facts(
         default_file_name = safe_default_name
 
     normalized_points: list[dict[str, Any]] = []
+    seen_frequency: str | None = None
     for point in points:
         raw_point_hash = point.get("file_hash")
         point_hash = (
@@ -184,6 +192,20 @@ def build_period_return_facts(
         if not isinstance(period_end, str) or not period_end.strip():
             return []
         clean_period_end = period_end.strip()
+
+        raw_point_frequency = point.get("frequency", default_frequency)
+        if not isinstance(raw_point_frequency, str):
+            return []
+        point_frequency = raw_point_frequency.strip().upper()
+        if point_frequency not in _VALID_PERIOD_FREQUENCIES:
+            return []
+        if seen_frequency is None:
+            seen_frequency = point_frequency
+        elif point_frequency != seen_frequency:
+            raise ValueError(
+                "period return fact set may not mix frequencies: "
+                f"{seen_frequency!r} and {point_frequency!r}"
+            )
 
         basis = point.get("return_basis")
         currency = point.get("currency")
@@ -249,6 +271,7 @@ def build_period_return_facts(
         normalized_points.append(
             {
                 "period_end": clean_period_end,
+                "frequency": point_frequency,
                 "value": canonical_value,
                 "as_reported_value": as_reported_value,
                 "as_reported_unit": as_reported_unit,
@@ -269,6 +292,7 @@ def build_period_return_facts(
     facts: list[dict[str, Any]] = []
     for point in normalized_points:
         period_end = point["period_end"]
+        point_frequency = point["frequency"]
         point_hash = point["file_hash"]
         point_name = point["file_name"]
         locator = point["locator"]
@@ -276,6 +300,7 @@ def build_period_return_facts(
             entity_ref=entity_ref,
             file_hash=point_hash,
             period_end=period_end,
+            frequency=point_frequency,
         )
         embedded_evidence = _build_embedded_evidence(
             variable_id=variable_id,
@@ -306,7 +331,7 @@ def build_period_return_facts(
                 "as_reported_value": point["as_reported_value"],
                 "as_reported_unit": point["as_reported_unit"],
                 "period_end": period_end,
-                "frequency": "M",
+                "frequency": point_frequency,
                 "return_basis": point["return_basis"],
                 "currency": point["currency"],
                 "text_basis": "native",
@@ -356,9 +381,10 @@ def _period_return_variable_id(
     entity_ref: str,
     file_hash: str,
     period_end: str,
+    frequency: str = "M",
 ) -> str:
     canonical = json.dumps(
-        [entity_ref, PERIOD_RETURN_ONTOLOGY_KEY, file_hash, period_end, "M"],
+        [entity_ref, PERIOD_RETURN_ONTOLOGY_KEY, file_hash, period_end, frequency],
         separators=(",", ":"),
         ensure_ascii=False,
     ).encode("utf-8")

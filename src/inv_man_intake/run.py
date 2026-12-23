@@ -35,6 +35,7 @@ from typing import Any, cast
 from inv_man_intake.data.models import Document
 from inv_man_intake.docproc.review_returns import (
     extract_pdf_page_texts,
+    read_annual_return_table,
     read_monthly_return_table,
 )
 from inv_man_intake.emit.evidence_objects import (
@@ -585,6 +586,28 @@ def _with_performance_report_return_facts(
     if not report_entries:
         return result
 
+    selected_frequency: str | None = None
+    parsed_entries: list[tuple[Document, dict[str, Any], str]] = []
+    for report_doc, entry in report_entries:
+        raw_frequency = entry.get("return_frequency", "M")
+        if not isinstance(raw_frequency, str):
+            raise ValueError(
+                f"unsupported return_frequency {raw_frequency!r} for {report_doc.file_name}"
+            )
+        return_frequency = raw_frequency.strip().upper()
+        if return_frequency not in {"M", "A"}:
+            raise ValueError(
+                f"unsupported return_frequency {raw_frequency!r} for {report_doc.file_name}"
+            )
+        if selected_frequency is None:
+            selected_frequency = return_frequency
+        elif return_frequency != selected_frequency:
+            raise ValueError(
+                "performance_report bundle may not mix return frequencies: "
+                f"{selected_frequency!r} and {return_frequency!r}"
+            )
+        parsed_entries.append((report_doc, entry, return_frequency))
+
     record = cast(IngestRecord, artifacts.record)
     _, fund_entity_ref = entity_identity_refs(record.firm_id, record.fund_id)
     pdf_return_points: list[dict[str, Any]] = []
@@ -592,7 +615,7 @@ def _with_performance_report_return_facts(
     seen_refs = set(result.artifact_refs)
     added_source_refs: list[str] = []
 
-    for report_doc, entry in report_entries:
+    for report_doc, entry, return_frequency in parsed_entries:
         source_ref = f"{SOURCE_DIR_NAME}/{Path(report_doc.file_name).name}"
         if source_ref not in seen_refs:
             seen_refs.add(source_ref)
@@ -614,17 +637,25 @@ def _with_performance_report_return_facts(
             document_store=artifacts.document_store,
         )
         page_texts = extract_pdf_page_texts(pdf_bytes)
-        observation = read_monthly_return_table(
-            page_texts,
-            row_label=return_row,
-            column_label=return_column,
-        )
+        if return_frequency == "A":
+            observation = read_annual_return_table(
+                page_texts,
+                row_label=return_row,
+                column_label=return_column,
+            )
+        else:
+            observation = read_monthly_return_table(
+                page_texts,
+                row_label=return_row,
+                column_label=return_column,
+            )
         if observation is None:
             pdf_warnings.append(f"{PERIOD_RETURN_TABLE_NOT_FOUND_WARNING}:{report_doc.file_name}")
             continue
         pdf_return_points.append(
             {
                 "period_end": observation.period_end,
+                "frequency": return_frequency,
                 "as_reported_value": observation.as_reported_value,
                 "page": observation.page_index,
                 "return_basis": observation.return_basis,
