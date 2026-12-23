@@ -380,7 +380,10 @@ def test_build_period_return_facts_annual_frequency_and_mixed_rejection() -> Non
     assert len(annual_with_default_and_override) == 2
     assert annual_with_default_and_override[0]["frequency"] == "A"
     assert annual_with_default_and_override[1]["frequency"] == "A"
-    assert annual_with_default_and_override[0]["variable_id"] != annual_with_default_and_override[1]["variable_id"]
+    assert (
+        annual_with_default_and_override[0]["variable_id"]
+        != annual_with_default_and_override[1]["variable_id"]
+    )
 
 
 @_NEEDS_EXTRACTION
@@ -422,7 +425,9 @@ def test_unconfigured_performance_report_skipped_in_annual_bundle(tmp_path: Path
 
     result = run_pipeline(bundle_path, output_dir=tmp_path / "out")
 
-    assert any("facts:period_return:table_not_found:frtib-ipr-2025-12.pdf" in w for w in result.warnings)
+    assert any(
+        "facts:period_return:table_not_found:frtib-ipr-2025-12.pdf" in w for w in result.warnings
+    )
     return_facts = [
         fact for fact in result.facts if fact.get("ontology_key") == "perf.period_return"
     ]
