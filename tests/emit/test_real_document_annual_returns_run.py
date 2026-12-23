@@ -24,7 +24,7 @@ _DICTIONARY_PATH = (
 )
 _NEEDS_EXTRACTION = pytest.mark.usefixtures("production_extraction_extra")
 
-_EXPECTED_ANNUAL_RETURNS = (
+_EXPECTED_ANNUAL_RETURNS: tuple[dict[str, int | float | str], ...] = (
     {
         "file": "frtib-ipr-2023-12.pdf",
         "page_index": 1,
@@ -131,7 +131,7 @@ def test_december_reports_give_three_calendar_year_net_returns(tmp_path: Path) -
         assert fact["provenance"]["mirror"] == {
             "mirror_root": ".",
             "blob_path": f"source/{exp['file']}",
-            "page_anchor": f"#page={exp['page_index'] + 1}",
+            "page_anchor": f"#page={int(exp['page_index']) + 1}",
         }
 
         source_rel = f"source/{exp['file']}"
@@ -353,6 +353,81 @@ def test_build_period_return_facts_annual_frequency_and_mixed_rejection() -> Non
             file_name="frtib-ipr-2025-12.pdf",
             frequency="INVALID",
         )
+
+    annual_with_default_and_override = build_period_return_facts(
+        points=[
+            {
+                "period_end": "2024-12-31",
+                "as_reported_value": 24.96,
+                "page": 1,
+                "return_basis": "net",
+                "currency": "USD",
+            },
+            {
+                "period_end": "2025-12-31",
+                "frequency": "A",
+                "as_reported_value": 17.85,
+                "page": 1,
+                "return_basis": "net",
+                "currency": "USD",
+            },
+        ],
+        entity_ref="fund:tsp_c_fund",
+        file_hash=file_hash,
+        file_name="frtib-ipr-2025-12.pdf",
+        frequency="A",
+    )
+    assert len(annual_with_default_and_override) == 2
+    assert annual_with_default_and_override[0]["frequency"] == "A"
+    assert annual_with_default_and_override[1]["frequency"] == "A"
+    assert annual_with_default_and_override[0]["variable_id"] != annual_with_default_and_override[1]["variable_id"]
+
+
+@_NEEDS_EXTRACTION
+def test_unconfigured_performance_report_skipped_in_annual_bundle(tmp_path: Path) -> None:
+    bundle_root = tmp_path / "bundle"
+    bundle_root.mkdir()
+    shutil.copyfile(_FIXTURE_ROOT / "frtib-ipr-2024-12.pdf", bundle_root / "frtib-ipr-2024-12.pdf")
+    shutil.copyfile(_FIXTURE_ROOT / "frtib-ipr-2025-12.pdf", bundle_root / "frtib-ipr-2025-12.pdf")
+    bundle_payload = {
+        "package_id": "pkg_unconfigured_skipped",
+        "metadata": {
+            "firm_name": "Federal Retirement Thrift Investment Board",
+            "fund_name": "TSP C Fund",
+            "received_at": "2026-12-23T00:00:00Z",
+            "version_date": "2026-01-27",
+            "source_channel": "other",
+        },
+        "files": [
+            {
+                "file_name": "frtib-ipr-2024-12.pdf",
+                "role": "performance_report",
+                "return_frequency": "A",
+                "return_row": "TSP Fund (Net)",
+                "return_column": "C Fund",
+                "currency": "USD",
+                "source_ref": "public:configured-a",
+            },
+            {
+                "file_name": "frtib-ipr-2025-12.pdf",
+                "role": "performance_report",
+                "return_frequency": "A",
+                "currency": "USD",
+                "source_ref": "public:unconfigured-a",
+            },
+        ],
+    }
+    bundle_path = bundle_root / "bundle.json"
+    bundle_path.write_text(json.dumps(bundle_payload, indent=2) + "\n", encoding="utf-8")
+
+    result = run_pipeline(bundle_path, output_dir=tmp_path / "out")
+
+    assert any("facts:period_return:table_not_found:frtib-ipr-2025-12.pdf" in w for w in result.warnings)
+    return_facts = [
+        fact for fact in result.facts if fact.get("ontology_key") == "perf.period_return"
+    ]
+    assert len(return_facts) == 1
+    assert return_facts[0]["frequency"] == "A"
 
 
 @_NEEDS_EXTRACTION

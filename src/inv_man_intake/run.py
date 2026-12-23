@@ -586,9 +586,31 @@ def _with_performance_report_return_facts(
     if not report_entries:
         return result
 
+    # First, filter to only entries with usable return_row and return_column
+    # Unconfigured entries (missing row/column) are skipped with warning, not mixed into frequency
+    usable_entries: list[tuple[Document, dict[str, Any]]] = []
+    pdf_warnings: list[str] = []
+    for report_doc, entry in report_entries:
+        return_row = entry.get("return_row")
+        return_column = entry.get("return_column")
+        if (
+            not isinstance(return_row, str)
+            or not return_row.strip()
+            or not isinstance(return_column, str)
+            or not return_column.strip()
+        ):
+            # Unconfigured performance_report entries skip without contributing to frequency
+            pdf_warnings.append(f"{PERIOD_RETURN_TABLE_NOT_FOUND_WARNING}:{report_doc.file_name}")
+            continue
+        usable_entries.append((report_doc, entry))
+
+    if not usable_entries:
+        return result
+
+    # Now check frequency consistency only among usable entries
     selected_frequency: str | None = None
     parsed_entries: list[tuple[Document, dict[str, Any], str]] = []
-    for report_doc, entry in report_entries:
+    for report_doc, entry in usable_entries:
         raw_frequency = entry.get("return_frequency", "M")
         if not isinstance(raw_frequency, str):
             raise ValueError(
@@ -611,7 +633,6 @@ def _with_performance_report_return_facts(
     record = cast(IngestRecord, artifacts.record)
     _, fund_entity_ref = entity_identity_refs(record.firm_id, record.fund_id)
     pdf_return_points: list[dict[str, Any]] = []
-    pdf_warnings: list[str] = []
     seen_refs = set(result.artifact_refs)
     added_source_refs: list[str] = []
 
@@ -624,14 +645,8 @@ def _with_performance_report_return_facts(
         return_row = entry.get("return_row")
         return_column = entry.get("return_column")
         currency = entry.get("currency")
-        if (
-            not isinstance(return_row, str)
-            or not return_row.strip()
-            or not isinstance(return_column, str)
-            or not return_column.strip()
-        ):
-            pdf_warnings.append(f"{PERIOD_RETURN_TABLE_NOT_FOUND_WARNING}:{report_doc.file_name}")
-            continue
+        # return_row/return_column are guaranteed to be valid str here since we filtered usable_entries
+        assert isinstance(return_row, str) and isinstance(return_column, str)
         pdf_bytes = _primary_document_bytes(
             document=report_doc,
             document_store=artifacts.document_store,
