@@ -11,9 +11,11 @@ from inv_man_intake.extraction.providers.base import ExtractedDocumentResult, Ex
 from inv_man_intake.performance.metrics import PerformanceMetrics
 from inv_man_intake.scoring.explainability import ComponentProvenance
 from inv_man_intake.v1_smoke import (
+    SCORING_CURRENCY_NOT_CONVERTED_WARNING,
     _evidence_backed_score_components,
     _field_component_provenance,
     _parse_aum,
+    _parse_aum_with_currency,
     _score_components,
     _workbook_component_provenance,
 )
@@ -431,6 +433,32 @@ def test_scoring_explainability_contract_documents_percent_token_grammar() -> No
 def test_evidence_backed_zero_aum_is_unavailable() -> None:
     extraction = _derived_extraction(**{"operations.aum": {"value": "$0"}})
     assert _derived_scores(extraction=extraction) is None
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("$1.2bn", (1_200_000_000.0, "USD")),
+        ("€1.2bn", (1_200_000_000.0, "EUR")),
+        ("EUR 450 million", (450_000_000.0, "EUR")),
+    ],
+)
+def test_parse_aum_with_currency_preserves_declared_currency(
+    value: str, expected: tuple[float, str]
+) -> None:
+    assert _parse_aum_with_currency(value) == expected
+
+
+def test_evidence_backed_non_usd_aum_skips_scoring_and_records_warning() -> None:
+    warnings: list[str] = []
+    derived = _evidence_backed_score_components(
+        extraction=_derived_extraction(**{"operations.aum": {"value": "€1.2bn"}}),
+        metrics=_derived_metrics(),
+        workbook_ref="track.xlsx@doc-1",
+        score_warnings=warnings,
+    )
+    assert derived is None
+    assert warnings == [SCORING_CURRENCY_NOT_CONVERTED_WARNING]
 
 
 def test_evidence_backed_components_missing_metrics_is_unavailable() -> None:
