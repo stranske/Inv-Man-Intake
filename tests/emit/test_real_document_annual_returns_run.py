@@ -119,6 +119,42 @@ def test_december_reports_give_three_calendar_year_net_returns(tmp_path: Path) -
     _assert_annual_run(tmp_path)
 
 
+@pytest.mark.usefixtures("local_pdf_extraction")
+def test_december_annual_returns_deliberate_break_without_annual_title_pattern(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #1190 gate: annual tables require the split ``Annu*al`` title, not monthly titles only."""
+
+    import inv_man_intake.docproc.review_returns as review_returns
+    import inv_man_intake.run as run_module
+
+    baseline = tmp_path / "baseline"
+    _assert_annual_run(baseline)
+
+    def monthly_only_annual_table(
+        page_texts: list[str],
+        *,
+        row_label: str,
+        column_label: str,
+    ):
+        return review_returns._read_return_table(
+            page_texts,
+            row_label,
+            column_label,
+            review_returns._MONTHLY_TITLE_RE,
+        )
+
+    monkeypatch.setattr(review_returns, "read_annual_return_table", monthly_only_annual_table)
+    monkeypatch.setattr(run_module, "read_annual_return_table", monthly_only_annual_table)
+    broken = tmp_path / "broken"
+    with pytest.raises(AssertionError):
+        _assert_annual_run(broken)
+
+    monkeypatch.undo()
+    restored = tmp_path / "restored"
+    _assert_annual_run(restored)
+
+
 @pytest.mark.usefixtures("production_extraction_extra")
 def test_annual_return_run_with_production_extractor(tmp_path: Path) -> None:
     _assert_annual_run(tmp_path)
