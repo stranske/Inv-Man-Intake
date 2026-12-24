@@ -53,7 +53,8 @@ from inv_man_intake.emit.fact_file import (
 )
 from inv_man_intake.emit.identity_refs import entity_identity_refs
 from inv_man_intake.extraction.confidence import ThresholdDecision, load_threshold_config
-from inv_man_intake.extraction.providers.base import SnippetMetadata, SourceLocation
+from inv_man_intake.extraction.providers.base import ExtractedField, SnippetMetadata, SourceLocation
+from inv_man_intake.extraction.providers.primary import management_fee_schedule_step
 from inv_man_intake.images.service import ClassifiedVisualArtifact
 from inv_man_intake.intake.integration import IntakeRegistrationResult
 from inv_man_intake.intake.models import IngestRecord
@@ -349,31 +350,18 @@ def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
     registration = cast(IntakeRegistrationResult, artifacts.registration)
     extraction = artifacts.extraction_with_thresholds
 
-    fields = [
-        {
-            "key": field.key,
-            "value": field.value,
-            "confidence": field.confidence,
-            "source_doc_id": field.source_doc_id,
-            "source_page": field.source_page,
-            "method": field.method,
-            "location": _source_location_payload(field.location),
-            "snippet": field.snippet,
-            "snippet_metadata": _snippet_metadata_payload(field.snippet_metadata),
-        }
-        for field in extraction.fields
-    ]
+    fields = [_extracted_field_dict(field) for field in extraction.fields]
     evidence = {
-        field.key: {
-            "source_doc_id": field.source_doc_id,
-            "source_page": field.source_page,
-            "confidence": field.confidence,
-            "method": field.method,
-            "location": _source_location_payload(field.location),
-            "snippet": field.snippet,
-            "snippet_metadata": _snippet_metadata_payload(field.snippet_metadata),
+        field["key"]: {
+            "source_doc_id": field["source_doc_id"],
+            "source_page": field["source_page"],
+            "confidence": field["confidence"],
+            "method": field["method"],
+            "location": field.get("location"),
+            "snippet": field.get("snippet"),
+            "snippet_metadata": field.get("snippet_metadata"),
         }
-        for field in extraction.fields
+        for field in fields
     }
     # Evidence objects cover every extracted primary, not only the scoring anchor.
     evidence_objects = tuple(
@@ -381,17 +369,7 @@ def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
             [
                 *fields,
                 *(
-                    {
-                        "key": field.key,
-                        "value": field.value,
-                        "confidence": field.confidence,
-                        "source_doc_id": field.source_doc_id,
-                        "source_page": field.source_page,
-                        "method": field.method,
-                        "location": _source_location_payload(field.location),
-                        "snippet": field.snippet,
-                        "snippet_metadata": _snippet_metadata_payload(field.snippet_metadata),
-                    }
+                    _extracted_field_dict(field)
                     for result in artifacts.primary_extractions[1:]
                     for field in result.fields
                 ),
@@ -436,32 +414,43 @@ def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
         )
 
     facts: list[dict[str, Any]] = []
-    fee_field = next((item for item in fields if item["key"] == MANAGEMENT_FEE_FIELD_KEY), None)
-    if fee_field is not None:
+    fee_fields = [item for item in fields if item["key"] == MANAGEMENT_FEE_FIELD_KEY]
+    if fee_fields:
         primary_doc = artifacts.core_repository.get_document(extraction.source_doc_id)
-        fee_evidence = next(
-            (
-                item
-                for item in evidence_objects
-                if item.get("fact_ref") == MANAGEMENT_FEE_FIELD_KEY
-                and item.get("source_id") == fee_field["source_doc_id"]
-            ),
-            None,
-        )
-        if primary_doc is not None and fee_evidence is not None:
+        if primary_doc is not None:
             _, fund_entity_ref = entity_identity_refs(record.firm_id, record.fund_id)
-            fee_fact = build_management_fee_fact(
-                field=fee_field,
-                evidence=fee_evidence,
-                entity_ref=fund_entity_ref,
-                as_of=primary_doc.version_date,
-                file_hash=primary_doc.file_hash,
-                file_name=primary_doc.file_name,
-            )
-            if fee_fact is None:
-                warnings.append(MANAGEMENT_FEE_NO_PERCENT_WARNING)
-            else:
-                facts.append(fee_fact)
+            for fee_field in sorted(
+                fee_fields,
+                key=lambda item: (
+                    item.get("step") is None,
+                    -1 if item.get("step") is None else int(item["step"]),
+                ),
+            ):
+                fee_snippet = fee_field.get("snippet")
+                fee_evidence = next(
+                    (
+                        item
+                        for item in evidence_objects
+                        if item.get("fact_ref") == MANAGEMENT_FEE_FIELD_KEY
+                        and item.get("source_id") == fee_field["source_doc_id"]
+                        and item.get("excerpt") == fee_snippet
+                    ),
+                    None,
+                )
+                if fee_evidence is None:
+                    continue
+                fee_fact = build_management_fee_fact(
+                    field=fee_field,
+                    evidence=fee_evidence,
+                    entity_ref=fund_entity_ref,
+                    as_of=primary_doc.version_date,
+                    file_hash=primary_doc.file_hash,
+                    file_name=primary_doc.file_name,
+                )
+                if fee_fact is None:
+                    warnings.append(MANAGEMENT_FEE_NO_PERCENT_WARNING)
+                else:
+                    facts.append(fee_fact)
 
     if (
         performance.get("monthly") is not None
@@ -689,6 +678,25 @@ def _visual_artifact_payload(item: ClassifiedVisualArtifact) -> dict[str, Any]:
         "reason_codes": list(classification.reason_codes),
         "rationale": classification.rationale,
     }
+
+
+def _extracted_field_dict(field: ExtractedField) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "key": field.key,
+        "value": field.value,
+        "confidence": field.confidence,
+        "source_doc_id": field.source_doc_id,
+        "source_page": field.source_page,
+        "method": field.method,
+        "location": _source_location_payload(field.location),
+        "snippet": field.snippet,
+        "snippet_metadata": _snippet_metadata_payload(field.snippet_metadata),
+    }
+    step_info = management_fee_schedule_step(field)
+    if step_info is not None:
+        payload["step"] = step_info[0]
+        payload["step_label"] = step_info[1]
+    return payload
 
 
 def _source_location_payload(location: SourceLocation | None) -> dict[str, object] | None:

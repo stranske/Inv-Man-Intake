@@ -10,6 +10,7 @@ from pathlib import Path
 
 from inv_man_intake.extraction.doc_type import DocumentType
 from inv_man_intake.extraction.providers.base import ExtractedDocumentResult, ExtractedField
+from inv_man_intake.extraction.providers.primary import management_fee_dedup_key
 
 
 @dataclass(frozen=True)
@@ -237,15 +238,21 @@ def evaluate_thresholds(
     # previous silent last-wins, which let provider/field order invert the decision. Duplicates
     # are surfaced as an escalation reason rather than hidden. See #696.
     field_by_key: dict[str, ExtractedField] = {}
+    dedup_by_key: dict[str, ExtractedField] = {}
     duplicate_keys: list[str] = []
     for field in result.fields:
+        dedup_key = management_fee_dedup_key(field)
+        existing_dedup = dedup_by_key.get(dedup_key)
+        if existing_dedup is None:
+            dedup_by_key[dedup_key] = field
+        else:
+            if field.key not in duplicate_keys:
+                duplicate_keys.append(field.key)
+            if field.confidence > existing_dedup.confidence:
+                dedup_by_key[dedup_key] = field
+
         existing = field_by_key.get(field.key)
-        if existing is None:
-            field_by_key[field.key] = field
-            continue
-        if field.key not in duplicate_keys:
-            duplicate_keys.append(field.key)
-        if field.confidence > existing.confidence:
+        if existing is None or field.confidence > existing.confidence:
             field_by_key[field.key] = field
 
     auto_accept_fields = tuple(

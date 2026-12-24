@@ -66,6 +66,8 @@ def build_management_fee_fact(
     as_of: str,
     file_hash: str,
     file_name: str,
+    step: int | None = None,
+    step_label: str | None = None,
 ) -> dict[str, Any] | None:
     """Build a ``tracked-variable/v1`` management-fee fact, or ``None`` if unparseable."""
     raw_value = field.get("value")
@@ -86,11 +88,18 @@ def build_management_fee_fact(
     if not safe_file_name:
         raise ValueError("file_name must be a non-empty file name")
 
+    if step is None:
+        step_value = field.get("step")
+        step = step_value if isinstance(step_value, int) and step_value >= 0 else None
+    if step_label is None:
+        raw_label = field.get("step_label")
+        step_label = raw_label.strip() if isinstance(raw_label, str) and raw_label.strip() else None
+
     variable_id = _variable_id(
         entity_ref=entity_ref,
         ontology_key=MANAGEMENT_FEE_ONTOLOGY_KEY,
         file_hash=file_hash,
-        step=None,
+        step=step,
     )
     locator = _copy_locator(evidence.get("locator"))
     embedded_evidence = _build_embedded_evidence(
@@ -116,7 +125,7 @@ def build_management_fee_fact(
     if confidence is None:
         confidence = field.get("confidence")
 
-    return {
+    fact: dict[str, Any] = {
         "schema_version": TRACKED_VARIABLE_SCHEMA_VERSION,
         "variable_id": variable_id,
         "ontology_key": MANAGEMENT_FEE_ONTOLOGY_KEY,
@@ -137,6 +146,11 @@ def build_management_fee_fact(
             "mirror": mirror_provenance,
         },
     }
+    if step is not None:
+        fact["step"] = step
+    if step_label is not None:
+        fact["step_label"] = step_label
+    return fact
 
 
 def build_period_return_facts(

@@ -6,9 +6,11 @@ import hashlib
 import json
 import shutil
 import subprocess
+from io import BytesIO
 from pathlib import Path
 
 import pytest
+from tests.conftest import stage_headless_reference_bundle
 
 from inv_man_intake.run import run_pipeline
 
@@ -46,6 +48,27 @@ def _management_fee_facts(output_dir: Path) -> list[dict[str, object]]:
     return [fact for fact in payload["facts"] if fact["ontology_key"] == "fees.management_fee_rate"]
 
 
+def _stepped_fee_pdf_bytes() -> bytes:
+    from reportlab.pdfgen import canvas
+
+    stream = BytesIO()
+    pdf = canvas.Canvas(stream)
+    pdf.drawString(
+        72,
+        720,
+        "Management Fee: 1.75% during the Commitment Period and 1.25% thereafter",
+    )
+    pdf.save()
+    return stream.getvalue()
+
+
+def _stage_stepped_fee_bundle(tmp_path: Path) -> Path:
+    bundle_path = stage_headless_reference_bundle(tmp_path)
+    pdf_path = bundle_path.parent / "summit_arc_investment_update.pdf"
+    pdf_path.write_bytes(_stepped_fee_pdf_bytes())
+    return bundle_path
+
+
 def _assert_nj_bpea_ix_fee_fact(output_dir: Path) -> None:
     """Shared gate for ``test_nj_bpea_ix_memo_gives_one_fee_fact`` and deliberate-break checks."""
 
@@ -68,6 +91,44 @@ def _assert_nj_bpea_ix_fee_fact(output_dir: Path) -> None:
     ] == expected
     assert fact["evidence"]["excerpt"] == "Management Fee: 1.70%"
     assert fact["document_id"] == f"document:{source['sha256']}"
+
+
+@_NEEDS_EXTRACTION
+def test_stepped_fee_emits_two_distinct_management_fee_facts(tmp_path: Path) -> None:
+    bundle_path = _stage_stepped_fee_bundle(tmp_path)
+    output_dir = tmp_path / "out"
+    run_pipeline(bundle_path, output_dir=output_dir)
+
+    fee_facts = _management_fee_facts(output_dir)
+    assert len(fee_facts) == 2
+    assert {fact["step"] for fact in fee_facts} == {0, 1}
+    by_step = {int(fact["step"]): fact for fact in fee_facts}
+    assert by_step[0]["step_label"] == "during the Commitment Period"
+    assert by_step[1]["step_label"] == "thereafter"
+    assert by_step[0]["as_reported_value"] == 1.75
+    assert by_step[1]["as_reported_value"] == 1.25
+    assert by_step[0]["value"] == 0.0175
+    assert by_step[1]["value"] == 0.0125
+    assert by_step[0]["variable_id"] != by_step[1]["variable_id"]
+    assert by_step[0]["evidence"]["excerpt"] == "1.75% during the Commitment Period"
+    assert by_step[1]["evidence"]["excerpt"] == "1.25% thereafter"
+
+    rerun_dir = tmp_path / "rerun"
+    run_pipeline(bundle_path, output_dir=rerun_dir)
+    assert (output_dir / "facts.json").read_bytes() == (rerun_dir / "facts.json").read_bytes()
+
+
+@_NEEDS_EXTRACTION
+def test_stepped_fee_flat_control_still_emits_one_unstepped_fact(tmp_path: Path) -> None:
+    bundle_path = stage_headless_reference_bundle(tmp_path)
+    output_dir = tmp_path / "out"
+    run_pipeline(bundle_path, output_dir=output_dir)
+    fee_facts = _management_fee_facts(output_dir)
+    assert len(fee_facts) == 1
+    (fact,) = fee_facts
+    assert "step" not in fact
+    assert fact["as_reported_value"] == 1.25
+    assert fact["value"] == 0.0125
 
 
 @_NEEDS_EXTRACTION

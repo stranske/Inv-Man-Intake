@@ -172,6 +172,84 @@ def test_fact_file_is_listed_and_byte_identical_on_rerun(tmp_path: Path) -> None
     assert by_path[source_rel]["bytes"] == len(source_bytes)
 
 
+def test_stepped_management_fee_facts_use_distinct_variable_ids() -> None:
+    file_hash = "f" * 64
+    entity_ref = "fund:stepped_example"
+    base_field = {
+        "key": "terms.management_fee",
+        "method": "primary-regex",
+        "confidence": 0.82,
+    }
+    fact0 = build_management_fee_fact(
+        field={
+            **base_field,
+            "value": "1.75%",
+            "step": 0,
+            "step_label": "during the Commitment Period",
+        },
+        evidence={
+            "method": "parser",
+            "excerpt": "1.75% during the Commitment Period",
+            "confidence": 0.82,
+            "locator": {"page": 0},
+        },
+        entity_ref=entity_ref,
+        as_of="2026-03-04",
+        file_hash=file_hash,
+        file_name="memo.pdf",
+        step=0,
+        step_label="during the Commitment Period",
+    )
+    fact1 = build_management_fee_fact(
+        field={**base_field, "value": "1.25%", "step": 1, "step_label": "thereafter"},
+        evidence={
+            "method": "parser",
+            "excerpt": "1.25% thereafter",
+            "confidence": 0.82,
+            "locator": {"page": 0},
+        },
+        entity_ref=entity_ref,
+        as_of="2026-03-04",
+        file_hash=file_hash,
+        file_name="memo.pdf",
+        step=1,
+        step_label="thereafter",
+    )
+    assert fact0 is not None and fact1 is not None
+    assert fact0["step"] == 0
+    assert fact1["step"] == 1
+    assert fact0["step_label"] == "during the Commitment Period"
+    assert fact1["step_label"] == "thereafter"
+    assert fact0["variable_id"] != fact1["variable_id"]
+    assert fact0["value"] == 0.0175
+    assert fact1["value"] == 0.0125
+
+
+def test_flat_management_fee_schedule_parse_does_not_emit_steps() -> None:
+    from inv_man_intake.extraction.providers.primary import (
+        PrimaryRegexExtractionProvider,
+        parse_management_fee_schedule,
+    )
+
+    assert parse_management_fee_schedule("Management Fee: 1.25%") is None
+    assert (
+        parse_management_fee_schedule(
+            "Management Fee: 1.25% near an 8.5% hurdle during the Commitment Period"
+        )
+        is None
+    )
+
+    result = PrimaryRegexExtractionProvider().extract(
+        "doc-flat",
+        b"Management Fee: 1.25%",
+    )
+    fee_fields = [field for field in result.fields if field.key == "terms.management_fee"]
+    assert len(fee_fields) == 1
+    from inv_man_intake.extraction.providers.primary import management_fee_schedule_step
+
+    assert management_fee_schedule_step(fee_fields[0]) is None
+
+
 def test_fact_builder_ocr_basis_and_sorting() -> None:
     fact_b = build_management_fee_fact(
         field={"key": "terms.management_fee", "value": "2.0%", "method": "doc-lineage:ocr"},
