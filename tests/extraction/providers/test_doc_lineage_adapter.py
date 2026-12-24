@@ -69,6 +69,7 @@ def test_adapter_emits_page_pointers(monkeypatch: pytest.MonkeyPatch) -> None:
     assert result.source_doc_id == "intake-123"
     fields = {field.key: field for field in result.fields}
     assert fields["strategy.asset_class"].source_page == 1
+    assert fields["strategy.asset_class"].value == "Equity"
     assert fields["strategy.asset_class"].location.source_page == 1
     assert fields["operations.aum"].source_page == 2
     assert fields["operations.aum"].location.source_page == 2

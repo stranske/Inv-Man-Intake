@@ -16,6 +16,7 @@ from inv_man_intake.extraction.providers.base import (
 )
 from inv_man_intake.extraction.providers.primary import (
     PrimaryRegexExtractionProvider,
+    cap_categorical_field_value,
     management_fee_dedup_key,
 )
 
@@ -103,7 +104,7 @@ class DocLineageExtractionProvider:
                 fields.append(
                     ExtractedField(
                         key=field.key,
-                        value=field.value,
+                        value=cap_categorical_field_value(field.key, field.value),
                         confidence=field.confidence,
                         source_doc_id=source_doc_id,
                         source_page=span.page,
