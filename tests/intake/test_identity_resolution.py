@@ -18,6 +18,7 @@ from inv_man_intake.intake.integration import (
     _identity_digest,
     _lossless_slug,
     _resolve_firm_id,
+    _stable_identifier,
     normalize_entity_name,
     register_intake_bundle,
 )
@@ -419,6 +420,20 @@ def test_explicit_fund_id_reused_across_firms_is_rejected() -> None:
     assert tuple(connection.iterdump()) == original_rows
     assert store.list_versions(original_version.document_key) == (original_version,)
     assert store.list_versions("fund_global_opportunities/doc_beta") == ()
+
+
+def test_stable_identifier_mints_distinct_unicode_fallback_ids() -> None:
+    emile_firm = _stable_identifier("", "Émile Partners", "firm")
+    mile_firm = _stable_identifier("", "Mile Partners", "firm")
+    assert emile_firm == "firm_émile_partners"
+    assert mile_firm == "firm_mile_partners"
+    assert emile_firm != mile_firm
+
+    advisors_fund = _stable_identifier("", "アドバイザーズ・オポチュニティ", "fund")
+    bridge_fund = _stable_identifier("", "ブリッジ・グロース", "fund")
+    assert advisors_fund == "fund_アドバイザーズ_オポチュニティ"
+    assert bridge_fund == "fund_ブリッジ_グロース"
+    assert advisors_fund != bridge_fund
 
 
 def test_lossless_slug_preserves_distinct_unicode_letters() -> None:
