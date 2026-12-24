@@ -13,6 +13,7 @@ from inv_man_intake.scoring.explainability import ComponentProvenance
 from inv_man_intake.v1_smoke import (
     _compare_pdf_annual_return,
     _evidence_backed_score_components,
+    _evidence_backed_scoring_blocking_field_keys,
     _field_component_provenance,
     _parse_aum,
     _score_components,
@@ -432,6 +433,15 @@ def test_scoring_explainability_contract_documents_percent_token_grammar() -> No
 def test_evidence_backed_zero_aum_is_unavailable() -> None:
     extraction = _derived_extraction(**{"operations.aum": {"value": "$0"}})
     assert _derived_scores(extraction=extraction) is None
+
+
+def test_evidence_backed_scoring_blocking_field_keys_flags_invalid_asset_class() -> None:
+    extraction = _derived_extraction(**{"strategy.asset_class": {"value": "banana extra prose"}})
+    blockers = _evidence_backed_scoring_blocking_field_keys(
+        extraction=extraction,
+        metrics=_derived_metrics(),
+    )
+    assert blockers == ("strategy.asset_class",)
 
 
 def test_evidence_backed_components_missing_metrics_is_unavailable() -> None:

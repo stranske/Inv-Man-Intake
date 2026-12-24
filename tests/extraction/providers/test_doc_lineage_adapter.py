@@ -69,6 +69,7 @@ def test_adapter_emits_page_pointers(monkeypatch: pytest.MonkeyPatch) -> None:
     assert result.source_doc_id == "intake-123"
     fields = {field.key: field for field in result.fields}
     assert fields["strategy.asset_class"].source_page == 1
+    assert fields["strategy.asset_class"].value == "Equity"
     assert fields["strategy.asset_class"].location.source_page == 1
     assert fields["operations.aum"].source_page == 2
     assert fields["operations.aum"].location.source_page == 2
@@ -166,6 +167,32 @@ def test_adapter_ignores_unrelated_percentages_near_fee_text() -> None:
     assert len(fee_fields) == 2
     assert "8.5%" not in fee_fields[0].value
     assert "8.5%" not in fee_fields[1].value
+
+
+@pytest.mark.parametrize(
+    ("span_text", "expected"),
+    [
+        ("Strategy asset class: macro We trade global rates across G10", "macro"),
+        ("Strategy asset class: macro; We trade global rates across G10", "macro"),
+        ("Strategy asset class: Equity page 99", "Equity"),
+    ],
+)
+def test_adapter_caps_strategy_asset_class_before_inline_prose(
+    span_text: str, expected: str
+) -> None:
+    document = _Document(
+        spans=[_Span(span_text, 1, (1, 2, 3, 4))],
+        coverage=_Coverage(1, 0, 0),
+    )
+    provider = DocLineageExtractionProvider(
+        extractor=lambda *_args, **_kwargs: document,
+        cache_factory=lambda: object(),
+    )
+
+    result = provider.extract("doc-asset-class-cap", b"%PDF-test")
+
+    fields = {field.key: field for field in result.fields}
+    assert fields["strategy.asset_class"].value == expected
 
 
 def test_adapter_maps_collapsed_labels_without_cross_page_values() -> None:

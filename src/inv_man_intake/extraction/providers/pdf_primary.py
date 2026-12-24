@@ -11,6 +11,7 @@ from inv_man_intake.extraction.providers.base import (
     SourceLocation,
     validate_extracted_document_result,
 )
+from inv_man_intake.extraction.providers.primary import cap_categorical_field_value
 
 
 class UnsupportedDocumentFormatError(ValueError):
@@ -53,7 +54,7 @@ class PdfPrimaryExtractionProvider:
             fields.append(
                 ExtractedField(
                     key=key,
-                    value=match.group(1).strip().rstrip("."),
+                    value=cap_categorical_field_value(key, match.group(1).strip().rstrip(".")),
                     confidence=confidence,
                     source_doc_id=source_doc_id,
                     source_page=self._source_page_for_match(text=text, match_start=match.start()),

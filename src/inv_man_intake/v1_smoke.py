@@ -165,6 +165,7 @@ class _FanoutTraceSink:
 
 OPERATOR_CONFIRMATION_SCHEMA = "operator-confirmation/v1"
 _OPERATOR_CONFIRMATION_REASON = "operator_confirmation_required"
+_EVIDENCE_BACKED_SCORING_BLOCKED_REASON = "evidence_backed_scoring_blocked"
 _EVIDENCE_HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
@@ -879,6 +880,33 @@ def _run_pipeline_stages(
                 formatted_explainability = _unavailable_explainability(
                     _ANNUAL_RETURN_CONFLICT_REASON
                 )
+            if (
+                derived is None
+                and not threshold_decision.escalate
+                and (
+                    blocking_field_keys := _evidence_backed_scoring_blocking_field_keys(
+                        extraction=extraction_with_thresholds,
+                        metrics=metrics,
+                    )
+                )
+            ):
+                queue_items = tuple(
+                    sorted(
+                        (
+                            *queue_items,
+                            create_queue_item(
+                                item_id=queue_replay_key(
+                                    record.package_id, _EVIDENCE_BACKED_SCORING_BLOCKED_REASON
+                                ),
+                                package_id=record.package_id,
+                                escalation_reason=_EVIDENCE_BACKED_SCORING_BLOCKED_REASON,
+                                details={"blocking_field_keys": list(blocking_field_keys)},
+                            ),
+                        ),
+                        key=lambda item: (item.escalation_reason, item.document_id or ""),
+                    )
+                )
+                queue_assignment = queue_items[0] if queue_items else None
             if derived is not None and characterization is not None:
                 try:
                     production_submission = gate_scoring_submission(
@@ -2407,6 +2435,44 @@ def _parse_aum(value: str) -> float | None:
 
 def _unavailable_explainability(reason: str) -> dict[str, object]:
     return {"status": "unavailable", "overall_score": None, "reason": reason}
+
+
+def _evidence_backed_scoring_blocking_field_keys(
+    *,
+    extraction: ExtractedDocumentResult,
+    metrics: Any,
+) -> tuple[str, ...]:
+    """Field keys that block scoring when minimum workbook evidence is otherwise satisfied."""
+
+    fields = {field.key: field for field in extraction.fields}
+    for key in _KEY_FIELD_KEYS:
+        field = fields.get(key)
+        if field is None or field.confidence < _MIN_FIELD_CONFIDENCE:
+            return ()
+        if not field.source_doc_id or field.source_page is None or not field.value.strip():
+            return ()
+    if metrics is None or metrics.observation_count < _MIN_WORKBOOK_OBSERVATIONS:
+        return ()
+    if (
+        metrics.annualized_volatility is None
+        or metrics.max_drawdown is None
+        or metrics.sharpe_ratio is None
+    ):
+        return ()
+
+    blockers: list[str] = []
+    try:
+        normalize_asset_class(fields["strategy.asset_class"].value)
+    except ValueError:
+        blockers.append("strategy.asset_class")
+    if _parse_percent(fields["performance.net_return_1y"].value) is None:
+        blockers.append("performance.net_return_1y")
+    if _parse_percent(fields["terms.management_fee"].value) is None:
+        blockers.append("terms.management_fee")
+    aum = _parse_aum(fields["operations.aum"].value)
+    if aum is None or aum <= 0:
+        blockers.append("operations.aum")
+    return tuple(blockers)
 
 
 def _evidence_backed_score_components(

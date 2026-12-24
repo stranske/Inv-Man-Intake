@@ -12,6 +12,7 @@ from inv_man_intake.extraction.providers.base import (
     SnippetMetadata,
     SourceLocation,
 )
+from inv_man_intake.scoring.weights import normalize_asset_class
 
 MANAGEMENT_FEE_STEP_KIND_PREFIX = "management-fee-schedule-step:"
 
@@ -28,6 +29,8 @@ class ManagementFeeScheduleEntry:
     char_end: int
 
 
+_CATEGORICAL_FIELD_KEYS = frozenset({"strategy.asset_class"})
+
 _MANAGEMENT_FEE_SCHEDULE_RE = re.compile(
     r"management\s+fee\s*[:\-]?\s*"
     r"(?P<rate1>[0-9]+(?:\.[0-9]+)?%)\s+"
@@ -37,6 +40,39 @@ _MANAGEMENT_FEE_SCHEDULE_RE = re.compile(
     r"(?P<label2>[A-Za-z]+(?:\s+[A-Za-z]+)*)",
     re.IGNORECASE,
 )
+
+
+def cap_categorical_field_value(field_key: str, raw_value: str) -> str:
+    """Trim categorical extractions before trailing free prose on the same line."""
+
+    if field_key not in _CATEGORICAL_FIELD_KEYS:
+        return raw_value
+    return cap_strategy_asset_class_value(raw_value)
+
+
+def cap_strategy_asset_class_value(raw_value: str) -> str:
+    """Keep the launch-class label prefix and drop sentence-level prose."""
+
+    text = raw_value.strip()
+    if not text:
+        return text
+    semi = text.find(";")
+    if semi >= 0:
+        text = text[:semi].strip()
+    sentence_break = re.search(r"[.!?]\s+", text)
+    if sentence_break is not None:
+        text = text[: sentence_break.start()].strip()
+    tokens = text.split()
+    if not tokens:
+        return text
+    for end in range(len(tokens), 0, -1):
+        candidate = " ".join(tokens[:end])
+        try:
+            normalize_asset_class(candidate)
+        except ValueError:
+            continue
+        return candidate
+    return tokens[0]
 
 
 class PrimaryRegexExtractionProvider:
@@ -76,7 +112,7 @@ class PrimaryRegexExtractionProvider:
             match = re.search(pattern, decoded, flags=re.IGNORECASE)
             if not match:
                 continue
-            raw_value = match.group(1).strip()
+            raw_value = cap_categorical_field_value(key, match.group(1).strip())
             fields.append(
                 ExtractedField(
                     key=key,
