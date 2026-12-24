@@ -130,11 +130,16 @@ def test_distinct_names_do_not_share_ascii_collapsed_firm_id() -> None:
     )
     assert emile.accepted is True
     assert mile.accepted is True
-    emile_firm_id = service.get_record("pkg_emile_001").firm_id
-    mile_firm_id = service.get_record("pkg_mile_001").firm_id
+    emile_record = service.get_record("pkg_emile_001")
+    mile_record = service.get_record("pkg_mile_001")
+    emile_firm_id = emile_record.firm_id
+    mile_firm_id = mile_record.firm_id
     assert emile_firm_id == "firm_émile_partners"
     assert mile_firm_id == "firm_mile_partners"
     assert emile_firm_id != mile_firm_id
+    assert emile_record.fund_id == "fund_émile_opportunities"
+    assert mile_record.fund_id == "fund_mile_opportunities"
+    assert emile_record.fund_id != mile_record.fund_id
     assert "__" not in emile_firm_id
     assert "__" not in mile_firm_id
     assert repository.count_core_rows()[0] == 2
@@ -163,11 +168,16 @@ def test_distinct_names_do_not_share_ascii_collapsed_firm_id() -> None:
     )
     assert advisors.accepted is True
     assert bridge.accepted is True
-    advisors_firm_id = jp_service.get_record("pkg_jp_advisors_001").firm_id
-    bridge_firm_id = jp_service.get_record("pkg_jp_bridge_001").firm_id
+    advisors_record = jp_service.get_record("pkg_jp_advisors_001")
+    bridge_record = jp_service.get_record("pkg_jp_bridge_001")
+    advisors_firm_id = advisors_record.firm_id
+    bridge_firm_id = bridge_record.firm_id
     assert advisors_firm_id == "firm_株式会社アドバイザーズ"
     assert bridge_firm_id == "firm_株式会社ブリッジキャピタル"
     assert advisors_firm_id != bridge_firm_id
+    assert advisors_record.fund_id == "fund_アドバイザーズ_オポチュニティ"
+    assert bridge_record.fund_id == "fund_ブリッジ_グロース"
+    assert advisors_record.fund_id != bridge_record.fund_id
     assert "__" not in advisors_firm_id
     assert "__" not in bridge_firm_id
     assert jp_repository.count_core_rows()[0] == 2
