@@ -413,9 +413,7 @@ def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
         )
 
     facts: list[dict[str, Any]] = []
-    fee_fields = [
-        item for item in fields if item["key"] == MANAGEMENT_FEE_FIELD_KEY
-    ]
+    fee_fields = [item for item in fields if item["key"] == MANAGEMENT_FEE_FIELD_KEY]
     if fee_fields:
         primary_doc = artifacts.core_repository.get_document(extraction.source_doc_id)
         if primary_doc is not None:
