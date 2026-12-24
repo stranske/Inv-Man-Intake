@@ -15,6 +15,8 @@ from inv_man_intake.data.models import Firm, Fund
 from inv_man_intake.data.repository import CoreRepository
 from inv_man_intake.intake.integration import (
     IntakeRegistrationResult,
+    _identity_digest,
+    _lossless_slug,
     _resolve_firm_id,
     normalize_entity_name,
     register_intake_bundle,
@@ -407,6 +409,25 @@ def test_explicit_fund_id_reused_across_firms_is_rejected() -> None:
     assert tuple(connection.iterdump()) == original_rows
     assert store.list_versions(original_version.document_key) == (original_version,)
     assert store.list_versions("fund_global_opportunities/doc_beta") == ()
+
+
+def test_lossless_slug_preserves_distinct_unicode_letters() -> None:
+    emile = normalize_entity_name("Émile Partners")
+    mile = normalize_entity_name("Mile Partners")
+    advisors = normalize_entity_name("株式会社アドバイザーズ")
+    bridge = normalize_entity_name("株式会社ブリッジキャピタル")
+    assert _lossless_slug(emile) == "émile_partners"
+    assert _lossless_slug(mile) == "mile_partners"
+    assert _lossless_slug(emile) != _lossless_slug(mile)
+    assert _lossless_slug(advisors) != _lossless_slug(bridge)
+
+
+def test_lossless_slug_uses_identity_digest_for_symbol_only_names() -> None:
+    symbols_a = normalize_entity_name("@@@")
+    symbols_b = normalize_entity_name("###")
+    assert _lossless_slug(symbols_a) == _identity_digest(symbols_a)
+    assert _lossless_slug(symbols_b) == _identity_digest(symbols_b)
+    assert _lossless_slug(symbols_a) != _lossless_slug(symbols_b)
 
 
 def test_normalize_entity_name_strips_common_legal_suffixes() -> None:
