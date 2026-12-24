@@ -1,0 +1,39 @@
+{
+  "package_id": "pkg_real_frtib_c_fund_annual",
+  "metadata": {
+    "firm_name": "Federal Retirement Thrift Investment Board",
+    "fund_name": "TSP C Fund",
+    "received_at": "2026-12-23T00:00:00Z",
+    "version_date": "2026-01-27",
+    "source_channel": "other"
+  },
+  "files": [
+    {
+      "file_name": "frtib-ipr-2023-12.pdf",
+      "role": "performance_report",
+      "return_frequency": "A",
+      "return_row": "TSP Fund (Net)",
+      "return_column": "C Fund",
+      "currency": "USD",
+      "source_ref": "public:frtib-frtib-ipr-2023-12"
+    },
+    {
+      "file_name": "frtib-ipr-2024-12.pdf",
+      "role": "performance_report",
+      "return_frequency": "A",
+      "return_row": "TSP Fund (Net)",
+      "return_column": "C Fund",
+      "currency": "USD",
+      "source_ref": "public:frtib-frtib-ipr-2024-12"
+    },
+    {
+      "file_name": "frtib-ipr-2025-12.pdf",
+      "role": "performance_report",
+      "return_frequency": "A",
+      "return_row": "TSP Fund (Net)",
+      "return_column": "C Fund",
+      "currency": "USD",
+      "source_ref": "public:frtib-frtib-ipr-2025-12"
+    }
+  ]
+}

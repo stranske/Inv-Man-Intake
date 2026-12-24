@@ -121,7 +121,7 @@ def test_frtib_return_facts_validate_against_the_tracked_variable_schema(tmp_pat
 
 def test_committed_frtib_documents_match_sources() -> None:
     sources = json.loads((_FIXTURE_ROOT / "SOURCES.json").read_text(encoding="utf-8"))
-    assert len(sources) == 12
+    assert len(sources) == 14
 
     for source in sources:
         pdf_path = _FIXTURE_ROOT / source["file"]

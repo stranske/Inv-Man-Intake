@@ -35,6 +35,7 @@ from typing import Any, cast
 from inv_man_intake.data.models import Document
 from inv_man_intake.docproc.review_returns import (
     extract_pdf_page_texts,
+    read_annual_return_table,
     read_monthly_return_table,
 )
 from inv_man_intake.emit.evidence_objects import (
@@ -580,6 +581,8 @@ def _with_performance_report_return_facts(
     pdf_warnings: list[str] = []
     seen_refs = set(result.artifact_refs)
     added_source_refs: list[str] = []
+    configured_reports: list[tuple[Document, str, str, Any]] = []
+    selected_frequency: str | None = None
 
     for report_doc, entry in report_entries:
         source_ref = f"{SOURCE_DIR_NAME}/{Path(report_doc.file_name).name}"
@@ -589,7 +592,6 @@ def _with_performance_report_return_facts(
 
         return_row = entry.get("return_row")
         return_column = entry.get("return_column")
-        currency = entry.get("currency")
         if (
             not isinstance(return_row, str)
             or not return_row.strip()
@@ -598,12 +600,28 @@ def _with_performance_report_return_facts(
         ):
             pdf_warnings.append(f"{PERIOD_RETURN_TABLE_NOT_FOUND_WARNING}:{report_doc.file_name}")
             continue
+
+        raw_frequency = entry.get("return_frequency", "M")
+        frequency = raw_frequency.strip().upper() if isinstance(raw_frequency, str) else None
+        if frequency not in ("M", "A"):
+            raise ValueError(
+                f"unsupported return_frequency {raw_frequency!r} for {report_doc.file_name}"
+            )
+        if selected_frequency is not None and frequency != selected_frequency:
+            raise ValueError("performance_report bundle may not mix return frequencies")
+        selected_frequency = frequency
+        configured_reports.append((report_doc, return_row, return_column, entry.get("currency")))
+
+    read_return_table = (
+        read_annual_return_table if selected_frequency == "A" else read_monthly_return_table
+    )
+    for report_doc, return_row, return_column, currency in configured_reports:
         pdf_bytes = _primary_document_bytes(
             document=report_doc,
             document_store=artifacts.document_store,
         )
         page_texts = extract_pdf_page_texts(pdf_bytes)
-        observation = read_monthly_return_table(
+        observation = read_return_table(
             page_texts,
             row_label=return_row,
             column_label=return_column,
@@ -625,10 +643,11 @@ def _with_performance_report_return_facts(
         )
 
     pdf_return_facts: list[dict[str, Any]] = []
-    if pdf_return_points:
+    if pdf_return_points and selected_frequency is not None:
         pdf_return_facts = build_period_return_facts(
             points=pdf_return_points,
             entity_ref=fund_entity_ref,
+            frequency=selected_frequency,
         )
         if not pdf_return_facts:
             pdf_warnings.append(PERIOD_RETURN_BASIS_OR_CURRENCY_WARNING)

@@ -31,6 +31,7 @@ PERIOD_RETURN_BASIS_OR_CURRENCY_WARNING = "facts:period_return:basis_or_currency
 _EVIDENCE_ID_PREFIX = "evidence:sha256:"
 _PERCENT_RATE_RE = re.compile(r"^(?:\d+(?:\.\d+)?|\.\d+)%$")
 _VALID_RETURN_BASES = frozenset({"net", "gross"})
+_VALID_PERIOD_FREQUENCIES = frozenset({"D", "W", "M", "Q", "A"})
 _CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 
 
@@ -158,10 +159,14 @@ def build_period_return_facts(
     entity_ref: str,
     file_hash: str | None = None,
     file_name: str | None = None,
+    frequency: str = "M",
 ) -> list[dict[str, Any]]:
-    """Build ``tracked-variable/v1`` period-return facts from resolved monthly points."""
+    """Build ``tracked-variable/v1`` return facts for a single period frequency."""
     if not entity_ref.strip():
         raise ValueError("entity_ref must be a non-empty canonical entity reference")
+    default_frequency = frequency.strip().upper() if isinstance(frequency, str) else None
+    if default_frequency not in _VALID_PERIOD_FREQUENCIES:
+        raise ValueError(f"frequency must be one of {sorted(_VALID_PERIOD_FREQUENCIES)}")
     default_file_hash: str | None = None
     if file_hash is not None:
         if not file_hash.strip():
@@ -175,7 +180,16 @@ def build_period_return_facts(
         default_file_name = safe_default_name
 
     normalized_points: list[dict[str, Any]] = []
+    selected_frequency: str | None = None
     for point in points:
+        raw_frequency = point.get("frequency", default_frequency)
+        point_frequency = raw_frequency.strip().upper() if isinstance(raw_frequency, str) else None
+        if point_frequency not in _VALID_PERIOD_FREQUENCIES:
+            return []
+        if selected_frequency is not None and selected_frequency != point_frequency:
+            raise ValueError("period return fact set may not mix frequencies")
+        selected_frequency = point_frequency
+
         raw_point_hash = point.get("file_hash")
         point_hash = (
             raw_point_hash.strip()
@@ -277,7 +291,7 @@ def build_period_return_facts(
             }
         )
 
-    if not normalized_points:
+    if selected_frequency is None:
         return []
 
     facts: list[dict[str, Any]] = []
@@ -290,6 +304,7 @@ def build_period_return_facts(
             entity_ref=entity_ref,
             file_hash=point_hash,
             period_end=period_end,
+            frequency=selected_frequency,
         )
         embedded_evidence = _build_embedded_evidence(
             variable_id=variable_id,
@@ -320,7 +335,7 @@ def build_period_return_facts(
                 "as_reported_value": point["as_reported_value"],
                 "as_reported_unit": point["as_reported_unit"],
                 "period_end": period_end,
-                "frequency": "M",
+                "frequency": selected_frequency,
                 "return_basis": point["return_basis"],
                 "currency": point["currency"],
                 "text_basis": "native",
@@ -370,9 +385,10 @@ def _period_return_variable_id(
     entity_ref: str,
     file_hash: str,
     period_end: str,
+    frequency: str,
 ) -> str:
     canonical = json.dumps(
-        [entity_ref, PERIOD_RETURN_ONTOLOGY_KEY, file_hash, period_end, "M"],
+        [entity_ref, PERIOD_RETURN_ONTOLOGY_KEY, file_hash, period_end, frequency],
         separators=(",", ":"),
         ensure_ascii=False,
     ).encode("utf-8")
