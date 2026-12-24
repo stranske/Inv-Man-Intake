@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -430,14 +431,25 @@ def normalize_entity_name(name: str) -> str:
     return normalized
 
 
+def _identity_digest(normalized_name: str) -> str:
+    return hashlib.sha256(normalized_name.encode("utf-8")).hexdigest()[:12]
+
+
+def _lossless_slug(normalized_name: str) -> str:
+    """Build a slug that preserves Unicode letters so distinct names stay distinct."""
+    slug = re.sub(r"[^\w]+", "_", normalized_name, flags=re.UNICODE).strip("_")
+    if slug:
+        return slug
+    return _identity_digest(normalized_name)
+
+
 def _stable_identifier(preferred: Any, fallback: Any, prefix: str) -> str:
     preferred_value = _as_non_empty_str(preferred)
     if preferred_value:
         return preferred_value
 
     fallback_value = normalize_entity_name(_as_non_empty_str(fallback))
-    slug = re.sub(r"[^a-z0-9]+", "_", fallback_value).strip("_")
-    return f"{prefix}_{slug or 'unknown'}"
+    return f"{prefix}_{_lossless_slug(fallback_value)}"
 
 
 def _normalized_name(name: str) -> str:
@@ -584,6 +596,13 @@ def _resolve_firm_id(
         )
     if unique_matches:
         return unique_matches[0]
+
+    existing = core_repository.get_firm(fallback_id)
+    if existing is not None and not _firm_has_alias(existing, normalized):
+        disambiguated = f"{fallback_id}__{_identity_digest(normalized)}"
+        if core_repository.get_firm(disambiguated) is not None:
+            raise ValueError(f"fallback firm_id={disambiguated!r} is already in use")
+        return disambiguated
     return fallback_id
 
 

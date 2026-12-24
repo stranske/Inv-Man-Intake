@@ -101,6 +101,66 @@ def test_name_variant_reuses_existing_firm_and_records_aliases() -> None:
     } in fund_aliases
 
 
+def test_distinct_names_do_not_share_ascii_collapsed_firm_id() -> None:
+    service = IngestionService()
+    repository, store = _registry()
+
+    emile = register_intake_bundle(
+        _bundle(
+            package_id="pkg_emile_001",
+            firm_name="Émile Partners",
+            fund_name="Émile Opportunities",
+        ),
+        service,
+        core_repository=repository,
+        document_store=store,
+    )
+    mile = register_intake_bundle(
+        _bundle(
+            package_id="pkg_mile_001",
+            firm_name="Mile Partners",
+            fund_name="Mile Opportunities",
+        ),
+        service,
+        core_repository=repository,
+        document_store=store,
+    )
+    assert emile.accepted is True
+    assert mile.accepted is True
+    assert service.get_record("pkg_emile_001").firm_id != service.get_record("pkg_mile_001").firm_id
+    assert repository.count_core_rows()[0] == 2
+
+    jp_service = IngestionService()
+    jp_repository, jp_store = _registry()
+    advisors = register_intake_bundle(
+        _bundle(
+            package_id="pkg_jp_advisors_001",
+            firm_name="株式会社アドバイザーズ",
+            fund_name="アドバイザーズ・オポチュニティ",
+        ),
+        jp_service,
+        core_repository=jp_repository,
+        document_store=jp_store,
+    )
+    bridge = register_intake_bundle(
+        _bundle(
+            package_id="pkg_jp_bridge_001",
+            firm_name="株式会社ブリッジキャピタル",
+            fund_name="ブリッジ・グロース",
+        ),
+        jp_service,
+        core_repository=jp_repository,
+        document_store=jp_store,
+    )
+    assert advisors.accepted is True
+    assert bridge.accepted is True
+    assert (
+        jp_service.get_record("pkg_jp_advisors_001").firm_id
+        != jp_service.get_record("pkg_jp_bridge_001").firm_id
+    )
+    assert jp_repository.count_core_rows()[0] == 2
+
+
 def test_distinct_firm_name_mints_fresh_entity() -> None:
     service = IngestionService()
     repository, store = _registry()
