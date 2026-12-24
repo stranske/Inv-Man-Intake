@@ -15,6 +15,7 @@ from inv_man_intake.data.models import Firm, Fund
 from inv_man_intake.data.repository import CoreRepository
 from inv_man_intake.intake.integration import (
     IntakeRegistrationResult,
+    _resolve_firm_id,
     normalize_entity_name,
     register_intake_bundle,
 )
@@ -127,7 +128,13 @@ def test_distinct_names_do_not_share_ascii_collapsed_firm_id() -> None:
     )
     assert emile.accepted is True
     assert mile.accepted is True
-    assert service.get_record("pkg_emile_001").firm_id != service.get_record("pkg_mile_001").firm_id
+    emile_firm_id = service.get_record("pkg_emile_001").firm_id
+    mile_firm_id = service.get_record("pkg_mile_001").firm_id
+    assert emile_firm_id == "firm_émile_partners"
+    assert mile_firm_id == "firm_mile_partners"
+    assert emile_firm_id != mile_firm_id
+    assert "__" not in emile_firm_id
+    assert "__" not in mile_firm_id
     assert repository.count_core_rows()[0] == 2
 
     jp_service = IngestionService()
@@ -154,11 +161,66 @@ def test_distinct_names_do_not_share_ascii_collapsed_firm_id() -> None:
     )
     assert advisors.accepted is True
     assert bridge.accepted is True
-    assert (
-        jp_service.get_record("pkg_jp_advisors_001").firm_id
-        != jp_service.get_record("pkg_jp_bridge_001").firm_id
-    )
+    advisors_firm_id = jp_service.get_record("pkg_jp_advisors_001").firm_id
+    bridge_firm_id = jp_service.get_record("pkg_jp_bridge_001").firm_id
+    assert advisors_firm_id == "firm_株式会社アドバイザーズ"
+    assert bridge_firm_id == "firm_株式会社ブリッジキャピタル"
+    assert advisors_firm_id != bridge_firm_id
+    assert "__" not in advisors_firm_id
+    assert "__" not in bridge_firm_id
     assert jp_repository.count_core_rows()[0] == 2
+
+
+def test_occupied_fallback_firm_id_mints_disambiguated_entity() -> None:
+    service = IngestionService()
+    repository, store = _registry()
+    received_at = "2026-03-04T08:20:00Z"
+    occupied_id = "firm_shared_fallback"
+    repository.create_firm(
+        Firm(
+            firm_id=occupied_id,
+            legal_name="First Entity",
+            aliases_json=json.dumps(
+                [{"name": "First Entity", "normalized": "first entity"}],
+            ),
+            created_at=received_at,
+        )
+    )
+
+    incoming_name = "Shared Fallback"
+    resolved_id = _resolve_firm_id(
+        core_repository=repository,
+        explicit_id="",
+        fallback_id=occupied_id,
+        name=incoming_name,
+    )
+    assert resolved_id.startswith(f"{occupied_id}__")
+    assert resolved_id != occupied_id
+
+    result = register_intake_bundle(
+        _bundle(
+            package_id="pkg_shared_fallback_001",
+            firm_name=incoming_name,
+            fund_name="Shared Fallback Fund",
+        ),
+        service,
+        core_repository=repository,
+        document_store=store,
+    )
+    assert result.accepted is True
+    assert service.get_record("pkg_shared_fallback_001").firm_id == resolved_id
+    assert repository.count_core_rows()[0] == 2
+
+    occupied = repository.get_firm(occupied_id)
+    assert occupied is not None
+    occupied_aliases = json.loads(occupied.aliases_json or "[]")
+    assert {"name": incoming_name, "normalized": normalize_entity_name(incoming_name)} not in (
+        occupied_aliases
+    )
+
+    incoming = repository.get_firm(resolved_id)
+    assert incoming is not None
+    assert incoming.legal_name == incoming_name
 
 
 def test_distinct_firm_name_mints_fresh_entity() -> None:
