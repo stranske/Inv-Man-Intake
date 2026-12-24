@@ -236,6 +236,58 @@ def test_annual_and_monthly_facts_at_same_period_end_have_distinct_ids() -> None
         build_period_return_facts(points=[annual_point, point], **source)
 
 
+def test_build_period_return_facts_rejects_invalid_frequencies() -> None:
+    source = {
+        "entity_ref": "fund:tsp_c_fund",
+        "file_hash": "c" * 64,
+        "file_name": "frtib-ipr-2025-12.pdf",
+    }
+    point = {
+        "period_end": "2025-12-31",
+        "as_reported_value": 17.85,
+        "page": 1,
+        "return_basis": "net",
+        "currency": "USD",
+    }
+    with pytest.raises(ValueError, match="frequency must be one of"):
+        build_period_return_facts(points=[point], frequency="weekly", **source)
+
+    invalid_point = {**point, "frequency": "monthly"}
+    assert build_period_return_facts(points=[invalid_point], **source) == []
+
+    (normalized,) = build_period_return_facts(
+        points=[{**point, "frequency": "A"}],
+        frequency=" a ",
+        **source,
+    )
+    assert normalized["frequency"] == "A"
+
+
+@pytest.mark.usefixtures("local_pdf_extraction")
+def test_run_pipeline_rejects_unsupported_return_frequency(tmp_path: Path) -> None:
+    bundle = json.loads(_BUNDLE.read_text(encoding="utf-8"))
+    entry = bundle["files"][0]
+    filename = entry["file_name"]
+    shutil.copyfile(_FIXTURES / filename, tmp_path / filename)
+    unsupported = {
+        **bundle,
+        "files": [{**entry, "return_frequency": "monthly"}],
+    }
+    bundle_path = tmp_path / "unsupported.json"
+    bundle_path.write_text(json.dumps(unsupported), encoding="utf-8")
+    with pytest.raises(ValueError, match="unsupported return_frequency"):
+        run_pipeline(bundle_path, output_dir=tmp_path / "bad")
+
+    normalized = {
+        **bundle,
+        "files": [{**entry, "return_frequency": " a "}],
+    }
+    bundle_path.write_text(json.dumps(normalized), encoding="utf-8")
+    result = run_pipeline(bundle_path, output_dir=tmp_path / "ok")
+    assert len(result.facts) == 1
+    assert result.facts[0]["frequency"] == "A"
+
+
 @pytest.mark.usefixtures("local_pdf_extraction")
 def test_mixed_report_frequencies_are_checked_only_for_configured_reports(tmp_path: Path) -> None:
     bundle = json.loads(_BUNDLE.read_text(encoding="utf-8"))
