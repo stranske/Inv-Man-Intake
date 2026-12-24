@@ -1,4 +1,4 @@
-"""Read monthly return tables from investment program review PDFs."""
+"""Read monthly and annual return tables from investment program review PDFs."""
 
 from __future__ import annotations
 
@@ -25,8 +25,13 @@ _MONTH_NAMES: dict[str, int] = {
     "december": 12,
 }
 
-_TITLE_RE = re.compile(
-    r"\b(" + "|".join(_MONTH_NAMES) + r")\s+(\d{4})\s+Returns\s+and\s+Benchmark\s+Differences\b",
+_MONTHLY_TITLE_RE = re.compile(
+    r"\b(?P<month>" + "|".join(_MONTH_NAMES) + r")\s+(?P<year>\d{4})"
+    r"\s+Returns\s+and\s+Benchmark\s+Differences\b",
+    re.IGNORECASE,
+)
+_ANNUAL_TITLE_RE = re.compile(
+    r"\b(?P<year>\d{4})\s+Annu\s*al\s+Returns\s+and\s+Benchmark\s+Differences\b",
     re.IGNORECASE,
 )
 _ANY_TABLE_TITLE_RE = re.compile(
@@ -40,14 +45,17 @@ _BARE_OR_PERCENT_CELL_RE = re.compile(r"\s*([+\-\u2212]?(?:\d+(?:\.\d+)?|\.\d+))
 
 
 @dataclass(frozen=True)
-class MonthlyReturnObservation:
-    """One monthly return extracted from a review PDF table with page provenance."""
+class ReturnObservation:
+    """One period return extracted from a review PDF table with page provenance."""
 
     page_index: int
     period_end: str
     as_reported_value: float
     return_basis: str
     excerpt: str
+
+
+MonthlyReturnObservation = ReturnObservation
 
 
 def extract_pdf_page_texts(
@@ -94,7 +102,7 @@ def read_monthly_return_table(
     *,
     row_label: str,
     column_label: str,
-) -> MonthlyReturnObservation | None:
+) -> ReturnObservation | None:
     """Read one monthly return cell from ``<Month> <Year> Returns and Benchmark Differences``.
 
     Returns the zero-based page index, the ISO ``YYYY-MM-DD`` period end (last
@@ -103,6 +111,25 @@ def read_monthly_return_table(
     matched row text as the excerpt; or ``None`` when no matching table, row,
     or column is found.
     """
+    return _read_return_table(page_texts, row_label, column_label, _MONTHLY_TITLE_RE)
+
+
+def read_annual_return_table(
+    page_texts: Sequence[str],
+    *,
+    row_label: str,
+    column_label: str,
+) -> ReturnObservation | None:
+    """Read a calendar-year return from the annual table, with a December 31 period end."""
+    return _read_return_table(page_texts, row_label, column_label, _ANNUAL_TITLE_RE)
+
+
+def _read_return_table(
+    page_texts: Sequence[str],
+    row_label: str,
+    column_label: str,
+    title_pattern: re.Pattern[str],
+) -> ReturnObservation | None:
     normalized_row = " ".join(row_label.split())
     normalized_column = " ".join(column_label.split()).casefold()
     if not normalized_row or not normalized_column:
@@ -117,7 +144,7 @@ def read_monthly_return_table(
     for page_index, page_text in enumerate(page_texts):
         if not page_text:
             continue
-        for title_match in _TITLE_RE.finditer(page_text):
+        for title_match in title_pattern.finditer(page_text):
             next_title = _ANY_TABLE_TITLE_RE.search(page_text, title_match.end())
             table_end = next_title.start() if next_title is not None else len(page_text)
             table_text = page_text[title_match.end() : table_end]
@@ -151,13 +178,14 @@ def read_monthly_return_table(
             if len(values) <= column_index:
                 continue
 
-            month = _MONTH_NAMES[title_match.group(1).casefold()]
-            year = int(title_match.group(2))
+            month_name = title_match.groupdict().get("month")
+            month = _MONTH_NAMES[month_name.casefold()] if month_name is not None else 12
+            year = int(title_match["year"])
             last_day = calendar.monthrange(year, month)[1]
             period_end = f"{year:04d}-{month:02d}-{last_day:02d}"
             excerpt = " ".join(table_text[row_match.start() : cursor].split())
 
-            return MonthlyReturnObservation(
+            return ReturnObservation(
                 page_index=page_index,
                 period_end=period_end,
                 as_reported_value=values[column_index],
@@ -189,6 +217,8 @@ def _row_label_pattern(row_label: str) -> re.Pattern[str]:
 
 __all__ = [
     "MonthlyReturnObservation",
+    "ReturnObservation",
     "extract_pdf_page_texts",
+    "read_annual_return_table",
     "read_monthly_return_table",
 ]
