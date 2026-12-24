@@ -67,7 +67,7 @@ class PrimaryRegexExtractionProvider:
         fields: list[ExtractedField] = []
         schedule_fields = _management_fee_schedule_fields(decoded, source_doc_id)
         schedule_emitted = schedule_fields is not None
-        if schedule_emitted:
+        if schedule_fields is not None:
             fields.extend(schedule_fields)
 
         for key, pattern in self._PATTERNS:
@@ -159,7 +159,7 @@ def management_fee_dedup_key(field: ExtractedField) -> str:
     step = management_fee_schedule_step(field)
     if step is not None:
         return f"{field.key}:{step[0]}"
-    return field.key
+    return str(field.key)
 
 
 def _management_fee_schedule_fields(
