@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
-
 from inv_man_intake.extraction.providers.base import (
     ExtractedDocumentResult,
     ExtractionProvider,
@@ -57,24 +55,6 @@ def test_primary_provider_extracts_expected_baseline_keys() -> None:
     assert "terms.performance_fee" in keys
     assert "strategy.name" in keys
     assert "benchmark.name" in keys
-
-
-@pytest.mark.parametrize(
-    ("raw", "expected"),
-    [
-        ("macro We trade global rates", "macro"),
-        ("macro; We trade global rates", "macro"),
-        ("Equity page 99", "Equity"),
-    ],
-)
-def test_primary_provider_caps_strategy_asset_class_before_prose(raw: str, expected: str) -> None:
-    provider = PrimaryRegexExtractionProvider()
-    result = provider.extract(
-        source_doc_id="doc_asset_class",
-        content=f"Strategy asset class: {raw}\n".encode(),
-    )
-    fields = {field.key: field for field in result.fields}
-    assert fields["strategy.asset_class"].value == expected
 
 
 def test_primary_provider_preserves_complete_aum_text_for_downstream_validation() -> None:

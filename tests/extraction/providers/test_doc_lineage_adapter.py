@@ -169,6 +169,32 @@ def test_adapter_ignores_unrelated_percentages_near_fee_text() -> None:
     assert "8.5%" not in fee_fields[1].value
 
 
+@pytest.mark.parametrize(
+    ("span_text", "expected"),
+    [
+        ("Strategy asset class: macro We trade global rates across G10", "macro"),
+        ("Strategy asset class: macro; We trade global rates across G10", "macro"),
+        ("Strategy asset class: Equity page 99", "Equity"),
+    ],
+)
+def test_adapter_caps_strategy_asset_class_before_inline_prose(
+    span_text: str, expected: str
+) -> None:
+    document = _Document(
+        spans=[_Span(span_text, 1, (1, 2, 3, 4))],
+        coverage=_Coverage(1, 0, 0),
+    )
+    provider = DocLineageExtractionProvider(
+        extractor=lambda *_args, **_kwargs: document,
+        cache_factory=lambda: object(),
+    )
+
+    result = provider.extract("doc-asset-class-cap", b"%PDF-test")
+
+    fields = {field.key: field for field in result.fields}
+    assert fields["strategy.asset_class"].value == expected
+
+
 def test_adapter_maps_collapsed_labels_without_cross_page_values() -> None:
     document = _Document(
         spans=[
