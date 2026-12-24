@@ -1936,7 +1936,11 @@ def test_ingest_score_unsupported_asset_class_is_unavailable(tmp_path: Path) -> 
 
 
 def test_ingest_invalid_asset_class_enqueues_review(tmp_path: Path) -> None:
+    from tests.conftest import ensure_extraction_doc_lineage
+
     from inv_man_intake.workflow_validation import load_validation_queue, queue_replay_key
+
+    ensure_extraction_doc_lineage()
 
     prose_bundle = _write_score_bundle(
         tmp_path,
