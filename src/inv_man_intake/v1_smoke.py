@@ -82,6 +82,7 @@ from inv_man_intake.performance.characterize import (
     characterize_series,
     gate_scoring_submission,
     require_operator_confirmation,
+    workbook_currency_requires_operator_review,
 )
 from inv_man_intake.performance.conflict_resolver import (
     DEFAULT_ESCALATION_THRESHOLD_PERCENT,
@@ -162,6 +163,7 @@ class _FanoutTraceSink:
 
 OPERATOR_CONFIRMATION_SCHEMA = "operator-confirmation/v1"
 _OPERATOR_CONFIRMATION_REASON = "operator_confirmation_required"
+SCORING_CURRENCY_NOT_CONVERTED_WARNING = "scoring:currency_not_converted"
 _EVIDENCE_HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
@@ -773,6 +775,7 @@ def _run_pipeline_stages(
                 normalized.monthly,
                 metrics,
                 source_names=source_names,
+                workbook_monthly_metadata=performance_workbook_monthly_metadata,
                 standard_library=load_standard_element_library(
                     DEFAULT_STANDARD_ELEMENT_LIBRARY_PATH
                 ),
@@ -851,6 +854,7 @@ def _run_pipeline_stages(
         # ``_evidence_backed_score_components``) and stays unavailable when that
         # evidence is below the documented minimum thresholds.
         score = None
+        score_warnings: list[str] = []
         formatted_explainability = _unavailable_explainability(
             "evidence_backed_score_components_unavailable"
         )
@@ -863,6 +867,7 @@ def _run_pipeline_stages(
                     record=record,
                     file_entries=file_entries,
                 ),
+                score_warnings=score_warnings,
             )
             if derived is not None and characterization is not None:
                 try:
@@ -919,6 +924,15 @@ def _run_pipeline_stages(
                     formatted_explainability = format_explainability_payload(
                         production_explainability
                     )
+            if (
+                score is None
+                and normalized is not None
+                and workbook_currency_requires_operator_review(
+                    normalized.monthly,
+                    performance_workbook_monthly_metadata,
+                )
+            ):
+                score_warnings.append(SCORING_CURRENCY_NOT_CONVERTED_WARNING)
         if smoke_mode:
             assert metrics is not None and characterization is not None
             components = _score_components(metrics.benchmark_correlation)
@@ -1023,7 +1037,7 @@ def _run_pipeline_stages(
         performance_workbook=workbook_document,
         performance_workbook_monthly_metadata=performance_workbook_monthly_metadata,
         visual_artifacts=tuple(visual_artifacts),
-        visual_warnings=tuple(visual_warnings),
+        visual_warnings=(*visual_warnings, *score_warnings),
     )
 
 
@@ -2061,6 +2075,7 @@ _AUM_WITH_UNIT = re.compile(
     re.IGNORECASE,
 )
 _AUM_UNITLESS = re.compile(rf"\s*\$?\s*(?P<amount>{_AUM_AMOUNT})\s*\Z")
+_AUM_CURRENCY_PREFIX = re.compile(r"^(?P<currency>[A-Z]{3})\s+(?P<rest>.+)$", re.IGNORECASE)
 
 
 def _parse_aum(value: str) -> float | None:
@@ -2090,6 +2105,25 @@ def _parse_aum(value: str) -> float | None:
     return float(unitless.group("amount").replace(",", ""))
 
 
+def _parse_aum_with_currency(value: str) -> tuple[float, str] | None:
+    """Parse a single AUM amount and its declared currency without FX conversion."""
+
+    currency = "USD"
+    text = value.strip()
+    if text.startswith("€"):
+        currency = "EUR"
+        text = text[1:].strip()
+    else:
+        prefix = _AUM_CURRENCY_PREFIX.match(text)
+        if prefix is not None:
+            currency = prefix.group("currency").upper()
+            text = prefix.group("rest").strip()
+    amount = _parse_aum(text)
+    if amount is None:
+        return None
+    return amount, currency
+
+
 def _unavailable_explainability(reason: str) -> dict[str, object]:
     return {"status": "unavailable", "overall_score": None, "reason": reason}
 
@@ -2099,6 +2133,7 @@ def _evidence_backed_score_components(
     extraction: ExtractedDocumentResult,
     metrics: Any,
     workbook_ref: str,
+    score_warnings: list[str] | None = None,
 ) -> _DerivedScoring | None:
     """Map extracted fields and workbook metrics to the five score components.
 
@@ -2137,8 +2172,15 @@ def _evidence_backed_score_components(
         return None
     net_return = _parse_percent(fields["performance.net_return_1y"].value)
     fee = _parse_percent(fields["terms.management_fee"].value)
-    aum = _parse_aum(fields["operations.aum"].value)
-    if net_return is None or fee is None or aum is None or aum <= 0:
+    parsed_aum = _parse_aum_with_currency(fields["operations.aum"].value)
+    if net_return is None or fee is None or parsed_aum is None:
+        return None
+    aum, aum_currency = parsed_aum
+    if aum <= 0:
+        return None
+    if aum_currency != "USD":
+        if score_warnings is not None:
+            score_warnings.append(SCORING_CURRENCY_NOT_CONVERTED_WARNING)
         return None
 
     by_key = {field.key: field for field in key_fields}

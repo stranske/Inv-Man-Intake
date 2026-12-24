@@ -1421,13 +1421,25 @@ def test_ingest_rejected_registration_stops_before_extraction(
 
 
 def _write_performance_workbook(
-    path: Path, rows: list[tuple[object, ...]], *, include_frequency: bool = False
+    path: Path,
+    rows: list[tuple[object, ...]],
+    *,
+    include_frequency: bool = False,
+    include_return_basis: bool = False,
+    include_currency: bool = False,
 ) -> None:
     from openpyxl import Workbook
 
+    headers: list[str] = ["as_of", "value"]
+    if include_frequency:
+        headers.append("frequency")
+    if include_return_basis:
+        headers.append("return_basis")
+    if include_currency:
+        headers.append("currency")
     workbook = Workbook()
     sheet = workbook.active
-    sheet.append(("as_of", "value", "frequency") if include_frequency else ("as_of", "value"))
+    sheet.append(tuple(headers))
     for row in rows:
         sheet.append(row)
     workbook.save(path)
@@ -1569,11 +1581,15 @@ def _write_score_bundle(
     name: str,
     rows: list | None = None,
     pdf_replacements: tuple[tuple[bytes, bytes], ...] = (),
+    include_return_basis: bool = False,
+    include_currency: bool = False,
 ) -> Path:
     bundle_path = _write_external_layout_bundle(tmp_path / name)
     _write_performance_workbook(
         bundle_path.parent / "summit_arc_track_record.xlsx",
         _SCORE_ROWS if rows is None else rows,
+        include_return_basis=include_return_basis,
+        include_currency=include_currency,
     )
     if pdf_replacements:
         pdf_path = bundle_path.parent / "summit_arc_investment_update.pdf"
@@ -2001,6 +2017,78 @@ def _write_operator_confirmation(
         payload["note"] = note
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return path
+
+
+def test_ingest_eur_workbook_requires_currency_confirmation(tmp_path: Path) -> None:
+    from inv_man_intake.workflow_validation import load_validation_queue, queue_replay_key
+
+    eur_rows = [
+        (as_of, value, "net", currency) for as_of, value in _SCORE_ROWS for currency in ("EUR",)
+    ]
+    eur_bundle = _write_score_bundle(
+        tmp_path,
+        name="bundle-eur",
+        rows=eur_rows,
+        include_return_basis=True,
+        include_currency=True,
+    )
+    eur_out = tmp_path / "out-eur"
+    eur_run = _run_score(eur_bundle, eur_out)
+    assert eur_run["performance"]["status"] == "available"
+    assert eur_run["final_score"] is None
+    assert eur_run["explainability"]["status"] == "unavailable"
+    assert eur_run["explainability"]["reason"] == "operator_confirmation_required"
+    assert any(w["code"] == "scoring:unavailable" for w in eur_run["warnings"])
+    assert any(w["code"] == "scoring:currency_not_converted" for w in eur_run["warnings"])
+
+    eur_queue = load_validation_queue(eur_out / "validation-queue.json")
+    assert len(eur_queue) == 1
+    eur_item = eur_queue[0]
+    assert eur_item.escalation_reason == "operator_confirmation_required"
+    assert eur_item.item_id == queue_replay_key(
+        eur_item.package_id, "operator_confirmation_required"
+    )
+    assert eur_item.details is not None
+    assert eur_item.details["tag"] == "currency_noted"
+    assert any(
+        str(entry).startswith("workbook_currency:") for entry in eur_item.details["evidence"]
+    )
+
+    usd_rows = [(as_of, value, "net", "USD") for as_of, value in _SCORE_ROWS]
+    usd_bundle = _write_score_bundle(
+        tmp_path,
+        name="bundle-usd",
+        rows=usd_rows,
+        include_return_basis=True,
+        include_currency=True,
+    )
+    usd_run = _run_score(usd_bundle, tmp_path / "out-usd")
+    assert isinstance(usd_run["final_score"], float)
+    assert usd_run["explainability"]["overall_score"] == pytest.approx(usd_run["final_score"])
+    assert not any(w["code"] == "scoring:currency_not_converted" for w in usd_run["warnings"])
+
+    mixed_rows = [
+        ("2024-01-31", 0.12, "net", "USD"),
+        ("2024-02-29", -0.07, "net", "EUR"),
+        ("2024-03-31", 0.03, "net", "EUR"),
+    ]
+    mixed_bundle = _write_score_bundle(
+        tmp_path,
+        name="bundle-mixed-fx",
+        rows=mixed_rows,
+        include_return_basis=True,
+        include_currency=True,
+    )
+    mixed_out = tmp_path / "out-mixed-fx"
+    mixed_run = _run_score(mixed_bundle, mixed_out)
+    assert mixed_run["final_score"] is None
+    assert mixed_run["explainability"]["reason"] == "operator_confirmation_required"
+    mixed_queue = load_validation_queue(mixed_out / "validation-queue.json")
+    assert mixed_queue[0].details is not None
+    assert mixed_queue[0].details["tag"] == "currency_noted"
+    assert any(
+        entry.startswith("workbook_currency:mixed:") for entry in mixed_queue[0].details["evidence"]
+    )
 
 
 def test_ingest_score_nonstandard_series_requires_operator_confirmation(

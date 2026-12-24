@@ -94,6 +94,56 @@ def test_metrics_are_byte_identical_to_deterministic_output() -> None:
     assert characterization.metrics.to_canonical_dict() == metrics.to_canonical_dict()
 
 
+def test_workbook_eur_metadata_tags_currency_noted() -> None:
+    series = _monthly_series(
+        (
+            (date(2025, 1, 31), 0.02),
+            (date(2025, 2, 28), 0.03),
+        )
+    )
+    metrics = compute_metrics(PerformancePayload(monthly=series))
+    metadata = {
+        "2025-01-31": {"currency": "EUR", "sheet": "Returns", "row": 2},
+        "2025-02-28": {"currency": "EUR", "sheet": "Returns", "row": 3},
+    }
+
+    characterization = characterize_series(series, metrics, workbook_monthly_metadata=metadata)
+
+    assert characterization.tag == "currency_noted"
+    assert "workbook_currency:EUR" in characterization.evidence
+    assert characterization.requires_operator_confirmation is True
+
+
+def test_workbook_usd_metadata_stays_standard() -> None:
+    series = _monthly_series(((date(2025, 1, 31), 0.02),))
+    metrics = compute_metrics(PerformancePayload(monthly=series))
+    metadata = {"2025-01-31": {"currency": "USD", "sheet": "Returns", "row": 2}}
+
+    characterization = characterize_series(series, metrics, workbook_monthly_metadata=metadata)
+
+    assert characterization.tag == "standard"
+    assert characterization.requires_operator_confirmation is False
+
+
+def test_workbook_mixed_currency_metadata_tags_currency_noted() -> None:
+    series = _monthly_series(
+        (
+            (date(2025, 1, 31), 0.02),
+            (date(2025, 2, 28), 0.03),
+        )
+    )
+    metrics = compute_metrics(PerformancePayload(monthly=series))
+    metadata = {
+        "2025-01-31": {"currency": "USD", "sheet": "Returns", "row": 2},
+        "2025-02-28": {"currency": "EUR", "sheet": "Returns", "row": 3},
+    }
+
+    characterization = characterize_series(series, metrics, workbook_monthly_metadata=metadata)
+
+    assert characterization.tag == "currency_noted"
+    assert any(entry.startswith("workbook_currency:mixed:") for entry in characterization.evidence)
+
+
 def test_short_currency_keywords_require_token_boundary() -> None:
     series = _monthly_series(
         (

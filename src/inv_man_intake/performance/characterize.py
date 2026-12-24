@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
@@ -51,6 +51,8 @@ _TAG_PRIORITY: tuple[CharacterizationTag, ...] = (
     "currency_noted",
     "composite",
 )
+_STANDARD_WORKBOOK_RETURN_CURRENCY = frozenset({"USD"})
+
 _KEYWORD_TAGS: tuple[tuple[CharacterizationTag, tuple[str, ...]], ...] = (
     ("pro_forma", ("pro forma", "pro-forma", "proforma")),
     ("blended", ("blended", "blend")),
@@ -95,12 +97,56 @@ class _LlmCharacterizationPayload(BaseModel):
         return value
 
 
+def workbook_return_currencies(
+    series: PerformanceSeries,
+    workbook_monthly_metadata: Mapping[str, Mapping[str, Any]] | None,
+) -> frozenset[str]:
+    """Collect ISO currency codes declared on workbook rows aligned to ``series``."""
+
+    if not workbook_monthly_metadata:
+        return frozenset()
+    currencies: set[str] = set()
+    for point in series.points:
+        row_meta = workbook_monthly_metadata.get(point.as_of.isoformat(), {})
+        raw = row_meta.get("currency")
+        if raw is not None and str(raw).strip():
+            currencies.add(str(raw).strip().upper())
+    return frozenset(currencies)
+
+
+def workbook_currency_requires_operator_review(
+    series: PerformanceSeries,
+    workbook_monthly_metadata: Mapping[str, Mapping[str, Any]] | None,
+) -> bool:
+    """Return whether workbook currency metadata is non-USD or mixed."""
+
+    currencies = workbook_return_currencies(series, workbook_monthly_metadata)
+    return bool(currencies) and currencies != _STANDARD_WORKBOOK_RETURN_CURRENCY
+
+
+def workbook_currency_characterization_evidence(
+    series: PerformanceSeries,
+    workbook_monthly_metadata: Mapping[str, Mapping[str, Any]] | None,
+) -> tuple[str, ...]:
+    """Build deterministic evidence strings for workbook currency review."""
+
+    currencies = workbook_return_currencies(series, workbook_monthly_metadata)
+    if not currencies or currencies == _STANDARD_WORKBOOK_RETURN_CURRENCY:
+        return ()
+    if len(currencies) > 1:
+        ordered = ",".join(sorted(currencies))
+        return (f"workbook_currency:mixed:{ordered}",)
+    only = next(iter(currencies))
+    return (f"workbook_currency:{only}",)
+
+
 def characterize_series(
     series: PerformanceSeries,
     metrics: PerformanceMetrics,
     *,
     source_notes: Sequence[str] = (),
     source_names: Sequence[str] = (),
+    workbook_monthly_metadata: Mapping[str, Mapping[str, Any]] | None = None,
     standard_library: StandardElementLibrary | None = None,
     operator_confirmed: bool = False,
     consent: EgressConsent | None = None,
@@ -118,6 +164,7 @@ def characterize_series(
         metrics=metrics,
         source_notes=tuple(source_notes),
         source_names=tuple(source_names),
+        workbook_monthly_metadata=workbook_monthly_metadata,
         doc_types=doc_types,
         operator_confirmed=operator_confirmed,
     )
@@ -178,6 +225,7 @@ def _deterministic_characterization(
     metrics: PerformanceMetrics,
     source_notes: tuple[str, ...],
     source_names: tuple[str, ...],
+    workbook_monthly_metadata: Mapping[str, Mapping[str, Any]] | None,
     doc_types: tuple[str, ...],
     operator_confirmed: bool,
 ) -> SeriesCharacterization:
@@ -187,6 +235,12 @@ def _deterministic_characterization(
     if missing_months:
         matched_tags.append("backfilled")
         evidence = (*evidence, f"missing_months:{len(missing_months)}")
+    workbook_currency_evidence = workbook_currency_characterization_evidence(
+        series, workbook_monthly_metadata
+    )
+    if workbook_currency_evidence:
+        matched_tags.append("currency_noted")
+        evidence = (*evidence, *workbook_currency_evidence)
     tag = _highest_priority_tag(matched_tags)
     if tag is None:
         return SeriesCharacterization(
