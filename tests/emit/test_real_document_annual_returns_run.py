@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import subprocess
+import sys
 from io import BytesIO
 from pathlib import Path
 
@@ -20,6 +23,34 @@ from inv_man_intake.run import PERIOD_RETURN_TABLE_NOT_FOUND_WARNING, run_pipeli
 _FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "real_documents" / "frtib_c_fund"
 _BUNDLE = _FIXTURES / "bundle_annual.json"
 _SCHEMAS = Path(__file__).resolve().parents[2] / "docs" / "contracts" / "schemas"
+_DICTIONARY = (
+    Path(__file__).resolve().parents[2] / "docs" / "contracts" / "dictionary" / "terms.json"
+)
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def _emit_real_document_annual_returns_run(out_dir: Path) -> None:
+    env = dict(os.environ)
+    python_bin = str(Path(sys.executable).parent)
+    env["PATH"] = f"{python_bin}{os.pathsep}{env.get('PATH', '')}"
+    completed = subprocess.run(
+        ["bash", "scripts/emit_real_document_annual_returns_run.sh", str(out_dir)],
+        cwd=_repo_root(),
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, (completed.stdout, completed.stderr)
+
+
+def _dictionary_allows_annual_period_return() -> bool:
+    terms = json.loads(_DICTIONARY.read_text(encoding="utf-8"))["terms"]
+    frequencies = terms.get("perf.period_return", {}).get("frequencies", [])
+    return "A" in frequencies
 
 
 def _extract_with_pypdf(content: bytes) -> list[str]:
@@ -91,6 +122,35 @@ def test_december_reports_give_three_calendar_year_net_returns(tmp_path: Path) -
 @pytest.mark.usefixtures("production_extraction_extra")
 def test_annual_return_run_with_production_extractor(tmp_path: Path) -> None:
     _assert_annual_run(tmp_path)
+
+
+@pytest.mark.usefixtures("production_extraction_extra")
+def test_annual_returns_validate_with_the_dictionary(tmp_path: Path) -> None:
+    if not _dictionary_allows_annual_period_return():
+        pytest.skip("waits for stranske/Workflows#6018 (frequency A) to arrive by template sync")
+
+    out_dir = tmp_path / "run"
+    _emit_real_document_annual_returns_run(out_dir)
+    facts_path = out_dir / "facts.json"
+    assert facts_path.is_file()
+
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "scripts/validate_run_contract.py",
+            "--fact-set",
+            str(facts_path),
+            "--schema-dir",
+            str(_SCHEMAS),
+            "--dictionary",
+            str(_DICTIONARY),
+        ],
+        cwd=_repo_root(),
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, (completed.stdout, completed.stderr)
 
 
 def test_annual_table_can_have_split_title_and_does_not_read_monthly_row() -> None:
