@@ -1951,6 +1951,59 @@ def test_ingest_score_unsupported_asset_class_is_unavailable(tmp_path: Path) -> 
     assert any(w["code"] == "scoring:unavailable" for w in run["warnings"])
 
 
+def test_ingest_invalid_asset_class_enqueues_review(tmp_path: Path) -> None:
+    from tests.conftest import ensure_extraction_doc_lineage
+
+    from inv_man_intake.workflow_validation import load_validation_queue, queue_replay_key
+
+    ensure_extraction_doc_lineage()
+
+    prose_bundle = _write_score_bundle(
+        tmp_path,
+        name="bundle-macro-prose",
+        pdf_replacements=((b"credit", b"macro We trade global rates across G10"),),
+    )
+    prose_run = _run_score(prose_bundle, tmp_path / "out-macro-prose")
+    prose_fields = {field["key"]: field["value"] for field in prose_run["fields"]}
+    assert prose_fields["strategy.asset_class"] == "macro"
+    assert isinstance(prose_run["final_score"], float)
+    assert not any(
+        item.escalation_reason == "evidence_backed_scoring_blocked"
+        for item in load_validation_queue(tmp_path / "out-macro-prose" / "validation-queue.json")
+    )
+
+    semicolon_bundle = _write_score_bundle(
+        tmp_path,
+        name="bundle-macro-semicolon",
+        pdf_replacements=((b"credit", b"macro; We trade global rates across G10"),),
+    )
+    semicolon_run = _run_score(semicolon_bundle, tmp_path / "out-macro-semicolon")
+    semicolon_fields = {field["key"]: field["value"] for field in semicolon_run["fields"]}
+    assert semicolon_fields["strategy.asset_class"] == "macro"
+    assert isinstance(semicolon_run["final_score"], float)
+
+    invalid_bundle = _write_score_bundle(
+        tmp_path,
+        name="bundle-banana-prose",
+        pdf_replacements=((b"credit", b"banana extra prose"),),
+    )
+    invalid_out = tmp_path / "out-banana-prose"
+    invalid_run = _run_score(invalid_bundle, invalid_out)
+    assert invalid_run["final_score"] is None
+    assert invalid_run["explainability"]["reason"] == "evidence_backed_score_components_unavailable"
+    queue_items = load_validation_queue(invalid_out / "validation-queue.json")
+    blocked = [
+        item for item in queue_items if item.escalation_reason == "evidence_backed_scoring_blocked"
+    ]
+    assert len(blocked) == 1
+    item = blocked[0]
+    assert item.item_id == queue_replay_key(
+        invalid_run["inputs"]["package_id"], "evidence_backed_scoring_blocked"
+    )
+    assert item.details is not None
+    assert item.details["blocking_field_keys"] == ["strategy.asset_class"]
+
+
 def test_ingest_score_ambiguous_aum_is_unavailable(tmp_path: Path) -> None:
     # Two AUM amounts in the submitted document cannot be resolved to one
     # operational input, so production scoring must not guess: it stays
