@@ -2091,6 +2091,23 @@ def test_ingest_eur_workbook_requires_currency_confirmation(tmp_path: Path) -> N
     )
 
 
+def test_ingest_eur_workbook_deliberate_break_without_workbook_currency_metadata_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deliberate-break guard (#1197): EUR ingest must pass workbook currency into characterization."""
+
+    real_characterize = v1_smoke.characterize_series
+
+    def characterize_without_workbook_metadata(*args: object, **kwargs: object) -> object:
+        kwargs = dict(kwargs)
+        kwargs.pop("workbook_monthly_metadata", None)
+        return real_characterize(*args, **kwargs)
+
+    monkeypatch.setattr(v1_smoke, "characterize_series", characterize_without_workbook_metadata)
+    with pytest.raises(AssertionError):
+        test_ingest_eur_workbook_requires_currency_confirmation(tmp_path)
+
+
 def test_ingest_score_nonstandard_series_requires_operator_confirmation(
     tmp_path: Path,
 ) -> None:
