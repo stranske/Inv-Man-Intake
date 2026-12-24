@@ -2137,12 +2137,22 @@ def test_ingest_eur_workbook_requires_currency_confirmation(tmp_path: Path) -> N
     mixed_out = tmp_path / "out-mixed-fx"
     mixed_run = _run_score(mixed_bundle, mixed_out)
     assert mixed_run["final_score"] is None
+    assert mixed_run["explainability"]["status"] == "unavailable"
     assert mixed_run["explainability"]["reason"] == "operator_confirmation_required"
+    assert any(w["code"] == "scoring:unavailable" for w in mixed_run["warnings"])
+    assert any(w["code"] == "scoring:currency_not_converted" for w in mixed_run["warnings"])
     mixed_queue = load_validation_queue(mixed_out / "validation-queue.json")
-    assert mixed_queue[0].details is not None
-    assert mixed_queue[0].details["tag"] == "currency_noted"
+    assert len(mixed_queue) == 1
+    mixed_item = mixed_queue[0]
+    assert mixed_item.escalation_reason == "operator_confirmation_required"
+    assert mixed_item.item_id == queue_replay_key(
+        mixed_item.package_id, "operator_confirmation_required"
+    )
+    assert mixed_item.details is not None
+    assert mixed_item.state == "pending_triage"
+    assert mixed_item.details["tag"] == "currency_noted"
     assert any(
-        entry.startswith("workbook_currency:mixed:") for entry in mixed_queue[0].details["evidence"]
+        entry.startswith("workbook_currency:mixed:") for entry in mixed_item.details["evidence"]
     )
 
 
