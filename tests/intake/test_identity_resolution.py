@@ -171,6 +171,33 @@ def test_distinct_names_do_not_share_ascii_collapsed_firm_id() -> None:
     assert jp_repository.count_core_rows()[0] == 2
 
 
+def test_symbol_only_firm_names_receive_distinct_digest_ids() -> None:
+    service = IngestionService()
+    repository, store = _registry()
+
+    first = register_intake_bundle(
+        _bundle(package_id="pkg_symbol_a", firm_name="@@@", fund_name="Fund A"),
+        service,
+        core_repository=repository,
+        document_store=store,
+    )
+    second = register_intake_bundle(
+        _bundle(package_id="pkg_symbol_b", firm_name="###", fund_name="Fund B"),
+        service,
+        core_repository=repository,
+        document_store=store,
+    )
+
+    assert first.accepted is True
+    assert second.accepted is True
+    first_id = service.get_record("pkg_symbol_a").firm_id
+    second_id = service.get_record("pkg_symbol_b").firm_id
+    assert first_id.startswith("firm_")
+    assert second_id.startswith("firm_")
+    assert first_id != second_id
+    assert repository.count_core_rows()[0] == 2
+
+
 def test_occupied_fallback_firm_id_mints_disambiguated_entity() -> None:
     service = IngestionService()
     repository, store = _registry()
