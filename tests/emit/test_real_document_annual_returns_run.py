@@ -144,13 +144,15 @@ def test_december_annual_returns_deliberate_break_without_annual_title_pattern(
             review_returns._MONTHLY_TITLE_RE,
         )
 
+    original_annual_reader = review_returns.read_annual_return_table
     monkeypatch.setattr(review_returns, "read_annual_return_table", monthly_only_annual_table)
     monkeypatch.setattr(run_module, "read_annual_return_table", monthly_only_annual_table)
     broken = tmp_path / "broken"
     with pytest.raises(AssertionError):
         _assert_annual_run(broken)
 
-    monkeypatch.undo()
+    monkeypatch.setattr(review_returns, "read_annual_return_table", original_annual_reader)
+    monkeypatch.setattr(run_module, "read_annual_return_table", original_annual_reader)
     restored = tmp_path / "restored"
     _assert_annual_run(restored)
 
