@@ -115,6 +115,59 @@ def test_adapter_uses_upstream_ocr_for_one_scanned_page() -> None:
     assert fields["operations.aum"].method == "doc-lineage:ocr"
 
 
+def test_adapter_preserves_stepped_management_fee_schedule() -> None:
+    document = _Document(
+        spans=[
+            _Span(
+                "Management Fee: 1.75% during the Commitment Period and 1.25% thereafter",
+                1,
+                (1, 2, 3, 4),
+            ),
+        ],
+        coverage=_Coverage(1, 0, 0),
+    )
+    provider = DocLineageExtractionProvider(
+        extractor=lambda *_args, **_kwargs: document,
+        cache_factory=lambda: object(),
+    )
+
+    result = provider.extract("doc-schedule", b"%PDF-test")
+
+    fee_fields = [field for field in result.fields if field.key == "terms.management_fee"]
+    assert len(fee_fields) == 2
+    assert [field.value for field in fee_fields] == ["1.75%", "1.25%"]
+    assert [field.snippet for field in fee_fields] == [
+        "1.75% during the Commitment Period",
+        "1.25% thereafter",
+    ]
+    assert all(field.source_page == 1 for field in fee_fields)
+    assert fee_fields[0].location.bbox == (1, 2, 3, 4)
+
+
+def test_adapter_ignores_unrelated_percentages_near_fee_text() -> None:
+    document = _Document(
+        spans=[
+            _Span(
+                "Management Fee: 1.75% during the Commitment Period and 1.25% thereafter "
+                "Net return 1y: 8.5%",
+                1,
+            ),
+        ],
+        coverage=_Coverage(1, 0, 0),
+    )
+    provider = DocLineageExtractionProvider(
+        extractor=lambda *_args, **_kwargs: document,
+        cache_factory=lambda: object(),
+    )
+
+    result = provider.extract("doc-unrelated", b"%PDF-test")
+
+    fee_fields = [field for field in result.fields if field.key == "terms.management_fee"]
+    assert len(fee_fields) == 2
+    assert "8.5%" not in fee_fields[0].value
+    assert "8.5%" not in fee_fields[1].value
+
+
 def test_adapter_maps_collapsed_labels_without_cross_page_values() -> None:
     document = _Document(
         spans=[

@@ -2,13 +2,40 @@
 
 from __future__ import annotations
 
+import json
 import re
+from dataclasses import dataclass
 
 from inv_man_intake.extraction.providers.base import (
     ExtractedDocumentResult,
     ExtractedField,
     SnippetMetadata,
     SourceLocation,
+)
+
+MANAGEMENT_FEE_STEP_KIND_PREFIX = "management-fee-schedule-step:"
+
+
+@dataclass(frozen=True)
+class ManagementFeeScheduleEntry:
+    """One explicit management-fee tier from a labeled schedule in source text."""
+
+    step_index: int
+    step_label: str
+    rate: str
+    snippet: str
+    char_start: int
+    char_end: int
+
+
+_MANAGEMENT_FEE_SCHEDULE_RE = re.compile(
+    r"management\s+fee\s*[:\-]?\s*"
+    r"(?P<rate1>[0-9]+(?:\.[0-9]+)?%)\s+"
+    r"(?P<label1>during\s+the\s+.+?)\s+"
+    r"and\s+"
+    r"(?P<rate2>[0-9]+(?:\.[0-9]+)?%)\s+"
+    r"(?P<label2>[A-Za-z]+(?:\s+[A-Za-z]+)*)",
+    re.IGNORECASE,
 )
 
 
@@ -38,7 +65,14 @@ class PrimaryRegexExtractionProvider:
         decoded = content.decode("utf-8", errors="ignore")
 
         fields: list[ExtractedField] = []
+        schedule_fields = _management_fee_schedule_fields(decoded, source_doc_id)
+        schedule_emitted = schedule_fields is not None
+        if schedule_emitted:
+            fields.extend(schedule_fields)
+
         for key, pattern in self._PATTERNS:
+            if key == "terms.management_fee" and schedule_emitted:
+                continue
             match = re.search(pattern, decoded, flags=re.IGNORECASE)
             if not match:
                 continue
@@ -66,3 +100,98 @@ class PrimaryRegexExtractionProvider:
             fields=tuple(fields),
             provider_name=self.name,
         )
+
+
+def parse_management_fee_schedule(text: str) -> tuple[ManagementFeeScheduleEntry, ...] | None:
+    """Parse an explicit two-tier management-fee schedule, or return ``None``."""
+
+    match = _MANAGEMENT_FEE_SCHEDULE_RE.search(text)
+    if match is None:
+        return None
+
+    rate1 = match.group("rate1").strip()
+    label1 = match.group("label1").strip()
+    rate2 = match.group("rate2").strip()
+    label2 = match.group("label2").strip()
+
+    rate1_start = match.start("rate1")
+    rate1_end = match.end("label1")
+    rate2_start = match.start("rate2")
+    rate2_end = match.end("label2")
+
+    return (
+        ManagementFeeScheduleEntry(
+            step_index=0,
+            step_label=label1,
+            rate=rate1,
+            snippet=text[rate1_start:rate1_end].strip(),
+            char_start=rate1_start,
+            char_end=rate1_end,
+        ),
+        ManagementFeeScheduleEntry(
+            step_index=1,
+            step_label=label2,
+            rate=rate2,
+            snippet=text[rate2_start:rate2_end].strip(),
+            char_start=rate2_start,
+            char_end=rate2_end,
+        ),
+    )
+
+
+def management_fee_schedule_step(field: ExtractedField) -> tuple[int, str] | None:
+    """Return ``(step_index, step_label)`` when ``field`` carries schedule metadata."""
+
+    metadata = field.snippet_metadata
+    if metadata is None or not metadata.kind.startswith(MANAGEMENT_FEE_STEP_KIND_PREFIX):
+        return None
+    payload = json.loads(metadata.kind.removeprefix(MANAGEMENT_FEE_STEP_KIND_PREFIX))
+    step = payload.get("step")
+    label = payload.get("label")
+    if not isinstance(step, int) or step < 0 or not isinstance(label, str) or not label.strip():
+        return None
+    return step, label.strip()
+
+
+def management_fee_dedup_key(field: ExtractedField) -> str:
+    """Stable deduplication key that keeps each schedule step distinct."""
+
+    step = management_fee_schedule_step(field)
+    if step is not None:
+        return f"{field.key}:{step[0]}"
+    return field.key
+
+
+def _management_fee_schedule_fields(
+    decoded: str, source_doc_id: str
+) -> list[ExtractedField] | None:
+    entries = parse_management_fee_schedule(decoded)
+    if entries is None:
+        return None
+
+    provider = PrimaryRegexExtractionProvider()
+    fields: list[ExtractedField] = []
+    for entry in entries:
+        fields.append(
+            ExtractedField(
+                key="terms.management_fee",
+                value=entry.rate,
+                confidence=0.82,
+                source_doc_id=source_doc_id,
+                source_page=1,
+                method=provider.name,
+                location=SourceLocation(source_doc_id=source_doc_id, source_page=1),
+                snippet=entry.snippet,
+                snippet_metadata=SnippetMetadata(
+                    kind=MANAGEMENT_FEE_STEP_KIND_PREFIX
+                    + json.dumps(
+                        {"step": entry.step_index, "label": entry.step_label},
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                    ),
+                    char_start=entry.char_start,
+                    char_end=entry.char_end,
+                ),
+            )
+        )
+    return fields
