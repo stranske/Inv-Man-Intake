@@ -127,6 +127,7 @@ def test_stepped_fee_flat_control_still_emits_one_unstepped_fact(tmp_path: Path)
     assert len(fee_facts) == 1
     (fact,) = fee_facts
     assert "step" not in fact
+    assert fact["as_reported_value"] == 1.25
     assert fact["value"] == 0.0125
 
 
