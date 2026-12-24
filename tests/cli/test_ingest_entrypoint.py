@@ -2050,10 +2050,11 @@ def test_ingest_eur_workbook_requires_currency_confirmation(tmp_path: Path) -> N
         eur_item.package_id, "operator_confirmation_required"
     )
     assert eur_item.details is not None
+    assert eur_item.state == "pending_triage"
     assert eur_item.details["tag"] == "currency_noted"
-    assert any(
-        str(entry).startswith("workbook_currency:") for entry in eur_item.details["evidence"]
-    )
+    assert "workbook_currency:EUR" in eur_item.details["evidence"]
+    evidence_hash = eur_item.details["evidence_hash"]
+    assert isinstance(evidence_hash, str) and evidence_hash.startswith("sha256:")
 
     usd_rows = [(as_of, value, "net", "USD") for as_of, value in _SCORE_ROWS]
     usd_bundle = _write_score_bundle(
@@ -2090,6 +2091,21 @@ def test_ingest_eur_workbook_requires_currency_confirmation(tmp_path: Path) -> N
     assert any(
         entry.startswith("workbook_currency:mixed:") for entry in mixed_queue[0].details["evidence"]
     )
+
+
+def test_ingest_eur_aum_blocks_scoring_with_currency_warning(tmp_path: Path) -> None:
+    """Non-USD AUM must not feed USD-comparable operational_quality without conversion (#1197)."""
+    bundle = _write_score_bundle(
+        tmp_path,
+        name="bundle-eur-aum",
+        pdf_replacements=((b"$1.2bn", b"EUR 1.2bn"),),
+    )
+    run = _run_score(bundle, tmp_path / "out-eur-aum")
+    aum_field = next(f for f in run["fields"] if f["key"] == "operations.aum")
+    assert aum_field["value"] == "EUR 1.2bn"
+    assert run["final_score"] is None
+    assert run["explainability"]["reason"] == "evidence_backed_score_components_unavailable"
+    assert any(w["code"] == "scoring:currency_not_converted" for w in run["warnings"])
 
 
 def test_ingest_eur_workbook_deliberate_break_without_workbook_currency_metadata_fails(
