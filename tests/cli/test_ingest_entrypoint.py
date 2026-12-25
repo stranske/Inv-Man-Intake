@@ -1422,13 +1422,25 @@ def test_ingest_rejected_registration_stops_before_extraction(
 
 
 def _write_performance_workbook(
-    path: Path, rows: list[tuple[object, ...]], *, include_frequency: bool = False
+    path: Path,
+    rows: list[tuple[object, ...]],
+    *,
+    include_frequency: bool = False,
+    include_return_basis: bool = False,
+    include_currency: bool = False,
 ) -> None:
     from openpyxl import Workbook
 
+    headers: list[str] = ["as_of", "value"]
+    if include_frequency:
+        headers.append("frequency")
+    if include_return_basis:
+        headers.append("return_basis")
+    if include_currency:
+        headers.append("currency")
     workbook = Workbook()
     sheet = workbook.active
-    sheet.append(("as_of", "value", "frequency") if include_frequency else ("as_of", "value"))
+    sheet.append(tuple(headers))
     for row in rows:
         sheet.append(row)
     workbook.save(path)
@@ -1570,11 +1582,15 @@ def _write_score_bundle(
     name: str,
     rows: list | None = None,
     pdf_replacements: tuple[tuple[bytes, bytes], ...] = (),
+    include_return_basis: bool = False,
+    include_currency: bool = False,
 ) -> Path:
     bundle_path = _write_external_layout_bundle(tmp_path / name)
     _write_performance_workbook(
         bundle_path.parent / "summit_arc_track_record.xlsx",
         _SCORE_ROWS if rows is None else rows,
+        include_return_basis=include_return_basis,
+        include_currency=include_currency,
     )
     if pdf_replacements:
         pdf_path = bundle_path.parent / "summit_arc_investment_update.pdf"
@@ -2058,6 +2074,276 @@ def _write_operator_confirmation(
         payload["note"] = note
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return path
+
+
+def test_ingest_eur_workbook_requires_currency_confirmation(tmp_path: Path) -> None:
+    """EUR-only and mixed USD/EUR workbooks gate scoring via ``currency_noted`` (#1197)."""
+    from inv_man_intake.workflow_validation import load_validation_queue, queue_replay_key
+
+    eur_rows = [
+        (as_of, value, "net", currency) for as_of, value in _SCORE_ROWS for currency in ("EUR",)
+    ]
+    eur_bundle = _write_score_bundle(
+        tmp_path,
+        name="bundle-eur",
+        rows=eur_rows,
+        include_return_basis=True,
+        include_currency=True,
+    )
+    eur_out = tmp_path / "out-eur"
+    eur_run = _run_score(eur_bundle, eur_out)
+    assert eur_run["performance"]["status"] == "available"
+    assert eur_run["final_score"] is None
+    assert eur_run["explainability"]["status"] == "unavailable"
+    assert eur_run["explainability"]["reason"] == "operator_confirmation_required"
+    assert any(w["code"] == "scoring:unavailable" for w in eur_run["warnings"])
+    assert any(w["code"] == "scoring:currency_not_converted" for w in eur_run["warnings"])
+
+    eur_queue = load_validation_queue(eur_out / "validation-queue.json")
+    assert len(eur_queue) == 1
+    eur_item = eur_queue[0]
+    assert eur_item.escalation_reason == "operator_confirmation_required"
+    assert eur_item.item_id == queue_replay_key(
+        eur_item.package_id, "operator_confirmation_required"
+    )
+    assert eur_item.details is not None
+    assert eur_item.state == "pending_triage"
+    assert eur_item.details["tag"] == "currency_noted"
+    assert "workbook_currency:EUR" in eur_item.details["evidence"]
+    evidence_hash = eur_item.details["evidence_hash"]
+    assert isinstance(evidence_hash, str) and evidence_hash.startswith("sha256:")
+
+    usd_rows = [(as_of, value, "net", "USD") for as_of, value in _SCORE_ROWS]
+    usd_bundle = _write_score_bundle(
+        tmp_path,
+        name="bundle-usd",
+        rows=usd_rows,
+        include_return_basis=True,
+        include_currency=True,
+    )
+    usd_run = _run_score(usd_bundle, tmp_path / "out-usd")
+    assert isinstance(usd_run["final_score"], float)
+    assert usd_run["explainability"]["overall_score"] == pytest.approx(usd_run["final_score"])
+    assert not any(w["code"] == "scoring:currency_not_converted" for w in usd_run["warnings"])
+
+    mixed_rows = [
+        ("2024-01-31", 0.12, "net", "USD"),
+        ("2024-02-29", -0.07, "net", "EUR"),
+        ("2024-03-31", 0.03, "net", "EUR"),
+    ]
+    mixed_bundle = _write_score_bundle(
+        tmp_path,
+        name="bundle-mixed-fx",
+        rows=mixed_rows,
+        include_return_basis=True,
+        include_currency=True,
+    )
+    mixed_out = tmp_path / "out-mixed-fx"
+    mixed_run = _run_score(mixed_bundle, mixed_out)
+    assert mixed_run["final_score"] is None
+    assert mixed_run["explainability"]["status"] == "unavailable"
+    assert mixed_run["explainability"]["reason"] == "operator_confirmation_required"
+    assert any(w["code"] == "scoring:unavailable" for w in mixed_run["warnings"])
+    assert any(w["code"] == "scoring:currency_not_converted" for w in mixed_run["warnings"])
+    mixed_queue = load_validation_queue(mixed_out / "validation-queue.json")
+    assert len(mixed_queue) == 1
+    mixed_item = mixed_queue[0]
+    assert mixed_item.escalation_reason == "operator_confirmation_required"
+    assert mixed_item.item_id == queue_replay_key(
+        mixed_item.package_id, "operator_confirmation_required"
+    )
+    assert mixed_item.details is not None
+    assert mixed_item.state == "pending_triage"
+    assert mixed_item.details["tag"] == "currency_noted"
+    assert any(
+        entry.startswith("workbook_currency:mixed:") for entry in mixed_item.details["evidence"]
+    )
+
+
+def test_ingest_eur_aum_blocks_scoring_with_currency_warning(tmp_path: Path) -> None:
+    """Non-USD AUM must not feed USD-comparable operational_quality without conversion (#1197)."""
+    bundle = _write_score_bundle(
+        tmp_path,
+        name="bundle-eur-aum",
+        pdf_replacements=((b"$1.2bn", b"EUR 1.2bn"),),
+    )
+    run = _run_score(bundle, tmp_path / "out-eur-aum")
+    aum_field = next(f for f in run["fields"] if f["key"] == "operations.aum")
+    assert aum_field["value"] == "EUR 1.2bn"
+    assert run["final_score"] is None
+    assert run["explainability"]["reason"] == "evidence_backed_score_components_unavailable"
+    assert any(w["code"] == "scoring:currency_not_converted" for w in run["warnings"])
+
+
+def test_ingest_eur_workbook_and_aum_emit_single_currency_warning(tmp_path: Path) -> None:
+    """When both workbook and AUM are non-USD, emit one currency-not-converted warning (#1197)."""
+    eur_rows = [(as_of, value, "net", "EUR") for as_of, value in _SCORE_ROWS]
+    bundle = _write_score_bundle(
+        tmp_path,
+        name="bundle-eur-workbook-and-aum",
+        rows=eur_rows,
+        pdf_replacements=((b"$1.2bn", b"EUR 1.2bn"),),
+        include_return_basis=True,
+        include_currency=True,
+    )
+    run = _run_score(bundle, tmp_path / "out-eur-combined")
+    assert run["final_score"] is None
+    currency_warnings = [
+        w for w in run["warnings"] if w["code"] == "scoring:currency_not_converted"
+    ]
+    assert len(currency_warnings) == 1
+
+
+def test_ingest_eur_aum_deliberate_break_without_currency_gate_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deliberate-break guard (#1197): EUR AUM must not be scored as USD-comparable nominal."""
+
+    real_parse = v1_smoke._parse_aum_with_currency
+
+    def parse_as_usd(value: str) -> tuple[float, str] | None:
+        parsed = real_parse(value)
+        if parsed is None:
+            return None
+        return parsed[0], "USD"
+
+    monkeypatch.setattr(v1_smoke, "_parse_aum_with_currency", parse_as_usd)
+    with pytest.raises(AssertionError, match=r" is None|currency_not_converted"):
+        test_ingest_eur_aum_blocks_scoring_with_currency_warning(tmp_path)
+
+
+def test_ingest_eur_workbook_passes_workbook_currency_metadata_to_characterization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``v1_smoke`` must forward parsed workbook currency into ``characterize_series`` (#1197)."""
+
+    captured: dict[str, object] = {}
+    real_characterize = v1_smoke.characterize_series
+
+    def characterize_spy(*args: object, **kwargs: object) -> object:
+        captured["workbook_monthly_metadata"] = kwargs.get("workbook_monthly_metadata")
+        return real_characterize(*args, **kwargs)
+
+    monkeypatch.setattr(v1_smoke, "characterize_series", characterize_spy)
+    eur_rows = [
+        (as_of, value, "net", currency) for as_of, value in _SCORE_ROWS for currency in ("EUR",)
+    ]
+    bundle = _write_score_bundle(
+        tmp_path,
+        name="bundle-eur-metadata-spy",
+        rows=eur_rows,
+        include_return_basis=True,
+        include_currency=True,
+    )
+    _run_score(bundle, tmp_path / "out-eur-metadata-spy")
+
+    metadata = captured.get("workbook_monthly_metadata")
+    assert isinstance(metadata, dict) and metadata
+    currencies = {
+        str(entry.get("currency", "")).upper()
+        for entry in metadata.values()
+        if isinstance(entry, dict)
+    }
+    assert currencies == {"EUR"}
+
+
+def test_ingest_eur_workbook_confirmation_rejected_after_currency_change(
+    tmp_path: Path,
+) -> None:
+    """Operator confirmation for EUR must not authorize a later JPY workbook (#1197)."""
+    from inv_man_intake.workflow_validation import load_validation_queue
+
+    eur_rows = [(as_of, value, "net", "EUR") for as_of, value in _SCORE_ROWS]
+    bundle = _write_score_bundle(
+        tmp_path,
+        name="bundle-eur-confirm-fx",
+        rows=eur_rows,
+        include_return_basis=True,
+        include_currency=True,
+    )
+    first_out = tmp_path / "out-eur-before"
+    _run_score(bundle, first_out)
+    first_item = load_validation_queue(first_out / "validation-queue.json")[0]
+    assert first_item.details is not None
+    assert first_item.details["tag"] == "currency_noted"
+    original_hash = str(first_item.details["evidence_hash"])
+
+    confirmation_path = _write_operator_confirmation(
+        tmp_path / "operator-confirmation-eur.json",
+        package_id=first_item.package_id,
+        evidence_hash=original_hash,
+    )
+    confirmed_out = tmp_path / "out-eur-confirmed"
+    assert (
+        main(
+            [
+                str(bundle),
+                "--out",
+                str(confirmed_out),
+                "--operator-confirmation",
+                str(confirmation_path),
+            ]
+        )
+        == 0
+    )
+    confirmed_run = json.loads((confirmed_out / "run.json").read_text(encoding="utf-8"))
+    assert isinstance(confirmed_run["final_score"], float)
+
+    jpy_rows = [(as_of, value, "net", "JPY") for as_of, value in _SCORE_ROWS]
+    _write_performance_workbook(
+        bundle.parent / "summit_arc_track_record.xlsx",
+        jpy_rows,
+        include_return_basis=True,
+        include_currency=True,
+    )
+
+    stale_out = tmp_path / "out-jpy-stale"
+    assert (
+        main(
+            [
+                str(bundle),
+                "--out",
+                str(stale_out),
+                "--operator-confirmation",
+                str(confirmation_path),
+            ]
+        )
+        == 0
+    )
+    stale_run = json.loads((stale_out / "run.json").read_text(encoding="utf-8"))
+    assert stale_run["final_score"] is None
+    assert stale_run["explainability"]["status"] == "unavailable"
+    assert stale_run["explainability"]["reason"] == "operator_confirmation_required"
+    assert any(
+        w["code"] == "operator_confirmation:rejected:evidence_hash_mismatch"
+        for w in stale_run["warnings"]
+    )
+    stale_items = load_validation_queue(stale_out / "validation-queue.json")
+    assert len(stale_items) == 1
+    assert stale_items[0].details is not None
+    assert stale_items[0].details["evidence_hash"] != original_hash
+
+
+def test_ingest_eur_workbook_deliberate_break_without_workbook_currency_metadata_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deliberate-break guard (#1197): EUR ingest must pass workbook currency into characterization.
+
+    When ``v1_smoke`` omits ``workbook_monthly_metadata`` on the ``characterize_series`` call,
+    ``test_ingest_eur_workbook_requires_currency_confirmation`` fails because EUR-only workbooks
+    no longer tag ``currency_noted`` / queue operator review and instead receive a ``final_score``.
+    """
+
+    real_characterize = v1_smoke.characterize_series
+
+    def characterize_without_workbook_metadata(*args: object, **kwargs: object) -> object:
+        kwargs = dict(kwargs)
+        kwargs.pop("workbook_monthly_metadata", None)
+        return real_characterize(*args, **kwargs)
+
+    monkeypatch.setattr(v1_smoke, "characterize_series", characterize_without_workbook_metadata)
+    with pytest.raises(AssertionError, match=r" is None|workbook_currency:EUR"):
+        test_ingest_eur_workbook_requires_currency_confirmation(tmp_path)
 
 
 def test_ingest_score_nonstandard_series_requires_operator_confirmation(
