@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
 import pytest
@@ -632,6 +633,25 @@ def score(normalized, metrics, source_names, performance_workbook_monthly_metada
     )
 """
     assert smoke_contract_guard_violations(source) == []
+
+
+def test_v1_smoke_contract_guard_catches_removed_workbook_metadata_wiring() -> None:
+    """Deliberate-break guard (#1197): omitting metadata must fail the smoke contract audit."""
+
+    source = SMOKE_PATH.read_text(encoding="utf-8")
+    assert smoke_contract_guard_violations(source) == []
+    broken = re.sub(
+        r"(characterization = characterize_series\(\n"
+        r"\s+normalized\.monthly,\n\s+metrics,\n\s+source_names=source_names,)\n"
+        r"\s+workbook_monthly_metadata=performance_workbook_monthly_metadata,\n",
+        r"\1\n",
+        source,
+        count=1,
+    )
+    assert broken != source
+    assert smoke_contract_guard_violations(broken) == [
+        "characterize_series must pass workbook_monthly_metadata for currency gating"
+    ]
 
 
 def test_v1_smoke_contract_guard_rejects_orphan_queue_state_module() -> None:
