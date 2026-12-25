@@ -14,6 +14,7 @@ from inv_man_intake.intake.standard_elements import (
     StandardElement,
 )
 from inv_man_intake.performance.characterize import (
+    _missing_month_evidence,
     characterize_series,
     gate_scoring_submission,
     require_operator_confirmation,
@@ -53,6 +54,15 @@ def test_non_standard_series_tagged_and_gated() -> None:
     assert confirmed.requires_operator_confirmation is False
     assert gate_scoring_submission(_score_submission(), characterization=confirmed) == (
         _score_submission()
+    )
+
+
+def test_missing_month_evidence_lists_each_gap_month_end() -> None:
+    evidence = _missing_month_evidence((date(2024, 2, 29), date(2024, 5, 31)))
+    assert evidence == (
+        "missing_months:2",
+        "missing_month:2024-02-29",
+        "missing_month:2024-05-31",
     )
 
 
