@@ -2190,7 +2190,7 @@ def test_ingest_eur_workbook_deliberate_break_without_workbook_currency_metadata
         return real_characterize(*args, **kwargs)
 
     monkeypatch.setattr(v1_smoke, "characterize_series", characterize_without_workbook_metadata)
-    with pytest.raises(AssertionError):
+    with pytest.raises(AssertionError, match=r" is None"):
         test_ingest_eur_workbook_requires_currency_confirmation(tmp_path)
 
 
