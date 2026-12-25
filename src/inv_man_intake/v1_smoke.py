@@ -974,6 +974,7 @@ def _run_pipeline_stages(
                     normalized.monthly,
                     performance_workbook_monthly_metadata,
                 )
+                and SCORING_CURRENCY_NOT_CONVERTED_WARNING not in score_warnings
             ):
                 score_warnings.append(SCORING_CURRENCY_NOT_CONVERTED_WARNING)
         if smoke_mode:

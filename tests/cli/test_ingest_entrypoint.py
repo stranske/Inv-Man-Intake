@@ -2172,6 +2172,25 @@ def test_ingest_eur_aum_blocks_scoring_with_currency_warning(tmp_path: Path) -> 
     assert any(w["code"] == "scoring:currency_not_converted" for w in run["warnings"])
 
 
+def test_ingest_eur_workbook_and_aum_emit_single_currency_warning(tmp_path: Path) -> None:
+    """When both workbook and AUM are non-USD, emit one currency-not-converted warning (#1197)."""
+    eur_rows = [(as_of, value, "net", "EUR") for as_of, value in _SCORE_ROWS]
+    bundle = _write_score_bundle(
+        tmp_path,
+        name="bundle-eur-workbook-and-aum",
+        rows=eur_rows,
+        pdf_replacements=((b"$1.2bn", b"EUR 1.2bn"),),
+        include_return_basis=True,
+        include_currency=True,
+    )
+    run = _run_score(bundle, tmp_path / "out-eur-combined")
+    assert run["final_score"] is None
+    currency_warnings = [
+        w for w in run["warnings"] if w["code"] == "scoring:currency_not_converted"
+    ]
+    assert len(currency_warnings) == 1
+
+
 def test_ingest_eur_aum_deliberate_break_without_currency_gate_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
