@@ -27,7 +27,13 @@ class CoreRepository:
         self._defer_commits = False
 
     def run_write_serialized(self, operation: Callable[[], _T]) -> _T:
-        """Run one write-critical section with SQLite write locking across connections."""
+        """Run one write-critical section with SQLite write locking across connections.
+
+        Callers should initialize the schema via ``ensure_core_schema`` before
+        entering this method; calling ``ensure_core_schema`` inside ``operation``
+        raises ``RuntimeError`` so SQLite's ``executescript`` cannot implicitly
+        commit pending writes.
+        """
         previous = self._defer_commits
         self._defer_commits = True
         try:
@@ -51,9 +57,16 @@ class CoreRepository:
         self._connection.commit()
 
     def ensure_core_schema(self) -> None:
-        """Initialize the core schema before entering run_write_serialized."""
+        """Create or migrate the core tables outside serialized write sections.
+
+        Callers must initialize the schema during repository or connection setup,
+        before opening a write transaction or entering ``run_write_serialized``.
+        Calling this method while ``run_write_serialized`` is deferring commits
+        raises ``RuntimeError`` before invoking SQLite's ``executescript``, which
+        would otherwise implicitly commit pending writes.
+        """
         if self._defer_commits:
-            # SQLite's executescript can implicitly commit pending writes.
+            # SQLite's executescript implicitly commits pending writes before running DDL.
             raise RuntimeError("ensure_core_schema must be called before run_write_serialized")
 
         self._connection.executescript("""

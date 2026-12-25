@@ -283,8 +283,74 @@ def test_ensure_core_schema_in_serialized_write_rolls_back_pending_firm(tmp_path
         with pytest.raises(RuntimeError, match="must be called before run_write_serialized"):
             repo.run_write_serialized(_operation)
 
+        assert conn.in_transaction is False
+        assert repo.get_firm("firm_pending") is None
         with closing(sqlite3.connect(db_path)) as observer:
             assert CoreRepository(observer).get_firm("firm_pending") is None
+
+        # Deferred-commit mode is restored after the rejected call.
+        repo.ensure_core_schema()
+        repo.create_firm(_firm("firm_after_rejected_schema"))
+        with closing(sqlite3.connect(db_path)) as observer:
+            assert CoreRepository(observer).get_firm("firm_after_rejected_schema") is not None
+
+
+def test_ensure_core_schema_in_serialized_write_rejects_before_executescript(tmp_path) -> None:
+    db_path = tmp_path / "fresh.sqlite3"
+    with closing(sqlite3.connect(db_path)) as conn:
+        repo = CoreRepository(conn)
+
+        with pytest.raises(RuntimeError, match="must be called before run_write_serialized"):
+            repo.run_write_serialized(repo.ensure_core_schema)
+
+        assert conn.in_transaction is False
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        assert tables.isdisjoint({"firms", "funds", "documents"})
+
+        repo.ensure_core_schema()
+        initialized_tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        assert {"firms", "funds", "documents"}.issubset(initialized_tables)
+
+
+def test_ensure_core_schema_in_caller_transaction_serialized_write_does_not_commit(
+    tmp_path,
+) -> None:
+    db_path = tmp_path / "caller_tx.sqlite3"
+    with closing(sqlite3.connect(db_path)) as conn:
+        repo = CoreRepository(conn)
+        repo.ensure_core_schema()
+
+        conn.execute(
+            "INSERT INTO firms (firm_id, legal_name, aliases_json, created_at) VALUES (?, ?, ?, ?)",
+            ("firm_caller", "Caller Capital", None, "2026-03-01T09:00:00Z"),
+        )
+        assert conn.in_transaction is True
+
+        def _operation() -> None:
+            repo.create_firm(_firm("firm_callback"))
+            repo.ensure_core_schema()
+
+        with pytest.raises(RuntimeError, match="must be called before run_write_serialized"):
+            repo.run_write_serialized(_operation)
+
+        assert conn.in_transaction is True
+        with closing(sqlite3.connect(db_path)) as observer:
+            assert observer.execute("SELECT firm_id FROM firms").fetchall() == []
+
+        conn.rollback()
+        assert conn.execute("SELECT firm_id FROM firms").fetchall() == []
+        with closing(sqlite3.connect(db_path)) as observer:
+            assert observer.execute("SELECT firm_id FROM firms").fetchall() == []
 
 
 def test_run_write_serialized_lock_failure_restores_commit_mode(tmp_path) -> None:
