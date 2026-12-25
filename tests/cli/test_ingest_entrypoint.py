@@ -14,6 +14,7 @@ import sys
 import zlib
 from calendar import monthrange
 from collections import Counter
+from collections.abc import Sequence
 from datetime import UTC, date, datetime
 from itertools import permutations
 from pathlib import Path
@@ -1932,6 +1933,59 @@ def test_ingest_score_unsupported_asset_class_is_unavailable(tmp_path: Path) -> 
     assert run["explainability"]["status"] == "unavailable"
     assert run["explainability"]["reason"] == "evidence_backed_score_components_unavailable"
     assert any(w["code"] == "scoring:unavailable" for w in run["warnings"])
+
+
+def test_ingest_invalid_asset_class_enqueues_review(tmp_path: Path) -> None:
+    from tests.conftest import ensure_extraction_doc_lineage
+
+    from inv_man_intake.workflow_validation import load_validation_queue, queue_replay_key
+
+    ensure_extraction_doc_lineage()
+
+    prose_bundle = _write_score_bundle(
+        tmp_path,
+        name="bundle-macro-prose",
+        pdf_replacements=((b"credit", b"macro We trade global rates across G10"),),
+    )
+    prose_run = _run_score(prose_bundle, tmp_path / "out-macro-prose")
+    prose_fields = {field["key"]: field["value"] for field in prose_run["fields"]}
+    assert prose_fields["strategy.asset_class"] == "macro"
+    assert isinstance(prose_run["final_score"], float)
+    assert not any(
+        item.escalation_reason == "evidence_backed_scoring_blocked"
+        for item in load_validation_queue(tmp_path / "out-macro-prose" / "validation-queue.json")
+    )
+
+    semicolon_bundle = _write_score_bundle(
+        tmp_path,
+        name="bundle-macro-semicolon",
+        pdf_replacements=((b"credit", b"macro; We trade global rates across G10"),),
+    )
+    semicolon_run = _run_score(semicolon_bundle, tmp_path / "out-macro-semicolon")
+    semicolon_fields = {field["key"]: field["value"] for field in semicolon_run["fields"]}
+    assert semicolon_fields["strategy.asset_class"] == "macro"
+    assert isinstance(semicolon_run["final_score"], float)
+
+    invalid_bundle = _write_score_bundle(
+        tmp_path,
+        name="bundle-banana-prose",
+        pdf_replacements=((b"credit", b"banana extra prose"),),
+    )
+    invalid_out = tmp_path / "out-banana-prose"
+    invalid_run = _run_score(invalid_bundle, invalid_out)
+    assert invalid_run["final_score"] is None
+    assert invalid_run["explainability"]["reason"] == "evidence_backed_score_components_unavailable"
+    queue_items = load_validation_queue(invalid_out / "validation-queue.json")
+    blocked = [
+        item for item in queue_items if item.escalation_reason == "evidence_backed_scoring_blocked"
+    ]
+    assert len(blocked) == 1
+    item = blocked[0]
+    assert item.item_id == queue_replay_key(
+        invalid_run["inputs"]["package_id"], "evidence_backed_scoring_blocked"
+    )
+    assert item.details is not None
+    assert item.details["blocking_field_keys"] == ["strategy.asset_class"]
 
 
 def test_ingest_score_ambiguous_aum_is_unavailable(tmp_path: Path) -> None:
@@ -4104,3 +4158,186 @@ def test_production_pptx_unsupported_zip_compression_routes_to_review_alongside_
     assert fields["strategy.asset_class"]["value"] == "credit"
     queue = load_validation_queue(output_dir / "validation-queue.json")
     assert "incomplete-extraction" in {item.escalation_reason for item in queue}
+
+
+def _annual_return_pdf_bytes(return_lines: Sequence[str]) -> bytes:
+    """Build a conforming PDF primary with the five key fields and custom return wording."""
+    from io import BytesIO
+
+    from reportlab.pdfgen import canvas
+
+    stream = BytesIO()
+    pdf = canvas.Canvas(stream, pageCompression=1, invariant=1)
+    pdf.drawString(72, 720, "Strategy Asset Class: credit")
+    pdf.showPage()
+    pdf.drawString(72, 720, "AUM: $1.2bn")
+    pdf.showPage()
+    pdf.drawString(72, 720, "Management Fee: 1.25%")
+    pdf.showPage()
+    y = 720
+    for line in return_lines:
+        pdf.drawString(72, y, line)
+        y -= 20
+    pdf.showPage()
+    pdf.drawString(72, 720, "Key Person Risk: one senior PM departure pending")
+    pdf.showPage()
+    pdf.save()
+    return stream.getvalue()
+
+
+def _write_twelve_month_workbook(
+    path: Path,
+    values: Sequence[float],
+    *,
+    return_basis: str | None = None,
+) -> float:
+    from openpyxl import Workbook
+
+    assert len(values) == 12
+    workbook = Workbook()
+    sheet = workbook.active
+    assert sheet is not None
+    header = ("as_of", "value", "return_basis") if return_basis is not None else ("as_of", "value")
+    sheet.append(header)
+    for month, value in enumerate(values, start=1):
+        as_of = date(2024, month, monthrange(2024, month)[1]).isoformat()
+        row = (as_of, value, return_basis) if return_basis is not None else (as_of, value)
+        sheet.append(row)
+    workbook.save(path)
+    workbook.close()
+    return math.prod(1.0 + value for value in values) - 1.0
+
+
+def test_ingest_pdf_deck_workbook_annual_return_mismatch_queues_review(tmp_path: Path) -> None:
+    """#1198: PDF deck vs workbook annual return divergence or gross/net mismatch queues review
+    and blocks scoring versus the aligned deck.
+    """
+    from inv_man_intake.workflow_validation import load_validation_queue
+
+    # 12 monthly returns compounding to ~7.32% over 2024.
+    monthly_values = (
+        0.012,
+        -0.004,
+        0.009,
+        0.006,
+        -0.003,
+        0.011,
+        0.008,
+        -0.005,
+        0.010,
+        0.007,
+        0.013,
+        0.007,
+    )
+
+    def run_case(
+        name: str,
+        return_lines: Sequence[str],
+        *,
+        workbook_basis: str | None = None,
+    ) -> tuple[dict[str, object], tuple[object, ...], float]:
+        bundle_path = _write_external_layout_bundle(tmp_path / f"bundle-{name}")
+        (bundle_path.parent / "summit_arc_investment_update.pdf").write_bytes(
+            _annual_return_pdf_bytes(return_lines)
+        )
+        compounded = _write_twelve_month_workbook(
+            bundle_path.parent / "summit_arc_track_record.xlsx",
+            monthly_values,
+            return_basis=workbook_basis,
+        )
+        output_dir = tmp_path / f"out-{name}"
+        assert main([str(bundle_path), "--out", str(output_dir)]) == 0
+        run_payload = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
+        queue_items = load_validation_queue(output_dir / "validation-queue.json")
+        return run_payload, queue_items, compounded
+
+    # Aligned deck (7.3% vs ~7.32% compounded): no conflict, empty queue, numeric score.
+    aligned_run, aligned_queue, compounded = run_case("aligned", ("Net Return 1Y: 7.3%",))
+    assert isinstance(aligned_run["final_score"], float)
+    assert aligned_run["status"] == "success"
+    aligned_annual = aligned_run["performance"]["annual_return_comparison"]
+    assert aligned_annual == aligned_run["performance"]["comparison"]["annual_return_comparison"]
+    assert aligned_annual["status"] == "comparable"
+    assert aligned_annual["escalate"] is False
+    assert aligned_annual["reason"] is None
+    assert aligned_annual["deck_return"] == pytest.approx(0.073)
+    assert aligned_annual["workbook_compounded_return"] == pytest.approx(compounded, abs=1e-6)
+    assert aligned_annual["percent_difference"] < 5.0
+    assert aligned_queue == ()
+
+    # Legitimate deck disclosing both Net Return 1Y (matching) and Gross Return 1Y on next line.
+    dual_run, dual_queue, _ = run_case(
+        "aligned-with-separate-gross",
+        ("Net Return 1Y: 7.3%", "Gross Return 1Y: 8.9%"),
+    )
+    assert isinstance(dual_run["final_score"], float)
+    assert dual_run["final_score"] == pytest.approx(aligned_run["final_score"])
+    assert dual_run["performance"]["annual_return_comparison"]["escalate"] is False
+    assert dual_queue == ()
+
+    # Shape 1: Deck inflates Net Return 1Y (18.4%) above workbook-compounded ~7.32%.
+    inflated_run, inflated_queue, _ = run_case("inflated", ("Net Return 1Y: 18.4%",))
+    inflated_annual = inflated_run["performance"]["annual_return_comparison"]
+    assert inflated_annual == inflated_run["performance"]["comparison"]["annual_return_comparison"]
+    assert inflated_annual["status"] == "comparable"
+    assert inflated_annual["escalate"] is True
+    assert inflated_annual["reason"] == "annual_return_mismatch"
+    assert inflated_annual["deck_return"] == pytest.approx(0.184)
+    assert inflated_annual["workbook_compounded_return"] == pytest.approx(compounded, abs=1e-6)
+    assert inflated_annual["percent_difference"] > 5.0
+    assert inflated_run["final_score"] is None
+    assert inflated_run["status"] == "partial"
+    assert inflated_run["explainability"] == {
+        "status": "unavailable",
+        "overall_score": None,
+        "reason": "annual_return_mismatch",
+    }
+    assert any(w["code"] == "scoring:unavailable" for w in inflated_run["warnings"])
+    inflated_conflicts = [
+        item for item in inflated_queue if item.escalation_reason == "annual_return_mismatch"
+    ]
+    assert len(inflated_conflicts) == 1
+    assert inflated_conflicts[0].state == "pending_triage"
+    assert inflated_conflicts[0].document_id == inflated_annual["document_source"]["document_id"]
+    assert inflated_conflicts[0].details == inflated_annual
+
+    # Shape 2: Gross vs net wording on the deck (same numeric 7.3% value, qualified as gross).
+    gross_wording_run, gross_wording_queue, _ = run_case(
+        "gross-wording",
+        ("Net Return 1Y: 7.3% (gross of fees)",),
+    )
+    gross_wording_annual = gross_wording_run["performance"]["annual_return_comparison"]
+    assert gross_wording_annual["status"] == "non_comparable"
+    assert gross_wording_annual["escalate"] is True
+    assert gross_wording_annual["reason"] == "gross_vs_net_mismatch"
+    assert gross_wording_annual["deck_basis"] == "gross_net_ambiguous"
+    assert gross_wording_run["final_score"] is None
+    assert gross_wording_run["explainability"]["reason"] == "annual_return_mismatch"
+    assert [item.escalation_reason for item in gross_wording_queue] == ["annual_return_mismatch"]
+    assert gross_wording_queue[0].details == gross_wording_annual
+
+    # Shape 3: Gross-labelled workbook rows against deck Net Return 1Y (same numeric 7.3% value).
+    gross_wb_run, gross_wb_queue, _ = run_case(
+        "gross-workbook",
+        ("Net Return 1Y: 7.3%",),
+        workbook_basis="gross",
+    )
+    gross_wb_annual = gross_wb_run["performance"]["annual_return_comparison"]
+    assert gross_wb_annual["status"] == "non_comparable"
+    assert gross_wb_annual["escalate"] is True
+    assert gross_wb_annual["reason"] == "gross_vs_net_mismatch"
+    assert gross_wb_annual["deck_basis"] == "net"
+    assert gross_wb_annual["workbook_basis"] == "gross"
+    assert gross_wb_run["final_score"] is None
+    assert [item.escalation_reason for item in gross_wb_queue] == ["annual_return_mismatch"]
+
+    # Shape 4: Deck only discloses labelled Gross Return 1Y (no Net Return 1Y).
+    gross_only_run, gross_only_queue, _ = run_case("gross-only", ("Gross Return 1Y: 18.4%",))
+    gross_only_annual = gross_only_run["performance"]["annual_return_comparison"]
+    assert gross_only_annual["status"] == "non_comparable"
+    assert gross_only_annual["escalate"] is True
+    assert gross_only_annual["reason"] == "gross_vs_net_mismatch"
+    assert gross_only_annual["deck_basis"] == "gross"
+    assert gross_only_annual["deck_return"] == pytest.approx(0.184)
+    assert gross_only_run["final_score"] is None
+    assert any(item.escalation_reason == "annual_return_mismatch" for item in gross_only_queue)

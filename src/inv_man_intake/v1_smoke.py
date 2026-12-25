@@ -87,6 +87,7 @@ from inv_man_intake.performance.conflict_resolver import (
     DEFAULT_ESCALATION_THRESHOLD_PERCENT,
     ConflictResolutionResult,
     resolve_source_conflicts,
+    values_exceed_tolerance,
 )
 from inv_man_intake.performance.contracts import (
     PerformancePayload,
@@ -97,8 +98,10 @@ from inv_man_intake.performance.ingest import load_document_timeseries, load_xls
 from inv_man_intake.performance.metrics import compute_metrics
 from inv_man_intake.performance.normalize import (
     NormalizedPerformancePayload,
+    detect_missing_months,
     normalize_monthly_workbook_metadata,
     normalize_payload,
+    normalize_series,
 )
 from inv_man_intake.queue.assignment import QueueAssignmentRecord, create_analyst_first_assignment
 from inv_man_intake.scoring.contracts import ScoreComponent, ScoreSubmission
@@ -162,6 +165,7 @@ class _FanoutTraceSink:
 
 OPERATOR_CONFIRMATION_SCHEMA = "operator-confirmation/v1"
 _OPERATOR_CONFIRMATION_REASON = "operator_confirmation_required"
+_EVIDENCE_BACKED_SCORING_BLOCKED_REASON = "evidence_backed_scoring_blocked"
 _EVIDENCE_HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
@@ -718,7 +722,7 @@ def _run_pipeline_stages(
         primary_comparisons: list[
             tuple[Document, PerformanceSeries | None, dict[str, Any], Any]
         ] = []
-        for plan, plan_content, _ in primary_runs:
+        for plan, plan_content, plan_extraction in primary_runs:
             plan_series, plan_comparison = _document_comparison_series(
                 workbook_series=xlsx_series,
                 supplied_series=deck_series,
@@ -726,6 +730,8 @@ def _run_pipeline_stages(
                 primary_content=plan_content,
                 workbook_document=workbook_document,
                 ordered_slides=pptx_slides_by_doc.get(plan.document.document_id),
+                primary_extraction=plan_extraction,
+                workbook_monthly_metadata=performance_workbook_monthly_metadata,
             )
             plan_conflict = None
             if xlsx_series is not None:
@@ -741,6 +747,7 @@ def _run_pipeline_stages(
             (entry for entry in primary_comparisons if entry[1] is not None),
             primary_comparisons[0],
         )
+        anchor_annual_comparison = primary_comparisons[0][2].get("annual_return_comparison")
         if xlsx_payload is not None:
             assert conflict_result is not None
             normalized = normalize_payload(
@@ -798,6 +805,7 @@ def _run_pipeline_stages(
             "comparison_available": comparison_series is not None,
             "comparison": comparison,
             "comparisons": [entry[2] for entry in primary_comparisons],
+            "annual_return_comparison": anchor_annual_comparison,
             "benchmark_available": benchmark_series is not None,
         }
 
@@ -855,6 +863,9 @@ def _run_pipeline_stages(
             "evidence_backed_score_components_unavailable"
         )
         if not smoke_mode:
+            annual_return_conflict = isinstance(anchor_annual_comparison, dict) and bool(
+                anchor_annual_comparison.get("escalate")
+            )
             derived = _evidence_backed_score_components(
                 extraction=extraction_with_thresholds,
                 metrics=metrics,
@@ -863,7 +874,39 @@ def _run_pipeline_stages(
                     record=record,
                     file_entries=file_entries,
                 ),
+                annual_return_conflict=annual_return_conflict,
             )
+            if derived is None and annual_return_conflict:
+                formatted_explainability = _unavailable_explainability(
+                    _ANNUAL_RETURN_CONFLICT_REASON
+                )
+            if (
+                derived is None
+                and not threshold_decision.escalate
+                and (
+                    blocking_field_keys := _evidence_backed_scoring_blocking_field_keys(
+                        extraction=extraction_with_thresholds,
+                        metrics=metrics,
+                    )
+                )
+            ):
+                queue_items = tuple(
+                    sorted(
+                        (
+                            *queue_items,
+                            create_queue_item(
+                                item_id=queue_replay_key(
+                                    record.package_id, _EVIDENCE_BACKED_SCORING_BLOCKED_REASON
+                                ),
+                                package_id=record.package_id,
+                                escalation_reason=_EVIDENCE_BACKED_SCORING_BLOCKED_REASON,
+                                details={"blocking_field_keys": list(blocking_field_keys)},
+                            ),
+                        ),
+                        key=lambda item: (item.escalation_reason, item.document_id or ""),
+                    )
+                )
+                queue_assignment = queue_items[0] if queue_items else None
             if derived is not None and characterization is not None:
                 try:
                     production_submission = gate_scoring_submission(
@@ -1287,6 +1330,9 @@ def _production_queue_items(
     for document, _, comparison, conflict in primary_comparisons:
         if conflict is not None and conflict.escalate:
             specs.append((_PERFORMANCE_CONFLICT_REASON, document.document_id, comparison))
+        annual_comparison = comparison.get("annual_return_comparison")
+        if isinstance(annual_comparison, dict) and annual_comparison.get("escalate"):
+            specs.append((_ANNUAL_RETURN_CONFLICT_REASON, document.document_id, annual_comparison))
     for plan, failure in primary_failures:
         specs.append(
             (
@@ -1663,6 +1709,287 @@ def _resolve_performance_series(
 
 
 _PERFORMANCE_CONFLICT_REASON = "performance_conflict"
+_ANNUAL_RETURN_CONFLICT_REASON = "annual_return_mismatch"
+_ANNUAL_WINDOW_MONTHS = 12
+
+_NET_RETURN_GROSS_QUALIFIER_RE = re.compile(
+    r"net\s+return\s+1y[ \t]*(?:"
+    r"\([ \t]*[^)\r\n]*\bgross\b[^)\r\n]*\)[ \t]*[:\-]?[ \t]*[+-]?(?:\d+(?:\.\d+)?|\.\d+)[ \t]*%"
+    r"|[:\-]?[ \t]*[+-]?(?:\d+(?:\.\d+)?|\.\d+)[ \t]*%[ \t]*"
+    r"(?:\([ \t]*[^)\r\n]*(?:\bgross\b|\bbefore\s+fees\b)[^)\r\n]*\)"
+    r"|[,;\-\u2013\u2014]?[ \t]*(?:gross[ \t]+of[ \t]+fees|before[ \t]+fees"
+    r"|gross[ \t]*/[ \t]*net|gross[ \t]+vs\.?[ \t]+net"
+    r"|gross(?![ \t]+(?:annual[ \t]+)?return\b))\b)"
+    r")",
+    re.IGNORECASE,
+)
+_PAGE_GROSS_RETURN_STATEMENT_RE = re.compile(
+    r"\breturns?\s+(?:are\s+)?(?:shown|reported|stated|presented)\s+gross(?:\s+of\s+fees)?\b"
+    r"|\bnet\s*/\s*gross\s+return\s+1y\b",
+    re.IGNORECASE,
+)
+_PDF_ANNUAL_RETURN_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
+    (
+        "net",
+        "performance.net_return_1y",
+        re.compile(
+            r"(?:annual\s+net\s+return|net\s+annual\s+return"
+            r"|(?:1y|1[\-\s]?year|annual)\s+return\s*\(\s*net(?:\s+of\s+fees)?\s*\))"
+            r"\s*[:\-]?\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+)%)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "gross",
+        "performance.gross_return_1y",
+        re.compile(
+            r"(?:gross\s+(?:annual\s+)?return(?:\s+1y|\s*\(\s*1y\s*\)|\s+1[\-\s]?year)?"
+            r"|(?:1y|1[\-\s]?year|annual)\s+gross\s+return"
+            r"|(?:1y|1[\-\s]?year|annual)\s+return\s*\(\s*gross(?:\s+of\s+fees)?\s*\))"
+            r"\s*[:\-]?\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+)%)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "unspecified",
+        "performance.annual_return",
+        re.compile(
+            r"(?:annual\s+return|1y\s+return|1[\-\s]?year\s+return|return\s+1y)"
+            r"\s*[:\-]?\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+)%)",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+
+@dataclass(frozen=True)
+class _PdfAnnualReturnObservation:
+    raw_value: str
+    value: float | None
+    basis: str
+    field_key: str
+    source_page: int | None
+    snippet: str | None
+
+
+def _extract_pdf_text_pages(content: bytes) -> list[str]:
+    """Return 1-indexed page texts from PDF bytes, falling back cleanly if unreadable."""
+    try:
+        from pypdf import PdfReader
+
+        reader = PdfReader(io.BytesIO(content))
+        pages = [page.extract_text() or "" for page in reader.pages]
+        if any(text.strip() for text in pages):
+            return pages
+    except Exception:
+        pass
+    decoded = content.decode("utf-8", errors="ignore")
+    return [decoded] if decoded.strip() else []
+
+
+def _extract_pdf_annual_return(
+    *,
+    primary_content: bytes,
+    primary_extraction: ExtractedDocumentResult | None,
+) -> _PdfAnnualReturnObservation | None:
+    """Read the deck-stated 1Y or annual return and basis from a PDF primary."""
+    page_texts = _extract_pdf_text_pages(primary_content)
+    extracted_field = (
+        next(
+            (
+                field
+                for field in primary_extraction.fields
+                if field.key == "performance.net_return_1y" and field.value.strip()
+            ),
+            None,
+        )
+        if primary_extraction is not None
+        else None
+    )
+    if extracted_field is not None:
+        raw_value = extracted_field.value.strip()
+        basis = "net"
+        snippet = extracted_field.snippet
+        candidate_pages: list[str] = []
+        if extracted_field.source_page is not None and 1 <= extracted_field.source_page <= len(
+            page_texts
+        ):
+            candidate_pages.append(page_texts[extracted_field.source_page - 1])
+        candidate_pages.extend(page_texts)
+        for text in candidate_pages:
+            gross_qualifier = _NET_RETURN_GROSS_QUALIFIER_RE.search(text)
+            if gross_qualifier is not None:
+                basis = "gross_net_ambiguous"
+                snippet = " ".join(gross_qualifier.group(0).split())
+                break
+            page_gross = _PAGE_GROSS_RETURN_STATEMENT_RE.search(text)
+            if page_gross is not None:
+                basis = "gross_net_ambiguous"
+                snippet = " ".join(page_gross.group(0).split())
+                break
+        return _PdfAnnualReturnObservation(
+            raw_value=raw_value,
+            value=_parse_percent(raw_value),
+            basis=basis,
+            field_key=extracted_field.key,
+            source_page=extracted_field.source_page,
+            snippet=snippet,
+        )
+
+    for basis, field_key, pattern in _PDF_ANNUAL_RETURN_PATTERNS:
+        for page_index, text in enumerate(page_texts, start=1):
+            match = pattern.search(text)
+            if match is None:
+                continue
+            raw_value = match.group(1).strip()
+            return _PdfAnnualReturnObservation(
+                raw_value=raw_value,
+                value=_parse_percent(raw_value),
+                basis=basis,
+                field_key=field_key,
+                source_page=page_index,
+                snippet=" ".join(match.group(0).split()),
+            )
+    return None
+
+
+def _workbook_window_basis(
+    window: Sequence[PerformancePoint],
+    workbook_monthly_metadata: dict[str, dict[str, Any]] | None,
+) -> str | None:
+    if not workbook_monthly_metadata:
+        return None
+    bases: set[str] = set()
+    for point in window:
+        meta = workbook_monthly_metadata.get(point.as_of.isoformat())
+        if not meta:
+            continue
+        basis = meta.get("return_basis")
+        if isinstance(basis, str) and basis.strip():
+            bases.add(basis.strip().lower())
+    if not bases:
+        return None
+    if len(bases) == 1:
+        return next(iter(bases))
+    return "mixed"
+
+
+def _compare_pdf_annual_return(
+    *,
+    workbook_series: PerformanceSeries | None,
+    workbook_monthly_metadata: dict[str, dict[str, Any]] | None,
+    primary_document: Document,
+    primary_content: bytes,
+    primary_extraction: ExtractedDocumentResult | None,
+    workbook_document: Document | None,
+    threshold_percent: float = DEFAULT_ESCALATION_THRESHOLD_PERCENT,
+) -> dict[str, Any]:
+    """Compare a PDF deck's stated 1Y/annual return against workbook-compounded 1Y return."""
+    details: dict[str, Any] = {
+        "status": "unavailable",
+        "reason": None,
+        "threshold_percent": threshold_percent,
+        "workbook_source": _document_source_ref(workbook_document),
+        "document_source": _document_source_ref(primary_document),
+        "workbook_compounded_return": None,
+        "workbook_window": None,
+        "workbook_basis": None,
+        "deck_return": None,
+        "deck_return_raw": None,
+        "deck_basis": None,
+        "deck_evidence": None,
+        "absolute_difference": None,
+        "percent_difference": None,
+        "escalate": False,
+    }
+    if workbook_series is None:
+        details["reason"] = "workbook_unavailable"
+        return details
+
+    normalized_workbook = normalize_series(workbook_series)
+    if len(normalized_workbook.points) < _ANNUAL_WINDOW_MONTHS:
+        details["reason"] = "insufficient_workbook_history"
+        return details
+
+    deck_observation = _extract_pdf_annual_return(
+        primary_content=primary_content,
+        primary_extraction=primary_extraction,
+    )
+    if deck_observation is None:
+        details["reason"] = "no_deck_annual_return"
+        return details
+
+    details["deck_return_raw"] = deck_observation.raw_value
+    details["deck_return"] = deck_observation.value
+    details["deck_basis"] = deck_observation.basis
+    details["deck_evidence"] = {
+        "field_key": deck_observation.field_key,
+        "source_doc_id": primary_document.document_id,
+        "source_page": deck_observation.source_page,
+        "snippet": deck_observation.snippet,
+    }
+
+    window = normalized_workbook.points[-_ANNUAL_WINDOW_MONTHS:]
+    workbook_basis = _workbook_window_basis(window, workbook_monthly_metadata)
+    details["workbook_basis"] = workbook_basis
+    details["workbook_window"] = {
+        "start": window[0].as_of.isoformat(),
+        "end": window[-1].as_of.isoformat(),
+        "months": len(window),
+    }
+
+    if detect_missing_months(PerformanceSeries("monthly", window)):
+        details.update(
+            status="non_comparable",
+            reason="non_contiguous_workbook_window",
+            escalate=True,
+        )
+        return details
+
+    workbook_compounded = math.prod(1.0 + point.value for point in window) - 1.0
+    details["workbook_compounded_return"] = round(workbook_compounded, 8)
+
+    if deck_observation.value is None:
+        details.update(
+            status="non_comparable",
+            reason="unparseable_deck_annual_return",
+            escalate=True,
+        )
+        return details
+
+    absolute_difference = abs(deck_observation.value - workbook_compounded)
+    exceeds_tolerance, percent_difference = values_exceed_tolerance(
+        deck_observation.value,
+        workbook_compounded,
+        tolerance_percent=threshold_percent,
+    )
+    details["absolute_difference"] = round(absolute_difference, 8)
+    details["percent_difference"] = round(percent_difference, 6)
+
+    basis_mismatch = (
+        deck_observation.basis == "gross_net_ambiguous"
+        or workbook_basis == "mixed"
+        or (deck_observation.basis == "gross" and workbook_basis != "gross")
+        or (deck_observation.basis == "net" and workbook_basis == "gross")
+    )
+    if basis_mismatch:
+        details.update(
+            status="non_comparable",
+            reason="gross_vs_net_mismatch",
+            escalate=True,
+        )
+        return details
+
+    if exceeds_tolerance:
+        details.update(
+            status="comparable",
+            reason=_ANNUAL_RETURN_CONFLICT_REASON,
+            escalate=True,
+        )
+        return details
+
+    details.update(status="comparable", reason=None, escalate=False)
+    return details
 
 
 def _performance_track_record_document(
@@ -1691,6 +2018,8 @@ def _document_comparison_series(
     primary_content: bytes,
     workbook_document: Document | None,
     ordered_slides: Sequence[OrderedPptxSlide] | None = None,
+    primary_extraction: ExtractedDocumentResult | None = None,
+    workbook_monthly_metadata: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[PerformanceSeries | None, dict[str, Any]]:
     """Return the document series to compare with the workbook, plus why it is (un)available.
 
@@ -1698,7 +2027,9 @@ def _document_comparison_series(
     explicit ``MONTHLY_RETURN`` rows on a submitted PPTX primary are read, and
     only months present once in both sources are compared; the document points
     take the workbook's ``as_of`` so the resolver keeps workbook precedence and
-    never adds document-only months to the resolved series.
+    never adds document-only months to the resolved series. For PDF primaries,
+    an annual / 1Y return comparison against the workbook's compounded trailing
+    12-month return is attached as ``annual_return_comparison``.
     """
     details: dict[str, Any] = {
         "status": "unavailable",
@@ -1726,7 +2057,19 @@ def _document_comparison_series(
         return supplied_series, details
     if workbook_series is None:
         return unavailable("workbook_unavailable")
-    if Path(primary_document.file_name).suffix.lower() != ".pptx":
+    suffix = Path(primary_document.file_name).suffix.lower()
+    if suffix != ".pptx":
+        if suffix == ".pdf":
+            annual_comparison = _compare_pdf_annual_return(
+                workbook_series=workbook_series,
+                workbook_monthly_metadata=workbook_monthly_metadata,
+                primary_document=primary_document,
+                primary_content=primary_content,
+                primary_extraction=primary_extraction,
+                workbook_document=workbook_document,
+            )
+            if annual_comparison is not None:
+                details["annual_return_comparison"] = annual_comparison
         return unavailable("unsupported_document_format")
     extracted = read_pptx_monthly_return_rows(
         primary_document.document_id,
@@ -2094,16 +2437,57 @@ def _unavailable_explainability(reason: str) -> dict[str, object]:
     return {"status": "unavailable", "overall_score": None, "reason": reason}
 
 
+def _evidence_backed_scoring_blocking_field_keys(
+    *,
+    extraction: ExtractedDocumentResult,
+    metrics: Any,
+) -> tuple[str, ...]:
+    """Field keys that block scoring when minimum workbook evidence is otherwise satisfied."""
+
+    fields = {field.key: field for field in extraction.fields}
+    for key in _KEY_FIELD_KEYS:
+        field = fields.get(key)
+        if field is None or field.confidence < _MIN_FIELD_CONFIDENCE:
+            return ()
+        if not field.source_doc_id or field.source_page is None or not field.value.strip():
+            return ()
+    if metrics is None or metrics.observation_count < _MIN_WORKBOOK_OBSERVATIONS:
+        return ()
+    if (
+        metrics.annualized_volatility is None
+        or metrics.max_drawdown is None
+        or metrics.sharpe_ratio is None
+    ):
+        return ()
+
+    blockers: list[str] = []
+    try:
+        normalize_asset_class(fields["strategy.asset_class"].value)
+    except ValueError:
+        blockers.append("strategy.asset_class")
+    if _parse_percent(fields["performance.net_return_1y"].value) is None:
+        blockers.append("performance.net_return_1y")
+    if _parse_percent(fields["terms.management_fee"].value) is None:
+        blockers.append("terms.management_fee")
+    aum = _parse_aum(fields["operations.aum"].value)
+    if aum is None or aum <= 0:
+        blockers.append("operations.aum")
+    return tuple(blockers)
+
+
 def _evidence_backed_score_components(
     *,
     extraction: ExtractedDocumentResult,
     metrics: Any,
     workbook_ref: str,
+    annual_return_conflict: bool = False,
 ) -> _DerivedScoring | None:
     """Map extracted fields and workbook metrics to the five score components.
 
     Returns ``None`` when evidence is below the minimum thresholds documented
-    at ``_MIN_FIELD_CONFIDENCE`` / ``_MIN_WORKBOOK_OBSERVATIONS``.
+    at ``_MIN_FIELD_CONFIDENCE`` / ``_MIN_WORKBOOK_OBSERVATIONS`` or when the
+    deck-stated annual return conflicts with the workbook-compounded return and
+    requires analyst review.
 
     Component mapping (each in [0, 1], deterministic):
     - ``performance_consistency``: workbook volatility and max drawdown.
@@ -2113,6 +2497,9 @@ def _evidence_backed_score_components(
     - ``transparency``: mean confidence of the five provenance-backed fields.
     - ``team_experience``: rule-based reading of the key-person-risk field.
     """
+
+    if annual_return_conflict:
+        return None
 
     fields = {field.key: field for field in extraction.fields}
     key_fields = []
