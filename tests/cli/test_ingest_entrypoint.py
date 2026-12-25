@@ -1603,6 +1603,9 @@ def _write_score_bundle(
 
 
 def _run_score(bundle_path: Path, output_dir: Path) -> dict:
+    from tests.conftest import ensure_extraction_doc_lineage
+
+    ensure_extraction_doc_lineage()
     assert main([str(bundle_path), "--out", str(output_dir)]) == 0
     return json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
 
@@ -2302,6 +2305,7 @@ def test_ingest_score_nonstandard_series_requires_operator_confirmation(
     assert item.details["tag"] == "backfilled"
     assert item.details["rationale"]
     assert "missing_months:1" in item.details["evidence"]
+    assert "missing_month:2024-02-29" in item.details["evidence"]
     evidence_hash = item.details["evidence_hash"]
     assert isinstance(evidence_hash, str) and evidence_hash.startswith("sha256:")
 
@@ -2343,7 +2347,100 @@ def test_ingest_score_nonstandard_series_requires_operator_confirmation(
     )
     assert explainability_artifact == confirmed_run["explainability"]
     assert not any(w["code"] == "scoring:unavailable" for w in confirmed_run["warnings"])
+    assert confirmed_run["explainability"].get("confirmed_missing_months") == ["2024-02-29"]
+    assert any(
+        w["code"] == "performance:confirmed_missing_months:2024-02-29"
+        for w in confirmed_run["warnings"]
+    )
     assert load_validation_queue(second_out / "validation-queue.json") == ()
+
+
+_MISSING_MONTH_FIXTURES: tuple[tuple[str, list[tuple[str, float]], tuple[str, ...]], ...] = (
+    (
+        "two_gaps_short_series",
+        [
+            ("2024-01-31", 0.12),
+            ("2024-03-31", 0.03),
+            ("2024-05-31", 0.04),
+            ("2024-06-30", 0.02),
+        ],
+        ("2024-02-29", "2024-04-30"),
+    ),
+    (
+        "non_contiguous_gaps_longer_series",
+        [
+            ("2024-01-31", 0.12),
+            ("2024-03-31", 0.03),
+            ("2024-04-30", -0.02),
+            ("2024-06-30", 0.04),
+            ("2024-07-31", 0.01),
+            ("2024-08-31", 0.02),
+            ("2024-09-30", 0.01),
+            ("2024-10-31", 0.02),
+        ],
+        ("2024-02-29", "2024-05-31"),
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    "fixture_name,rows,expected_missing",
+    _MISSING_MONTH_FIXTURES,
+    ids=[fixture[0] for fixture in _MISSING_MONTH_FIXTURES],
+)
+def test_ingest_missing_months_lists_dates_in_queue_and_warning_after_confirm(
+    tmp_path: Path,
+    fixture_name: str,
+    rows: list[tuple[str, float]],
+    expected_missing: tuple[str, ...],
+) -> None:
+    from inv_man_intake.workflow_validation import load_validation_queue
+
+    bundle = _write_score_bundle(tmp_path, name=f"bundle-{fixture_name}", rows=rows)
+    first_out = tmp_path / f"out-{fixture_name}"
+    run = _run_score(bundle, first_out)
+    assert run["final_score"] is None
+    assert run["explainability"]["reason"] == "operator_confirmation_required"
+
+    queue_items = load_validation_queue(first_out / "validation-queue.json")
+    confirmation_items = [
+        item for item in queue_items if item.escalation_reason == "operator_confirmation_required"
+    ]
+    assert len(confirmation_items) == 1
+    item = confirmation_items[0]
+    evidence = item.details["evidence"]
+    assert f"missing_months:{len(expected_missing)}" in evidence
+    for month in expected_missing:
+        assert f"missing_month:{month}" in evidence
+
+    evidence_hash = item.details["evidence_hash"]
+    confirmation_path = _write_operator_confirmation(
+        tmp_path / f"operator-confirmation-{fixture_name}.json",
+        package_id=item.package_id,
+        evidence_hash=evidence_hash,
+    )
+    second_out = tmp_path / f"out-{fixture_name}-confirmed"
+    assert (
+        main(
+            [
+                str(bundle),
+                "--out",
+                str(second_out),
+                "--operator-confirmation",
+                str(confirmation_path),
+            ]
+        )
+        == 0
+    )
+    confirmed_run = json.loads((second_out / "run.json").read_text(encoding="utf-8"))
+    assert isinstance(confirmed_run["final_score"], float)
+    explainability_artifact = json.loads(
+        (second_out / "explainability.json").read_text(encoding="utf-8")
+    )
+    assert explainability_artifact == confirmed_run["explainability"]
+    assert confirmed_run["explainability"].get("confirmed_missing_months") == list(expected_missing)
+    expected_warning = "performance:confirmed_missing_months:" + ",".join(expected_missing)
+    assert any(w["code"] == expected_warning for w in confirmed_run["warnings"])
 
 
 def test_ingest_operator_confirmation_keeps_document_scoped_queue_items(tmp_path: Path) -> None:
