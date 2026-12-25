@@ -62,10 +62,24 @@ def _stepped_fee_pdf_bytes() -> bytes:
     return stream.getvalue()
 
 
-def _stage_stepped_fee_bundle(tmp_path: Path) -> Path:
+def _split_stepped_fee_pdf_bytes() -> bytes:
+    from reportlab.pdfgen import canvas
+
+    stream = BytesIO()
+    pdf = canvas.Canvas(stream)
+    pdf.drawString(72, 720, "Summit Arc investment update")
+    pdf.showPage()
+    pdf.drawString(72, 720, "Management Fee: 1.75% during the Commitment Period")
+    pdf.drawString(72, 700, "and 1.25% thereafter")
+    pdf.drawString(72, 680, "Net return 1y: 8.4%")
+    pdf.save()
+    return stream.getvalue()
+
+
+def _stage_stepped_fee_bundle(tmp_path: Path, pdf_bytes: bytes | None = None) -> Path:
     bundle_path = stage_headless_reference_bundle(tmp_path)
     pdf_path = bundle_path.parent / "summit_arc_investment_update.pdf"
-    pdf_path.write_bytes(_stepped_fee_pdf_bytes())
+    pdf_path.write_bytes(_stepped_fee_pdf_bytes() if pdf_bytes is None else pdf_bytes)
     return bundle_path
 
 
@@ -112,6 +126,31 @@ def test_stepped_fee_emits_two_distinct_management_fee_facts(tmp_path: Path) -> 
     assert by_step[0]["variable_id"] != by_step[1]["variable_id"]
     assert by_step[0]["evidence"]["excerpt"] == "1.75% during the Commitment Period"
     assert by_step[1]["evidence"]["excerpt"] == "1.25% thereafter"
+
+    rerun_dir = tmp_path / "rerun"
+    run_pipeline(bundle_path, output_dir=rerun_dir)
+    assert (output_dir / "facts.json").read_bytes() == (rerun_dir / "facts.json").read_bytes()
+
+
+@_NEEDS_EXTRACTION
+def test_stepped_fee_split_across_lines_on_later_page_keeps_both_tiers(tmp_path: Path) -> None:
+    bundle_path = _stage_stepped_fee_bundle(tmp_path, _split_stepped_fee_pdf_bytes())
+    output_dir = tmp_path / "out"
+    run_pipeline(bundle_path, output_dir=output_dir)
+
+    fee_facts = _management_fee_facts(output_dir)
+    assert len(fee_facts) == 2
+    by_step = {int(fact["step"]): fact for fact in fee_facts}
+    assert set(by_step) == {0, 1}
+    assert by_step[0]["step_label"] == "during the Commitment Period"
+    assert by_step[1]["step_label"] == "thereafter"
+    assert by_step[0]["evidence"]["excerpt"] == "1.75% during the Commitment Period"
+    assert by_step[1]["evidence"]["excerpt"] == "1.25% thereafter"
+    # ``locator.page`` is zero-based, so the schedule on PDF page 2 reports 1.
+    assert [by_step[step]["evidence"]["locator"]["page"] for step in (0, 1)] == [1, 1]
+    assert [by_step[step]["as_reported_value"] for step in (0, 1)] == [1.75, 1.25]
+    assert [by_step[step]["value"] for step in (0, 1)] == [0.0175, 0.0125]
+    assert by_step[0]["variable_id"] != by_step[1]["variable_id"]
 
     rerun_dir = tmp_path / "rerun"
     run_pipeline(bundle_path, output_dir=rerun_dir)

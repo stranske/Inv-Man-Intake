@@ -31,13 +31,35 @@ class ManagementFeeScheduleEntry:
 
 _CATEGORICAL_FIELD_KEYS = frozenset({"strategy.asset_class"})
 
+_RATE = r"[0-9]+(?:\.[0-9]+)?%"
+_FEE_FIELD_BOUNDARY = (
+    r"(?:manager|strategy\s+asset\s+class|management\s+fee|performance\s+fee"
+    r"|net\s+return(?:\s+1y)?|aum|key\s+person\s+risk|strategy|benchmark)[ \t]*[:\-]"
+)
+# A tier-one label is an explicit fee period that never crosses a percentage or line.
+_TIER_ONE_LABEL = r"during\s+the\s+(?:(?!%)[^\n])+?"
+# A tier-two label must be explicit fee-period language and ends at its clause or a field.
+_TIER_TWO_LABEL = (
+    r"(?:thereafter\b"
+    r"|(?:during|after|following)[ \t]+the"
+    rf"(?:[ \t]+(?!{_FEE_FIELD_BOUNDARY})[A-Za-z]+)+)"
+)
+
 _MANAGEMENT_FEE_SCHEDULE_RE = re.compile(
-    r"management\s+fee\s*[:\-]?\s*"
-    r"(?P<rate1>[0-9]+(?:\.[0-9]+)?%)\s+"
-    r"(?P<label1>during\s+the\s+.+?)\s+"
-    r"and\s+"
-    r"(?P<rate2>[0-9]+(?:\.[0-9]+)?%)\s+"
-    r"(?P<label2>[A-Za-z]+(?:\s+[A-Za-z]+)*)",
+    rf"management\s+fee\s*[:\-]?\s*(?P<rate1>{_RATE})\s+"
+    rf"(?P<label1>{_TIER_ONE_LABEL})\s+"
+    rf"and\s+(?P<rate2>{_RATE})\s+"
+    rf"(?P<label2>{_TIER_TWO_LABEL})",
+    re.IGNORECASE,
+)
+# First tier of a schedule whose second tier continues in the next text span.
+_MANAGEMENT_FEE_ANCHOR_RE = re.compile(
+    rf"management\s+fee\s*[:\-]?\s*(?P<rate1>{_RATE})\s+"
+    r"(?P<label1>during\s+the\s+[^%\n]+?)[ \t]*[.;,]?\s*$",
+    re.IGNORECASE,
+)
+_MANAGEMENT_FEE_CONTINUATION_RE = re.compile(
+    rf"\s*and\s+(?P<rate2>{_RATE})\s+(?P<label2>{_TIER_TWO_LABEL})",
     re.IGNORECASE,
 )
 
@@ -144,34 +166,44 @@ def parse_management_fee_schedule(text: str) -> tuple[ManagementFeeScheduleEntry
     match = _MANAGEMENT_FEE_SCHEDULE_RE.search(text)
     if match is None:
         return None
-
-    rate1 = match.group("rate1").strip()
-    label1 = match.group("label1").strip()
-    rate2 = match.group("rate2").strip()
-    label2 = match.group("label2").strip()
-
-    rate1_start = match.start("rate1")
-    rate1_end = match.end("label1")
-    rate2_start = match.start("rate2")
-    rate2_end = match.end("label2")
-
     return (
-        ManagementFeeScheduleEntry(
-            step_index=0,
-            step_label=label1,
-            rate=rate1,
-            snippet=text[rate1_start:rate1_end].strip(),
-            char_start=rate1_start,
-            char_end=rate1_end,
-        ),
-        ManagementFeeScheduleEntry(
-            step_index=1,
-            step_label=label2,
-            rate=rate2,
-            snippet=text[rate2_start:rate2_end].strip(),
-            char_start=rate2_start,
-            char_end=rate2_end,
-        ),
+        _schedule_entry(text, 0, match, "rate1", "label1"),
+        _schedule_entry(text, 1, match, "rate2", "label2"),
+    )
+
+
+def parse_split_management_fee_schedule(
+    first_text: str, second_text: str
+) -> tuple[ManagementFeeScheduleEntry, ManagementFeeScheduleEntry] | None:
+    """Parse a schedule whose second tier directly continues the first span's clause.
+
+    The first tier must be the last thing in ``first_text`` and the second tier must open
+    ``second_text``; any field in between breaks the continuation. Offsets stay relative
+    to the span each tier came from.
+    """
+
+    first = _MANAGEMENT_FEE_ANCHOR_RE.search(first_text)
+    second = _MANAGEMENT_FEE_CONTINUATION_RE.match(second_text)
+    if first is None or second is None:
+        return None
+    return (
+        _schedule_entry(first_text, 0, first, "rate1", "label1"),
+        _schedule_entry(second_text, 1, second, "rate2", "label2"),
+    )
+
+
+def _schedule_entry(
+    text: str, step_index: int, match: re.Match[str], rate_group: str, label_group: str
+) -> ManagementFeeScheduleEntry:
+    start = match.start(rate_group)
+    end = match.end(label_group)
+    return ManagementFeeScheduleEntry(
+        step_index=step_index,
+        step_label=match.group(label_group).strip(),
+        rate=match.group(rate_group).strip(),
+        snippet=text[start:end].strip(),
+        char_start=start,
+        char_end=end,
     )
 
 
@@ -204,30 +236,31 @@ def _management_fee_schedule_fields(
     entries = parse_management_fee_schedule(decoded)
     if entries is None:
         return None
+    return [management_fee_schedule_field(entry, source_doc_id) for entry in entries]
 
-    provider = PrimaryRegexExtractionProvider()
-    fields: list[ExtractedField] = []
-    for entry in entries:
-        fields.append(
-            ExtractedField(
-                key="terms.management_fee",
-                value=entry.rate,
-                confidence=0.82,
-                source_doc_id=source_doc_id,
-                source_page=1,
-                method=provider.name,
-                location=SourceLocation(source_doc_id=source_doc_id, source_page=1),
-                snippet=entry.snippet,
-                snippet_metadata=SnippetMetadata(
-                    kind=MANAGEMENT_FEE_STEP_KIND_PREFIX
-                    + json.dumps(
-                        {"step": entry.step_index, "label": entry.step_label},
-                        separators=(",", ":"),
-                        ensure_ascii=False,
-                    ),
-                    char_start=entry.char_start,
-                    char_end=entry.char_end,
-                ),
-            )
-        )
-    return fields
+
+def management_fee_schedule_field(
+    entry: ManagementFeeScheduleEntry, source_doc_id: str
+) -> ExtractedField:
+    """Build the field for one schedule tier; callers may relocate it to its source span."""
+
+    return ExtractedField(
+        key="terms.management_fee",
+        value=entry.rate,
+        confidence=0.82,
+        source_doc_id=source_doc_id,
+        source_page=1,
+        method=PrimaryRegexExtractionProvider().name,
+        location=SourceLocation(source_doc_id=source_doc_id, source_page=1),
+        snippet=entry.snippet,
+        snippet_metadata=SnippetMetadata(
+            kind=MANAGEMENT_FEE_STEP_KIND_PREFIX
+            + json.dumps(
+                {"step": entry.step_index, "label": entry.step_label},
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ),
+            char_start=entry.char_start,
+            char_end=entry.char_end,
+        ),
+    )

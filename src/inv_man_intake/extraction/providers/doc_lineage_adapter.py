@@ -15,9 +15,13 @@ from inv_man_intake.extraction.providers.base import (
     validate_extracted_document_result,
 )
 from inv_man_intake.extraction.providers.primary import (
+    ManagementFeeScheduleEntry,
     PrimaryRegexExtractionProvider,
     cap_categorical_field_value,
     management_fee_dedup_key,
+    management_fee_schedule_field,
+    management_fee_schedule_step,
+    parse_split_management_fee_schedule,
 )
 
 _FIELD_LABELS = (
@@ -86,17 +90,25 @@ class DocLineageExtractionProvider:
         for span in document.spans:
             if not isinstance(span.page, int) or isinstance(span.page, bool) or span.page < 1:
                 raise ValueError("Doc-Lineage returned an invalid PDF page pointer")
-        for span in sorted(document.spans, key=lambda item: item.page):
-            location = SourceLocation(
-                source_doc_id=source_doc_id,
-                source_page=span.page,
-                bbox=span.bbox,
+        spans = sorted(document.spans, key=lambda item: item.page)
+        # Upstream normalizes a page into one line. Restore boundaries before
+        # the existing field parser so free-text values stop at the next label.
+        delimited_spans = [_FIELD_BOUNDARY.sub("\n", span.text) for span in spans]
+        for index, span in enumerate(spans):
+            parsed = self._field_extractor.extract(
+                source_doc_id, delimited_spans[index].encode("utf-8")
             )
-            # Upstream normalizes a page into one line. Restore boundaries before
-            # the existing field parser so free-text values stop at the next label.
-            delimited = _FIELD_BOUNDARY.sub("\n", span.text)
-            parsed = self._field_extractor.extract(source_doc_id, delimited.encode("utf-8"))
+            split = _split_fee_schedule(spans, delimited_spans, index)
+            located: list[tuple[ExtractedField, Any]] = []
             for field in parsed.fields:
+                if split is not None and _is_anchor_fee_field(field, split[0]):
+                    located.extend(
+                        (management_fee_schedule_field(entry, source_doc_id), tier_span)
+                        for entry, tier_span in zip(split, (span, spans[index + 1]), strict=True)
+                    )
+                else:
+                    located.append((field, span))
+            for field, field_span in located:
                 dedup_key = management_fee_dedup_key(field)
                 if dedup_key in seen_keys:
                     continue
@@ -107,9 +119,13 @@ class DocLineageExtractionProvider:
                         value=cap_categorical_field_value(field.key, field.value),
                         confidence=field.confidence,
                         source_doc_id=source_doc_id,
-                        source_page=span.page,
-                        method=f"{self.name}:{span.source}",
-                        location=location,
+                        source_page=field_span.page,
+                        method=f"{self.name}:{field_span.source}",
+                        location=SourceLocation(
+                            source_doc_id=source_doc_id,
+                            source_page=field_span.page,
+                            bbox=field_span.bbox,
+                        ),
                         snippet=field.snippet,
                         snippet_metadata=field.snippet_metadata,
                     )
@@ -124,6 +140,28 @@ class DocLineageExtractionProvider:
         if document.coverage.pages_unreadable:
             raise IncompleteExtractionError(coverage=document.coverage, partial_result=result)
         return result
+
+
+def _split_fee_schedule(
+    spans: list[Any], texts: list[str], index: int
+) -> tuple[ManagementFeeScheduleEntry, ManagementFeeScheduleEntry] | None:
+    """Return the tiers when span ``index`` ends a fee clause that the next page span continues."""
+
+    if index + 1 >= len(spans) or spans[index + 1].page - spans[index].page > 1:
+        return None
+    return parse_split_management_fee_schedule(texts[index], texts[index + 1])
+
+
+def _is_anchor_fee_field(field: ExtractedField, first_tier: ManagementFeeScheduleEntry) -> bool:
+    """True for the flat management-fee match that covers a split schedule's first tier."""
+
+    metadata = field.snippet_metadata
+    return (
+        field.key == "terms.management_fee"
+        and management_fee_schedule_step(field) is None
+        and metadata is not None
+        and metadata.char_end == first_tier.char_start + len(first_tier.rate)
+    )
 
 
 __all__ = ["DocLineageExtractionProvider", "IncompleteExtractionError"]

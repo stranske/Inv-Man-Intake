@@ -8,10 +8,12 @@ from pathlib import Path
 
 import pytest
 
+from inv_man_intake.extraction.providers.base import ExtractedField
 from inv_man_intake.extraction.providers.doc_lineage_adapter import (
     DocLineageExtractionProvider,
     IncompleteExtractionError,
 )
+from inv_man_intake.extraction.providers.primary import management_fee_schedule_step
 
 
 @dataclass(frozen=True)
@@ -254,3 +256,116 @@ def test_adapter_cleans_temporary_pdf_after_upstream_failure() -> None:
         provider.extract("doc-3", b"invalid")
 
     assert paths and not paths[0].exists()
+
+
+def _fee_fields(spans: list[_Span]) -> list[ExtractedField]:
+    document = _Document(spans=spans, coverage=_Coverage(1, 0, 0))
+    provider = DocLineageExtractionProvider(
+        extractor=lambda *_args, **_kwargs: document,
+        cache_factory=lambda: object(),
+    )
+    result = provider.extract("doc-fee-schedule", b"%PDF-test")
+    return [field for field in result.fields if field.key == "terms.management_fee"]
+
+
+def test_adapter_preferred_return_clause_joined_by_and_stays_one_unstepped_fee() -> None:
+    fee_fields = _fee_fields(
+        [
+            _Span(
+                "Management Fee: 1.75% during the Commitment Period and 8% preferred return",
+                1,
+                (1, 2, 3, 4),
+            )
+        ]
+    )
+
+    assert [field.value for field in fee_fields] == ["1.75%"]
+    assert management_fee_schedule_step(fee_fields[0]) is None
+    assert fee_fields[0].snippet == "Management Fee: 1.75%"
+
+
+@pytest.mark.parametrize(
+    ("second_tier", "label"),
+    [
+        ("1.25% thereafter", "thereafter"),
+        ("1.25% during the Extension Period", "during the Extension Period"),
+    ],
+)
+def test_adapter_stops_second_tier_label_and_excerpt_before_net_return_field(
+    second_tier: str, label: str
+) -> None:
+    fee_fields = _fee_fields(
+        [
+            _Span(
+                f"Management Fee: 1.75% during the Commitment Period and {second_tier} "
+                "Net return 1y: 8.4%",
+                1,
+                (1, 2, 3, 4),
+            ),
+        ]
+    )
+
+    assert [management_fee_schedule_step(field) for field in fee_fields] == [
+        (0, "during the Commitment Period"),
+        (1, label),
+    ]
+    assert [field.snippet for field in fee_fields] == [
+        "1.75% during the Commitment Period",
+        second_tier,
+    ]
+
+
+def test_adapter_keeps_split_fee_schedule_with_each_tier_span_page_and_bbox() -> None:
+    fee_fields = _fee_fields(
+        [
+            _Span("Strategy asset class: Equity", 1, (9, 9, 9, 9)),
+            _Span("Management Fee: 1.75% during the Commitment Period", 2, (1, 2, 3, 4)),
+            _Span("and 1.25% thereafter Net return 1y: 8.4%", 3, (5, 6, 7, 8)),
+        ]
+    )
+
+    assert [field.value for field in fee_fields] == ["1.75%", "1.25%"]
+    assert [field.snippet for field in fee_fields] == [
+        "1.75% during the Commitment Period",
+        "1.25% thereafter",
+    ]
+    assert [management_fee_schedule_step(field) for field in fee_fields] == [
+        (0, "during the Commitment Period"),
+        (1, "thereafter"),
+    ]
+    assert [field.source_page for field in fee_fields] == [2, 3]
+    assert [field.location.source_page for field in fee_fields] == [2, 3]
+    assert [field.location.bbox for field in fee_fields] == [(1, 2, 3, 4), (5, 6, 7, 8)]
+
+
+@pytest.mark.parametrize(
+    "spans",
+    [
+        pytest.param(
+            [
+                _Span("Management Fee: 1.75% during the Commitment Period AUM: $42M", 2),
+                _Span("and 1.25% thereafter", 3),
+            ],
+            id="field-after-first-tier",
+        ),
+        pytest.param(
+            [
+                _Span("Management Fee: 1.75% during the Commitment Period", 2),
+                _Span("AUM: $42M and 1.25% thereafter", 3),
+            ],
+            id="field-before-continuation",
+        ),
+        pytest.param(
+            [
+                _Span("Management Fee: 1.75% during the Commitment Period", 2),
+                _Span("and 1.25% thereafter", 4),
+            ],
+            id="non-adjacent-pages",
+        ),
+    ],
+)
+def test_adapter_does_not_continue_fee_schedule_across_a_boundary(spans: list[_Span]) -> None:
+    fee_fields = _fee_fields(spans)
+
+    assert [field.value for field in fee_fields] == ["1.75%"]
+    assert management_fee_schedule_step(fee_fields[0]) is None
