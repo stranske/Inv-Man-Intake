@@ -2172,6 +2172,41 @@ def test_ingest_eur_aum_blocks_scoring_with_currency_warning(tmp_path: Path) -> 
     assert any(w["code"] == "scoring:currency_not_converted" for w in run["warnings"])
 
 
+def test_ingest_eur_workbook_passes_workbook_currency_metadata_to_characterization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``v1_smoke`` must forward parsed workbook currency into ``characterize_series`` (#1197)."""
+
+    captured: dict[str, object] = {}
+    real_characterize = v1_smoke.characterize_series
+
+    def characterize_spy(*args: object, **kwargs: object) -> object:
+        captured["workbook_monthly_metadata"] = kwargs.get("workbook_monthly_metadata")
+        return real_characterize(*args, **kwargs)
+
+    monkeypatch.setattr(v1_smoke, "characterize_series", characterize_spy)
+    eur_rows = [
+        (as_of, value, "net", currency) for as_of, value in _SCORE_ROWS for currency in ("EUR",)
+    ]
+    bundle = _write_score_bundle(
+        tmp_path,
+        name="bundle-eur-metadata-spy",
+        rows=eur_rows,
+        include_return_basis=True,
+        include_currency=True,
+    )
+    _run_score(bundle, tmp_path / "out-eur-metadata-spy")
+
+    metadata = captured.get("workbook_monthly_metadata")
+    assert isinstance(metadata, dict) and metadata
+    currencies = {
+        str(entry.get("currency", "")).upper()
+        for entry in metadata.values()
+        if isinstance(entry, dict)
+    }
+    assert currencies == {"EUR"}
+
+
 def test_ingest_eur_workbook_deliberate_break_without_workbook_currency_metadata_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2179,7 +2214,7 @@ def test_ingest_eur_workbook_deliberate_break_without_workbook_currency_metadata
 
     Omitting ``workbook_monthly_metadata`` in ``v1_smoke``'s ``characterize_series`` call also
     fails ``test_ingest_eur_workbook_requires_currency_confirmation`` (EUR workbooks score instead
-    of queueing ``currency_noted``).
+    of queueing ``currency_noted``; ``validation-queue.json`` stays empty).
     """
 
     real_characterize = v1_smoke.characterize_series
