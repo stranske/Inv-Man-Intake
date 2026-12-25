@@ -208,6 +208,18 @@ def test_symbol_only_firm_names_receive_distinct_digest_ids() -> None:
     assert first_id.startswith("firm_")
     assert second_id.startswith("firm_")
     assert first_id != second_id
+    assert first_id != "firm_unknown"
+    assert second_id != "firm_unknown"
+    assert repository.count_core_rows()[0] == 2
+
+    third = register_intake_bundle(
+        _bundle(package_id="pkg_symbol_a_again", firm_name="@@@", fund_name="Fund A Again"),
+        service,
+        core_repository=repository,
+        document_store=store,
+    )
+    assert third.accepted is True
+    assert service.get_record("pkg_symbol_a_again").firm_id == first_id
     assert repository.count_core_rows()[0] == 2
 
 
@@ -261,6 +273,64 @@ def test_occupied_fallback_firm_id_mints_disambiguated_entity() -> None:
     incoming = repository.get_firm(resolved_id)
     assert incoming is not None
     assert incoming.legal_name == incoming_name
+
+
+def test_double_occupied_fallback_firm_id_is_rejected() -> None:
+    service = IngestionService()
+    repository, store = _registry()
+    received_at = "2026-03-04T08:20:00Z"
+    fallback_id = "firm_shared_fallback"
+    incoming_name = "Shared Fallback"
+    normalized = normalize_entity_name(incoming_name)
+    disambiguated_id = f"{fallback_id}__{_identity_digest(normalized)}"
+
+    repository.create_firm(
+        Firm(
+            firm_id=fallback_id,
+            legal_name="First Entity",
+            aliases_json=json.dumps(
+                [{"name": "First Entity", "normalized": "first entity"}],
+            ),
+            created_at=received_at,
+        )
+    )
+    repository.create_firm(
+        Firm(
+            firm_id=disambiguated_id,
+            legal_name="Second Entity",
+            aliases_json=json.dumps(
+                [{"name": "Second Entity", "normalized": "second entity"}],
+            ),
+            created_at=received_at,
+        )
+    )
+
+    result = register_intake_bundle(
+        _bundle(
+            package_id="pkg_incoming_001",
+            firm_name=incoming_name,
+            fund_name="Incoming Fund",
+        ),
+        service,
+        core_repository=repository,
+        document_store=store,
+    )
+
+    assert result.accepted is False
+    assert len(result.errors) == 1
+    assert result.errors[0].code == "identity_resolution_error"
+
+    first = repository.get_firm(fallback_id)
+    assert first is not None
+    first_aliases = json.loads(first.aliases_json or "[]")
+    second = repository.get_firm(disambiguated_id)
+    assert second is not None
+    second_aliases = json.loads(second.aliases_json or "[]")
+    assert {"name": incoming_name, "normalized": normalized} not in (first_aliases + second_aliases)
+
+    assert repository.count_core_rows() == (2, 0, 0)
+    with pytest.raises(KeyError, match="unknown package_id=pkg_incoming_001"):
+        service.get_record("pkg_incoming_001")
 
 
 def test_distinct_firm_name_mints_fresh_entity() -> None:
