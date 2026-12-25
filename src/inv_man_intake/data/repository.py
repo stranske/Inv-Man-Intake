@@ -51,6 +51,11 @@ class CoreRepository:
         self._connection.commit()
 
     def ensure_core_schema(self) -> None:
+        """Initialize the core schema before entering run_write_serialized."""
+        if self._defer_commits:
+            # SQLite's executescript can implicitly commit pending writes.
+            raise RuntimeError("ensure_core_schema must be called before run_write_serialized")
+
         self._connection.executescript("""
             CREATE TABLE IF NOT EXISTS firms (
                 firm_id TEXT PRIMARY KEY,

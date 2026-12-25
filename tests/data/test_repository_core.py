@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -267,6 +268,23 @@ def _firm(firm_id: str) -> Firm:
         aliases_json=None,
         created_at="2026-03-01T09:00:00Z",
     )
+
+
+def test_ensure_core_schema_in_serialized_write_rolls_back_pending_firm(tmp_path) -> None:
+    db_path = tmp_path / "core.sqlite3"
+    with closing(sqlite3.connect(db_path)) as conn:
+        repo = CoreRepository(conn)
+        repo.ensure_core_schema()
+
+        def _operation() -> None:
+            repo.create_firm(_firm("firm_pending"))
+            repo.ensure_core_schema()
+
+        with pytest.raises(RuntimeError, match="must be called before run_write_serialized"):
+            repo.run_write_serialized(_operation)
+
+        with closing(sqlite3.connect(db_path)) as observer:
+            assert CoreRepository(observer).get_firm("firm_pending") is None
 
 
 def test_run_write_serialized_lock_failure_restores_commit_mode(tmp_path) -> None:
