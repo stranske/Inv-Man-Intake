@@ -607,6 +607,33 @@ def run(bundle, service, core_repository, document_store):
     assert smoke_contract_guard_violations(source) == []
 
 
+def test_v1_smoke_contract_guard_rejects_characterize_series_without_workbook_metadata() -> None:
+    source = """
+def score(normalized, metrics, source_names):
+    return characterize_series(
+        normalized.monthly,
+        metrics,
+        source_names=source_names,
+    )
+"""
+    assert smoke_contract_guard_violations(source) == [
+        "characterize_series must pass workbook_monthly_metadata for currency gating"
+    ]
+
+
+def test_v1_smoke_contract_guard_accepts_characterize_series_with_workbook_metadata() -> None:
+    source = """
+def score(normalized, metrics, source_names, performance_workbook_monthly_metadata):
+    return characterize_series(
+        normalized.monthly,
+        metrics,
+        source_names=source_names,
+        workbook_monthly_metadata=performance_workbook_monthly_metadata,
+    )
+"""
+    assert smoke_contract_guard_violations(source) == []
+
+
 def test_v1_smoke_contract_guard_rejects_orphan_queue_state_module() -> None:
     source = """
 from inv_man_intake.queue.state_machine import create_queue_item
@@ -855,6 +882,12 @@ def smoke_contract_guard_violations(source: str) -> list[str]:
             missing = _missing_persistence_args(call_name, node)
             if missing:
                 violations.append(f"{call_name} must pass core_repository and document_store")
+        if isinstance(node, ast.Call) and _call_name(node.func) == "characterize_series":
+            keyword_args = {keyword.arg for keyword in node.keywords if keyword.arg is not None}
+            if "workbook_monthly_metadata" not in keyword_args:
+                violations.append(
+                    "characterize_series must pass workbook_monthly_metadata for currency gating"
+                )
 
     # Keep stable order while suppressing duplicate hits from multi-import variants.
     return list(dict.fromkeys(violations))
