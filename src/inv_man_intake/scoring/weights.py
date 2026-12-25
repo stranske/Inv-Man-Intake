@@ -46,7 +46,22 @@ ASSET_CLASS_ALIASES: Mapping[str, str] = MappingProxyType(
         "event_driven": "activist",
     }
 )
-DEFAULT_CONFIG_DIR = Path(__file__).resolve().parents[3] / "config" / "scoring_weights"
+
+
+def _resolve_default_config_dir(module_path: Path | None = None) -> Path:
+    """Resolve the default scoring-weights directory across checkout and bundled layouts."""
+
+    resolved = (module_path or Path(__file__)).resolve()
+    parents = resolved.parents
+    for parent in parents:
+        candidate = parent / "config" / "scoring_weights"
+        if candidate.is_dir():
+            return candidate
+    fallback_root = parents[3] if len(parents) > 3 else parents[-1]
+    return fallback_root / "config" / "scoring_weights"
+
+
+DEFAULT_CONFIG_DIR = _resolve_default_config_dir()
 
 
 def unknown_asset_class_message(asset_class: object) -> str:
