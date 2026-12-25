@@ -896,21 +896,16 @@ def _run_pipeline_stages(
                     )
                 )
             ):
-                queue_items = tuple(
-                    sorted(
-                        (
-                            *queue_items,
-                            create_queue_item(
-                                item_id=queue_replay_key(
-                                    record.package_id, _EVIDENCE_BACKED_SCORING_BLOCKED_REASON
-                                ),
-                                package_id=record.package_id,
-                                escalation_reason=_EVIDENCE_BACKED_SCORING_BLOCKED_REASON,
-                                details={"blocking_field_keys": list(blocking_field_keys)},
-                            ),
+                queue_items = _append_queue_item(
+                    queue_items,
+                    create_queue_item(
+                        item_id=queue_replay_key(
+                            record.package_id, _EVIDENCE_BACKED_SCORING_BLOCKED_REASON
                         ),
-                        key=lambda item: (item.escalation_reason, item.document_id or ""),
-                    )
+                        package_id=record.package_id,
+                        escalation_reason=_EVIDENCE_BACKED_SCORING_BLOCKED_REASON,
+                        details={"blocking_field_keys": list(blocking_field_keys)},
+                    ),
                 )
                 queue_assignment = queue_items[0] if queue_items else None
             if derived is not None and characterization is not None:
@@ -930,25 +925,20 @@ def _run_pipeline_stages(
                     )
                     assert series_evidence_hash is not None
                     # Package-scoped item added alongside the document-scoped ones.
-                    queue_items = tuple(
-                        sorted(
-                            (
-                                *queue_items,
-                                create_queue_item(
-                                    item_id=queue_replay_key(
-                                        record.package_id, _OPERATOR_CONFIRMATION_REASON
-                                    ),
-                                    package_id=record.package_id,
-                                    escalation_reason=_OPERATOR_CONFIRMATION_REASON,
-                                    details=_operator_confirmation_queue_details(
-                                        characterization=characterization,
-                                        evidence_hash=series_evidence_hash,
-                                        workbook_document=workbook_document,
-                                    ),
-                                ),
+                    queue_items = _append_queue_item(
+                        queue_items,
+                        create_queue_item(
+                            item_id=queue_replay_key(
+                                record.package_id, _OPERATOR_CONFIRMATION_REASON
                             ),
-                            key=lambda item: (item.escalation_reason, item.document_id or ""),
-                        )
+                            package_id=record.package_id,
+                            escalation_reason=_OPERATOR_CONFIRMATION_REASON,
+                            details=_operator_confirmation_queue_details(
+                                characterization=characterization,
+                                evidence_hash=series_evidence_hash,
+                                workbook_document=workbook_document,
+                            ),
+                        ),
                     )
                     queue_assignment = queue_items[0] if queue_items else None
                 if production_submission is not None:
@@ -968,6 +958,22 @@ def _run_pipeline_stages(
                     formatted_explainability = format_explainability_payload(
                         production_explainability
                     )
+            elif characterization is not None and characterization.requires_operator_confirmation:
+                assert series_evidence_hash is not None
+                queue_items = _append_queue_item(
+                    queue_items,
+                    create_queue_item(
+                        item_id=queue_replay_key(record.package_id, _OPERATOR_CONFIRMATION_REASON),
+                        package_id=record.package_id,
+                        escalation_reason=_OPERATOR_CONFIRMATION_REASON,
+                        details=_operator_confirmation_queue_details(
+                            characterization=characterization,
+                            evidence_hash=series_evidence_hash,
+                            workbook_document=workbook_document,
+                        ),
+                    ),
+                )
+                queue_assignment = queue_items[0] if queue_items else None
             if (
                 score is None
                 and normalized is not None
@@ -1128,6 +1134,18 @@ def _series_evidence_hash(
         payload["workbook_currencies"] = list(workbook_currencies)
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _append_queue_item(
+    queue_items: tuple[ValidationQueueItem, ...],
+    item: ValidationQueueItem,
+) -> tuple[ValidationQueueItem, ...]:
+    return tuple(
+        sorted(
+            (*queue_items, item),
+            key=lambda entry: (entry.escalation_reason, entry.document_id or ""),
+        )
+    )
 
 
 def _operator_confirmation_queue_details(
@@ -2562,8 +2580,8 @@ def _evidence_backed_scoring_blocking_field_keys(
         blockers.append("performance.net_return_1y")
     if _parse_percent(fields["terms.management_fee"].value) is None:
         blockers.append("terms.management_fee")
-    aum = _parse_aum(fields["operations.aum"].value)
-    if aum is None or aum <= 0:
+    parsed_aum = _parse_aum_with_currency(fields["operations.aum"].value)
+    if parsed_aum is None or parsed_aum[0] <= 0 or parsed_aum[1] != "USD":
         blockers.append("operations.aum")
     return tuple(blockers)
 
