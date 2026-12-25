@@ -114,6 +114,31 @@ def test_workbook_eur_metadata_tags_currency_noted() -> None:
     assert characterization.requires_operator_confirmation is True
 
 
+def test_workbook_currency_noted_gates_scoring_until_confirmed() -> None:
+    """Non-USD workbook currency follows the same operator-confirmation gate as other tags (#1197)."""
+    series = _monthly_series(
+        (
+            (date(2025, 1, 31), 0.02),
+            (date(2025, 2, 28), 0.03),
+        )
+    )
+    metrics = compute_metrics(PerformancePayload(monthly=series))
+    metadata = {
+        "2025-01-31": {"currency": "EUR", "sheet": "Returns", "row": 2},
+        "2025-02-28": {"currency": "EUR", "sheet": "Returns", "row": 3},
+    }
+    characterization = characterize_series(series, metrics, workbook_monthly_metadata=metadata)
+
+    assert characterization.tag == "currency_noted"
+    with pytest.raises(PermissionError, match="requires operator confirmation"):
+        gate_scoring_submission(_score_submission(), characterization=characterization)
+
+    confirmed = require_operator_confirmation(characterization)
+    assert gate_scoring_submission(_score_submission(), characterization=confirmed) == (
+        _score_submission()
+    )
+
+
 def test_workbook_usd_metadata_stays_standard() -> None:
     series = _monthly_series(((date(2025, 1, 31), 0.02),))
     metrics = compute_metrics(PerformancePayload(monthly=series))
