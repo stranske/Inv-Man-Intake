@@ -2222,6 +2222,10 @@ def test_ingest_missing_months_lists_dates_in_queue_and_warning_after_confirm(
     )
     confirmed_run = json.loads((second_out / "run.json").read_text(encoding="utf-8"))
     assert isinstance(confirmed_run["final_score"], float)
+    explainability_artifact = json.loads(
+        (second_out / "explainability.json").read_text(encoding="utf-8")
+    )
+    assert explainability_artifact == confirmed_run["explainability"]
     assert confirmed_run["explainability"].get("confirmed_missing_months") == list(expected_missing)
     expected_warning = "performance:confirmed_missing_months:" + ",".join(expected_missing)
     assert any(w["code"] == expected_warning for w in confirmed_run["warnings"])
