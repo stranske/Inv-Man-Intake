@@ -26,6 +26,10 @@ def assert_readme_headless_ingest_docs(text: str) -> None:
         "and Key Commands"
     )
     assert re.search(
+        rf"\]\({re.escape(INTAKE_CONTRACT)}\)",
+        text,
+    ), f"README must include a markdown link to {INTAKE_CONTRACT}"
+    assert re.search(
         rf"\]\({re.escape(FIXTURE_CATALOG)}\)",
         text,
     ), f"README must include a markdown link to {FIXTURE_CATALOG}"
@@ -42,6 +46,11 @@ def test_readme_links_headless_ingest_deliberate_break_strips_runbook_links() ->
     repo_root = Path(__file__).resolve().parents[2]
     text = (repo_root / README_PATH).read_text(encoding="utf-8")
     stripped = re.sub(rf"\]\({re.escape(HEADLESS_RUNBOOK)}\)", "](docs/runbooks/removed.md)", text)
+    stripped = re.sub(
+        rf"\]\({re.escape(INTAKE_CONTRACT)}\)",
+        "](docs/contracts/removed_contract.md)",
+        stripped,
+    )
     stripped = stripped.replace(INTAKE_CONTRACT, "docs/contracts/removed_contract.md")
     with pytest.raises(AssertionError, match=HEADLESS_RUNBOOK):
         assert_readme_headless_ingest_docs(stripped)
