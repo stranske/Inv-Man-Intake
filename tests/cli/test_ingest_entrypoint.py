@@ -2074,6 +2074,7 @@ def _write_operator_confirmation(
 
 
 def test_ingest_eur_workbook_requires_currency_confirmation(tmp_path: Path) -> None:
+    """EUR-only and mixed USD/EUR workbooks gate scoring via ``currency_noted`` (#1197)."""
     from inv_man_intake.workflow_validation import load_validation_queue, queue_replay_key
 
     eur_rows = [
@@ -2174,7 +2175,12 @@ def test_ingest_eur_aum_blocks_scoring_with_currency_warning(tmp_path: Path) -> 
 def test_ingest_eur_workbook_deliberate_break_without_workbook_currency_metadata_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Deliberate-break guard (#1197): EUR ingest must pass workbook currency into characterization."""
+    """Deliberate-break guard (#1197): EUR ingest must pass workbook currency into characterization.
+
+    Omitting ``workbook_monthly_metadata`` in ``v1_smoke``'s ``characterize_series`` call also
+    fails ``test_ingest_eur_workbook_requires_currency_confirmation`` (EUR workbooks score instead
+    of queueing ``currency_noted``).
+    """
 
     real_characterize = v1_smoke.characterize_series
 
