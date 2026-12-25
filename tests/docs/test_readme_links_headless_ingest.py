@@ -38,6 +38,13 @@ def assert_readme_headless_ingest_docs(text: str) -> None:
 def test_readme_links_headless_ingest_runbook() -> None:
     repo_root = Path(__file__).resolve().parents[2]
     text = (repo_root / README_PATH).read_text(encoding="utf-8")
+    assert re.search(
+        rf"\]\({re.escape(HEADLESS_RUNBOOK)}\)",
+        text,
+    ), f"README must contain a markdown link to {HEADLESS_RUNBOOK}"
+    assert (
+        INTAKE_CONTRACT in text
+    ), f"README must mention bundle intake contract path {INTAKE_CONTRACT}"
     assert_readme_headless_ingest_docs(text)
 
 
