@@ -654,6 +654,38 @@ def test_v1_smoke_contract_guard_catches_removed_workbook_metadata_wiring() -> N
     ]
 
 
+def test_v1_smoke_contract_guard_rejects_non_usd_aum_without_conversion_gate() -> None:
+    source = """
+def _evidence_backed_score_components(extraction, metrics, workbook_ref, score_warnings=None):
+    parsed_aum = _parse_aum_with_currency(fields["operations.aum"].value)
+    aum, aum_currency = parsed_aum
+    return aum
+"""
+    assert smoke_contract_guard_violations(source) == [
+        "evidence-backed scoring must gate non-USD AUM before operational_quality"
+    ]
+
+
+def test_v1_smoke_contract_guard_catches_removed_non_usd_aum_gate() -> None:
+    """Deliberate-break guard (#1197): scoring EUR nominal AUM as USD must fail the contract audit."""
+
+    source = SMOKE_PATH.read_text(encoding="utf-8")
+    assert smoke_contract_guard_violations(source) == []
+    broken = re.sub(
+        r"if aum_currency != \"USD\":\n"
+        r"\s+if score_warnings is not None:\n"
+        r"\s+score_warnings\.append\(SCORING_CURRENCY_NOT_CONVERTED_WARNING\)\n"
+        r"\s+return None\n",
+        "",
+        source,
+        count=1,
+    )
+    assert broken != source
+    assert smoke_contract_guard_violations(broken) == [
+        "evidence-backed scoring must gate non-USD AUM before operational_quality"
+    ]
+
+
 def test_v1_smoke_contract_guard_rejects_orphan_queue_state_module() -> None:
     source = """
 from inv_man_intake.queue.state_machine import create_queue_item
@@ -908,6 +940,17 @@ def smoke_contract_guard_violations(source: str) -> list[str]:
                 violations.append(
                     "characterize_series must pass workbook_monthly_metadata for currency gating"
                 )
+
+    if "_parse_aum_with_currency" in source and not re.search(
+        r'if aum_currency != "USD":\s+'
+        r"if score_warnings is not None:\s+"
+        r"score_warnings\.append\(SCORING_CURRENCY_NOT_CONVERTED_WARNING\)\s+"
+        r"return None",
+        source,
+    ):
+        violations.append(
+            "evidence-backed scoring must gate non-USD AUM before operational_quality"
+        )
 
     # Keep stable order while suppressing duplicate hits from multi-import variants.
     return list(dict.fromkeys(violations))

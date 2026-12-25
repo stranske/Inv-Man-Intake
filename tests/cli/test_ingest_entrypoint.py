@@ -2172,6 +2172,24 @@ def test_ingest_eur_aum_blocks_scoring_with_currency_warning(tmp_path: Path) -> 
     assert any(w["code"] == "scoring:currency_not_converted" for w in run["warnings"])
 
 
+def test_ingest_eur_aum_deliberate_break_without_currency_gate_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deliberate-break guard (#1197): EUR AUM must not be scored as USD-comparable nominal."""
+
+    real_parse = v1_smoke._parse_aum_with_currency
+
+    def parse_as_usd(value: str) -> tuple[float, str] | None:
+        parsed = real_parse(value)
+        if parsed is None:
+            return None
+        return parsed[0], "USD"
+
+    monkeypatch.setattr(v1_smoke, "_parse_aum_with_currency", parse_as_usd)
+    with pytest.raises(AssertionError, match=r" is None|currency_not_converted"):
+        test_ingest_eur_aum_blocks_scoring_with_currency_warning(tmp_path)
+
+
 def test_ingest_eur_workbook_passes_workbook_currency_metadata_to_characterization(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
