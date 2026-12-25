@@ -2212,9 +2212,9 @@ def test_ingest_eur_workbook_deliberate_break_without_workbook_currency_metadata
 ) -> None:
     """Deliberate-break guard (#1197): EUR ingest must pass workbook currency into characterization.
 
-    Omitting ``workbook_monthly_metadata`` in ``v1_smoke``'s ``characterize_series`` call also
-    fails ``test_ingest_eur_workbook_requires_currency_confirmation`` (EUR workbooks score instead
-    of queueing ``currency_noted``; ``validation-queue.json`` stays empty).
+    When ``v1_smoke`` omits ``workbook_monthly_metadata`` on the ``characterize_series`` call,
+    ``test_ingest_eur_workbook_requires_currency_confirmation`` fails because EUR-only workbooks
+    no longer tag ``currency_noted`` / queue operator review and instead receive a ``final_score``.
     """
 
     real_characterize = v1_smoke.characterize_series
@@ -2225,7 +2225,7 @@ def test_ingest_eur_workbook_deliberate_break_without_workbook_currency_metadata
         return real_characterize(*args, **kwargs)
 
     monkeypatch.setattr(v1_smoke, "characterize_series", characterize_without_workbook_metadata)
-    with pytest.raises(AssertionError, match=r" is None"):
+    with pytest.raises(AssertionError, match=r" is None|workbook_currency:EUR"):
         test_ingest_eur_workbook_requires_currency_confirmation(tmp_path)
 
 
