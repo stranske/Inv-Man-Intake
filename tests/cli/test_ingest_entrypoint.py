@@ -2266,6 +2266,142 @@ def test_ingest_non_usd_aum_enqueues_operator_review_items(
         assert list(by_reason) == ["evidence_backed_scoring_blocked"]
 
 
+def test_ingest_eur_workbook_and_non_usd_aum_confirmation_retains_aum_blocker(
+    tmp_path: Path,
+) -> None:
+    """Confirming a EUR workbook clears its item while non-USD AUM keeps scoring blocked (#1212)."""
+    from inv_man_intake.workflow_validation import load_validation_queue
+
+    eur_rows = [(as_of, value, "net", "EUR") for as_of, value in _SCORE_ROWS]
+    bundle = _write_score_bundle(
+        tmp_path,
+        name="bundle-eur-confirm-non-usd-aum",
+        rows=eur_rows,
+        pdf_replacements=((b"$1.2bn", b"\x801.2bn"),),
+        include_return_basis=True,
+        include_currency=True,
+    )
+    first_out = tmp_path / "out-first"
+    first_run = _run_score(bundle, first_out)
+    assert first_run["final_score"] is None
+    first_queue = {
+        item.escalation_reason: item
+        for item in load_validation_queue(first_out / "validation-queue.json")
+    }
+    assert set(first_queue) == {
+        "evidence_backed_scoring_blocked",
+        "operator_confirmation_required",
+    }
+    confirm_item = first_queue["operator_confirmation_required"]
+    assert confirm_item.details is not None
+    evidence_hash = str(confirm_item.details["evidence_hash"])
+
+    valid_confirmation = _write_operator_confirmation(
+        tmp_path / "confirm-valid.json",
+        package_id=confirm_item.package_id,
+        evidence_hash=evidence_hash,
+    )
+    confirmed_out = tmp_path / "out-confirmed"
+    assert (
+        main(
+            [
+                str(bundle),
+                "--out",
+                str(confirmed_out),
+                "--operator-confirmation",
+                str(valid_confirmation),
+            ]
+        )
+        == 0
+    )
+    confirmed_run = json.loads((confirmed_out / "run.json").read_text(encoding="utf-8"))
+    assert confirmed_run["final_score"] is None
+    assert any(w["code"] == "scoring:currency_not_converted" for w in confirmed_run["warnings"])
+    confirmed_queue = load_validation_queue(confirmed_out / "validation-queue.json")
+    assert [item.escalation_reason for item in confirmed_queue] == [
+        "evidence_backed_scoring_blocked"
+    ]
+    assert confirmed_queue[0].details == {"blocking_field_keys": ["operations.aum"]}
+
+    stale_confirmation = _write_operator_confirmation(
+        tmp_path / "confirm-stale.json",
+        package_id=confirm_item.package_id,
+        evidence_hash="sha256:" + "0" * 64,
+    )
+    stale_out = tmp_path / "out-stale"
+    assert (
+        main(
+            [
+                str(bundle),
+                "--out",
+                str(stale_out),
+                "--operator-confirmation",
+                str(stale_confirmation),
+            ]
+        )
+        == 0
+    )
+    stale_run = json.loads((stale_out / "run.json").read_text(encoding="utf-8"))
+    assert stale_run["final_score"] is None
+    assert any(
+        w["code"] == "operator_confirmation:rejected:evidence_hash_mismatch"
+        for w in stale_run["warnings"]
+    )
+    stale_reasons = {
+        item.escalation_reason
+        for item in load_validation_queue(stale_out / "validation-queue.json")
+    }
+    assert stale_reasons == {
+        "evidence_backed_scoring_blocked",
+        "operator_confirmation_required",
+    }
+
+
+def test_ingest_non_usd_aum_deliberate_break_without_queue_handling_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deliberate-break guard (#1212): removing either queue fix fails acceptance."""
+
+    def pre_fix_blocking_field_keys(*, extraction: object, metrics: object) -> tuple[str, ...]:
+        del extraction, metrics
+        return ()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            v1_smoke,
+            "_evidence_backed_scoring_blocking_field_keys",
+            pre_fix_blocking_field_keys,
+        )
+        with pytest.raises(AssertionError, match="validation-queue.json must not be empty"):
+            test_ingest_non_usd_aum_enqueues_operator_review_items(
+                tmp_path / "aum-only",
+                expected_aum="EUR 1.2bn",
+                aum_pdf_bytes=b"EUR 1.2bn",
+                eur_workbook=False,
+            )
+        with pytest.raises(AssertionError, match="evidence_backed_scoring_blocked"):
+            test_ingest_non_usd_aum_enqueues_operator_review_items(
+                tmp_path / "eur-workbook-and-aum",
+                expected_aum="€1.2bn",
+                aum_pdf_bytes=b"\x801.2bn",
+                eur_workbook=True,
+            )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            v1_smoke,
+            "_append_operator_confirmation_item",
+            lambda queue_items, **_: queue_items,
+        )
+        with pytest.raises(AssertionError, match="operator_confirmation_required"):
+            test_ingest_non_usd_aum_enqueues_operator_review_items(
+                tmp_path / "missing-operator-confirm",
+                expected_aum="EUR 1.2bn",
+                aum_pdf_bytes=b"EUR 1.2bn",
+                eur_workbook=True,
+            )
+
+
 def test_ingest_eur_aum_deliberate_break_without_currency_gate_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

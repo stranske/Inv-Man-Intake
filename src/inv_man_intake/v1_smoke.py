@@ -925,20 +925,12 @@ def _run_pipeline_stages(
                     )
                     assert series_evidence_hash is not None
                     # Package-scoped item added alongside the document-scoped ones.
-                    queue_items = _append_queue_item(
+                    queue_items = _append_operator_confirmation_item(
                         queue_items,
-                        create_queue_item(
-                            item_id=queue_replay_key(
-                                record.package_id, _OPERATOR_CONFIRMATION_REASON
-                            ),
-                            package_id=record.package_id,
-                            escalation_reason=_OPERATOR_CONFIRMATION_REASON,
-                            details=_operator_confirmation_queue_details(
-                                characterization=characterization,
-                                evidence_hash=series_evidence_hash,
-                                workbook_document=workbook_document,
-                            ),
-                        ),
+                        package_id=record.package_id,
+                        characterization=characterization,
+                        evidence_hash=series_evidence_hash,
+                        workbook_document=workbook_document,
                     )
                     queue_assignment = queue_items[0] if queue_items else None
                 if production_submission is not None:
@@ -960,18 +952,12 @@ def _run_pipeline_stages(
                     )
             elif characterization is not None and characterization.requires_operator_confirmation:
                 assert series_evidence_hash is not None
-                queue_items = _append_queue_item(
+                queue_items = _append_operator_confirmation_item(
                     queue_items,
-                    create_queue_item(
-                        item_id=queue_replay_key(record.package_id, _OPERATOR_CONFIRMATION_REASON),
-                        package_id=record.package_id,
-                        escalation_reason=_OPERATOR_CONFIRMATION_REASON,
-                        details=_operator_confirmation_queue_details(
-                            characterization=characterization,
-                            evidence_hash=series_evidence_hash,
-                            workbook_document=workbook_document,
-                        ),
-                    ),
+                    package_id=record.package_id,
+                    characterization=characterization,
+                    evidence_hash=series_evidence_hash,
+                    workbook_document=workbook_document,
                 )
                 queue_assignment = queue_items[0] if queue_items else None
             if (
@@ -1145,6 +1131,29 @@ def _append_queue_item(
             (*queue_items, item),
             key=lambda entry: (entry.escalation_reason, entry.document_id or ""),
         )
+    )
+
+
+def _append_operator_confirmation_item(
+    queue_items: tuple[ValidationQueueItem, ...],
+    *,
+    package_id: str,
+    characterization: SeriesCharacterization,
+    evidence_hash: str,
+    workbook_document: Document | None,
+) -> tuple[ValidationQueueItem, ...]:
+    return _append_queue_item(
+        queue_items,
+        create_queue_item(
+            item_id=queue_replay_key(package_id, _OPERATOR_CONFIRMATION_REASON),
+            package_id=package_id,
+            escalation_reason=_OPERATOR_CONFIRMATION_REASON,
+            details=_operator_confirmation_queue_details(
+                characterization=characterization,
+                evidence_hash=evidence_hash,
+                workbook_document=workbook_document,
+            ),
+        ),
     )
 
 
