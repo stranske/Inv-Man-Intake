@@ -353,6 +353,35 @@ def test_ensure_core_schema_in_caller_transaction_serialized_write_does_not_comm
             assert observer.execute("SELECT firm_id FROM firms").fetchall() == []
 
 
+def test_ensure_core_schema_rejected_across_nested_serialized_writes_without_commit(
+    tmp_path,
+) -> None:
+    db_path = tmp_path / "nested_serialized.sqlite3"
+    with closing(sqlite3.connect(db_path)) as conn:
+        repo = CoreRepository(conn)
+        repo.ensure_core_schema()
+
+        def _outer() -> None:
+            repo.create_firm(_firm("firm_outer"))
+            with pytest.raises(RuntimeError, match="must be called before run_write_serialized"):
+                repo.run_write_serialized(repo.ensure_core_schema)
+
+            # Even when the inner error is caught, the pending write is still uncommitted
+            # and deferred-commit protection remains active for the outer serialized section.
+            with closing(sqlite3.connect(db_path)) as observer:
+                assert CoreRepository(observer).get_firm("firm_outer") is None
+
+            repo.ensure_core_schema()
+
+        with pytest.raises(RuntimeError, match="must be called before run_write_serialized"):
+            repo.run_write_serialized(_outer)
+
+        assert conn.in_transaction is False
+        assert repo.get_firm("firm_outer") is None
+        with closing(sqlite3.connect(db_path)) as observer:
+            assert CoreRepository(observer).get_firm("firm_outer") is None
+
+
 def test_run_write_serialized_lock_failure_restores_commit_mode(tmp_path) -> None:
     db_path = tmp_path / "core.sqlite3"
     holder = sqlite3.connect(db_path)
