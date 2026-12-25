@@ -770,6 +770,7 @@ def _run_pipeline_stages(
             series_evidence_hash = _series_evidence_hash(
                 normalized.monthly,
                 source_names=source_names,
+                workbook_monthly_metadata=performance_workbook_monthly_metadata,
             )
             confirmation_check: _OperatorConfirmationCheck | None = None
             if operator_confirmation_path is not None:
@@ -1006,7 +1007,9 @@ def _run_pipeline_stages(
         review_queue_outcome=(
             getattr(queue_assignment, "owner_role", "none")
             if smoke_mode
-            else "pending_triage" if queue_items else "none"
+            else "pending_triage"
+            if queue_items
+            else "none"
         ),
         artifact_refs=(
             f"artifact:packages/{record.package_id}/metadata.json",
@@ -1085,13 +1088,33 @@ def _run_pipeline_stages(
     )
 
 
+def _workbook_point_currencies_for_hash(
+    series: PerformanceSeries,
+    workbook_monthly_metadata: dict[str, dict[str, Any]] | None,
+) -> tuple[str, ...]:
+    """Uppercased workbook currencies aligned to ``series.points`` for evidence hashing."""
+
+    if not workbook_monthly_metadata:
+        return ()
+    currencies: list[str] = []
+    for point in series.points:
+        row_meta = workbook_monthly_metadata.get(point.as_of.isoformat(), {})
+        raw = row_meta.get("currency")
+        if raw is not None and str(raw).strip():
+            currencies.append(str(raw).strip().upper())
+        else:
+            currencies.append("")
+    return tuple(currencies)
+
+
 def _series_evidence_hash(
     series: PerformanceSeries,
     *,
     source_names: Sequence[str],
+    workbook_monthly_metadata: dict[str, dict[str, Any]] | None = None,
 ) -> str:
     """Compute a deterministic SHA-256 hash over the normalized series and source names."""
-    payload = {
+    payload: dict[str, Any] = {
         "frequency": series.frequency,
         "points": [
             {
@@ -1102,6 +1125,9 @@ def _series_evidence_hash(
         ],
         "source_names": sorted(source_names),
     }
+    workbook_currencies = _workbook_point_currencies_for_hash(series, workbook_monthly_metadata)
+    if workbook_currencies:
+        payload["workbook_currencies"] = list(workbook_currencies)
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -2286,9 +2312,9 @@ def _ooxml_zip_kind(content: bytes) -> str:
     return "zip"
 
 
-def _fixture_performance_series() -> (
-    tuple[PerformancePayload, PerformanceSeries, PerformanceSeries]
-):
+def _fixture_performance_series() -> tuple[
+    PerformancePayload, PerformanceSeries, PerformanceSeries
+]:
     xlsx = PerformanceSeries(
         "monthly",
         (
@@ -2419,6 +2445,30 @@ _AUM_WITH_UNIT = re.compile(
     re.IGNORECASE,
 )
 _AUM_UNITLESS = re.compile(rf"\s*\$?\s*(?P<amount>{_AUM_AMOUNT})\s*\Z")
+_SUPPORTED_AUM_ISO_CURRENCIES = frozenset(
+    {
+        "USD",
+        "EUR",
+        "GBP",
+        "CHF",
+        "JPY",
+        "CAD",
+        "AUD",
+        "HKD",
+        "SGD",
+        "CNY",
+        "CNH",
+        "SEK",
+        "NOK",
+        "DKK",
+        "NZD",
+        "INR",
+        "KRW",
+        "BRL",
+        "MXN",
+        "ZAR",
+    }
+)
 _AUM_CURRENCY_PREFIX = re.compile(r"^(?P<currency>[A-Z]{3})\s+(?P<rest>.+)$", re.IGNORECASE)
 
 
@@ -2457,11 +2507,21 @@ def _parse_aum_with_currency(value: str) -> tuple[float, str] | None:
     if text.startswith("€"):
         currency = "EUR"
         text = text[1:].strip()
+    elif text.startswith("£"):
+        currency = "GBP"
+        text = text[1:].strip()
+    elif text.startswith("¥"):
+        currency = "JPY"
+        text = text[1:].strip()
+    elif text.startswith("$"):
+        text = text[1:].strip()
     else:
         prefix = _AUM_CURRENCY_PREFIX.match(text)
         if prefix is not None:
-            currency = prefix.group("currency").upper()
-            text = prefix.group("rest").strip()
+            code = prefix.group("currency").upper()
+            if code in _SUPPORTED_AUM_ISO_CURRENCIES:
+                currency = code
+                text = prefix.group("rest").strip()
     amount = _parse_aum(text)
     if amount is None:
         return None

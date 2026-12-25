@@ -736,9 +736,9 @@ def test_production_smoke_audit_classifies_boundaries_with_existing_tests() -> N
     classified: dict[str, set[str]] = {label: set() for label in _CLASSIFICATION_SUMMARY}
     for boundary_id, row in rows.items():
         evidence_class = row["evidence_class"].lower()
-        assert (
-            evidence_class in _EVIDENCE_CLASS_TO_SUMMARY
-        ), f"{boundary_id} has unknown evidence class {row['evidence_class']!r}"
+        assert evidence_class in _EVIDENCE_CLASS_TO_SUMMARY, (
+            f"{boundary_id} has unknown evidence class {row['evidence_class']!r}"
+        )
         summary_label = _EVIDENCE_CLASS_TO_SUMMARY[evidence_class]
         classified[summary_label].add(boundary_id)
 
@@ -813,9 +813,9 @@ def test_run_pipeline_disables_remote_tracing(
 
 
 def _assert_production_performance_source(run: dict) -> None:
-    assert (
-        run["performance"]["source"] == "submitted_workbook"
-    ), "production performance must use the submitted workbook"
+    assert run["performance"]["source"] == "submitted_workbook", (
+        "production performance must use the submitted workbook"
+    )
 
 
 def test_production_performance_source_deliberate_smoke_fixture_fails(
@@ -2245,6 +2245,83 @@ def test_ingest_eur_workbook_passes_workbook_currency_metadata_to_characterizati
         if isinstance(entry, dict)
     }
     assert currencies == {"EUR"}
+
+
+def test_ingest_eur_workbook_confirmation_rejected_after_currency_change(
+    tmp_path: Path,
+) -> None:
+    """Operator confirmation for EUR must not authorize a later JPY workbook (#1197)."""
+    from inv_man_intake.workflow_validation import load_validation_queue
+
+    eur_rows = [(as_of, value, "net", "EUR") for as_of, value in _SCORE_ROWS]
+    bundle = _write_score_bundle(
+        tmp_path,
+        name="bundle-eur-confirm-fx",
+        rows=eur_rows,
+        include_return_basis=True,
+        include_currency=True,
+    )
+    first_out = tmp_path / "out-eur-before"
+    _run_score(bundle, first_out)
+    first_item = load_validation_queue(first_out / "validation-queue.json")[0]
+    assert first_item.details is not None
+    assert first_item.details["tag"] == "currency_noted"
+    original_hash = str(first_item.details["evidence_hash"])
+
+    confirmation_path = _write_operator_confirmation(
+        tmp_path / "operator-confirmation-eur.json",
+        package_id=first_item.package_id,
+        evidence_hash=original_hash,
+    )
+    confirmed_out = tmp_path / "out-eur-confirmed"
+    assert (
+        main(
+            [
+                str(bundle),
+                "--out",
+                str(confirmed_out),
+                "--operator-confirmation",
+                str(confirmation_path),
+            ]
+        )
+        == 0
+    )
+    confirmed_run = json.loads((confirmed_out / "run.json").read_text(encoding="utf-8"))
+    assert isinstance(confirmed_run["final_score"], float)
+
+    jpy_rows = [(as_of, value, "net", "JPY") for as_of, value in _SCORE_ROWS]
+    _write_performance_workbook(
+        bundle.parent / "summit_arc_track_record.xlsx",
+        jpy_rows,
+        include_return_basis=True,
+        include_currency=True,
+    )
+
+    stale_out = tmp_path / "out-jpy-stale"
+    assert (
+        main(
+            [
+                str(bundle),
+                "--out",
+                str(stale_out),
+                "--operator-confirmation",
+                str(confirmation_path),
+            ]
+        )
+        == 0
+    )
+    stale_run = json.loads((stale_out / "run.json").read_text(encoding="utf-8"))
+    assert stale_run["final_score"] is None
+    assert stale_run["explainability"]["status"] == "unavailable"
+    assert stale_run["explainability"]["reason"] == "operator_confirmation_required"
+    assert any(
+        w["code"] == "operator_confirmation:rejected:evidence_hash_mismatch"
+        for w in stale_run["warnings"]
+    )
+    stale_items = load_validation_queue(stale_out / "validation-queue.json")
+    assert len(stale_items) == 1
+    assert stale_items[0].details is not None
+    assert stale_items[0].details["evidence_hash"] != original_hash
 
 
 def test_ingest_eur_workbook_deliberate_break_without_workbook_currency_metadata_fails(

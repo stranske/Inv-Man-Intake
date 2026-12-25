@@ -464,6 +464,32 @@ def test_evidence_backed_non_usd_aum_skips_scoring_and_records_warning() -> None
     assert warnings == [SCORING_CURRENCY_NOT_CONVERTED_WARNING]
 
 
+@pytest.mark.parametrize(
+    ("aum_value", "expect_scored"),
+    [
+        ("Net $1.2bn", True),
+        ("USD 1.2bn", True),
+        ("EUR 1.2bn", False),
+    ],
+)
+def test_evidence_backed_aum_currency_prefix_does_not_treat_qualifiers_as_fx(
+    aum_value: str, expect_scored: bool
+) -> None:
+    warnings: list[str] = []
+    derived = _evidence_backed_score_components(
+        extraction=_derived_extraction(**{"operations.aum": {"value": aum_value}}),
+        metrics=_derived_metrics(),
+        workbook_ref="track.xlsx@doc-1",
+        score_warnings=warnings,
+    )
+    if expect_scored:
+        assert derived is not None
+        assert SCORING_CURRENCY_NOT_CONVERTED_WARNING not in warnings
+    else:
+        assert derived is None
+        assert warnings == [SCORING_CURRENCY_NOT_CONVERTED_WARNING]
+
+
 def test_evidence_backed_scoring_blocking_field_keys_flags_invalid_asset_class() -> None:
     extraction = _derived_extraction(**{"strategy.asset_class": {"value": "banana extra prose"}})
     blockers = _evidence_backed_scoring_blocking_field_keys(
@@ -899,16 +925,16 @@ def test_v1_smoke_contract_audit_rows_trace_to_smoke_or_explicit_absence() -> No
         evidence = columns[4]
 
         if disposition in {"end-to-end", "fixture-stand-in"}:
-            assert (
-                "src/inv_man_intake/v1_smoke.py" in evidence
-            ), f"{row_token} must reference the v1 smoke call site"
-            assert (
-                "tests/test_v1_acceptance_smoke.py" in evidence
-            ), f"{row_token} must reference the v1 acceptance assertion"
+            assert "src/inv_man_intake/v1_smoke.py" in evidence, (
+                f"{row_token} must reference the v1 smoke call site"
+            )
+            assert "tests/test_v1_acceptance_smoke.py" in evidence, (
+                f"{row_token} must reference the v1 acceptance assertion"
+            )
         if disposition == "orphan-only":
-            assert (
-                "tests/v1/test_smoke_contract_coverage.py" in evidence
-            ), f"{row_token} must reference the guard assertion path"
+            assert "tests/v1/test_smoke_contract_coverage.py" in evidence, (
+                f"{row_token} must reference the guard assertion path"
+            )
         if disposition == "not-exercised":
             assert (
                 "no call site" in evidence.lower()
@@ -1048,9 +1074,7 @@ def test_compare_pdf_annual_return_escalates_non_comparable_shapes() -> None:
     # 12 points with a missing month gap inside the trailing 12-row window.
     gapped_points = tuple(
         PerformancePoint(as_of=date(2024, m, 28), value=0.006) for m in range(1, 13) if m != 6
-    ) + (
-        PerformancePoint(as_of=date(2025, 1, 31), value=0.006),
-    )
+    ) + (PerformancePoint(as_of=date(2025, 1, 31), value=0.006),)
     gapped_series = PerformanceSeries("monthly", gapped_points)
 
     gapped = _compare_pdf_annual_return(
