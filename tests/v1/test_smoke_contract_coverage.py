@@ -686,6 +686,32 @@ def test_v1_smoke_contract_guard_catches_removed_non_usd_aum_gate() -> None:
     ]
 
 
+def test_v1_smoke_contract_guard_catches_removed_workbook_currency_score_warning() -> None:
+    """Deliberate-break guard (#1197): workbook currency gating must surface currency warning."""
+
+    source = SMOKE_PATH.read_text(encoding="utf-8")
+    assert smoke_contract_guard_violations(source) == []
+    broken = re.sub(
+        r"\s+if \(\n"
+        r"\s+score is None\n"
+        r"\s+and normalized is not None\n"
+        r"\s+and workbook_currency_requires_operator_review\(\n"
+        r"\s+normalized\.monthly,\n"
+        r"\s+performance_workbook_monthly_metadata,\n"
+        r"\s+\)\n"
+        r"\s+and SCORING_CURRENCY_NOT_CONVERTED_WARNING not in score_warnings\n"
+        r"\s+\):\n"
+        r"\s+score_warnings\.append\(SCORING_CURRENCY_NOT_CONVERTED_WARNING\)\n",
+        "\n",
+        source,
+        count=1,
+    )
+    assert broken != source
+    assert smoke_contract_guard_violations(broken) == [
+        "v1 smoke must emit scoring:currency_not_converted when workbook currency blocks scoring"
+    ]
+
+
 def test_v1_smoke_contract_guard_rejects_orphan_queue_state_module() -> None:
     source = """
 from inv_man_intake.queue.state_machine import create_queue_item
@@ -950,6 +976,19 @@ def smoke_contract_guard_violations(source: str) -> list[str]:
     ):
         violations.append(
             "evidence-backed scoring must gate non-USD AUM before operational_quality"
+        )
+
+    if "workbook_currency_requires_operator_review" in source and not re.search(
+        r"score is None\s+"
+        r"and normalized is not None\s+"
+        r"and workbook_currency_requires_operator_review\("
+        r"[\s\S]{0,400}?"
+        r"SCORING_CURRENCY_NOT_CONVERTED_WARNING not in score_warnings[\s\S]{0,120}?"
+        r"score_warnings\.append\(SCORING_CURRENCY_NOT_CONVERTED_WARNING\)",
+        source,
+    ):
+        violations.append(
+            "v1 smoke must emit scoring:currency_not_converted when workbook currency blocks scoring"
         )
 
     # Keep stable order while suppressing duplicate hits from multi-import variants.
