@@ -2197,6 +2197,7 @@ def test_ingest_missing_months_lists_dates_in_queue_and_warning_after_confirm(
     assert len(confirmation_items) == 1
     item = confirmation_items[0]
     evidence = item.details["evidence"]
+    assert f"missing_months:{len(expected_missing)}" in evidence
     for month in expected_missing:
         assert f"missing_month:{month}" in evidence
 
@@ -2221,20 +2222,9 @@ def test_ingest_missing_months_lists_dates_in_queue_and_warning_after_confirm(
     )
     confirmed_run = json.loads((second_out / "run.json").read_text(encoding="utf-8"))
     assert isinstance(confirmed_run["final_score"], float)
-    confirmed_months = confirmed_run["explainability"].get("confirmed_missing_months")
-    warning_codes = [w["code"] for w in confirmed_run["warnings"]]
-    warning_with_months = next(
-        (
-            code
-            for code in warning_codes
-            if code.startswith("performance:confirmed_missing_months:")
-        ),
-        None,
-    )
-    assert confirmed_months == list(expected_missing) or (
-        warning_with_months is not None
-        and all(month in warning_with_months for month in expected_missing)
-    )
+    assert confirmed_run["explainability"].get("confirmed_missing_months") == list(expected_missing)
+    expected_warning = "performance:confirmed_missing_months:" + ",".join(expected_missing)
+    assert any(w["code"] == expected_warning for w in confirmed_run["warnings"])
 
 
 def test_ingest_operator_confirmation_keeps_document_scoped_queue_items(tmp_path: Path) -> None:
