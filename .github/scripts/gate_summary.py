@@ -51,6 +51,8 @@ PRIORITY: dict[str, int] = {
 
 STABLE_SYNC_BRANCHES = {"sync/workflows-candidate", "sync/workflows-delivery"}
 DELIVERY_RECORD_PATTERN = re.compile(r"<!--\s*sync-pr-delivery-record:v1\s+([\s\S]*?)\s*-->")
+_EVENT_PAYLOAD_READ_ERRORS = (OSError, json.JSONDecodeError)
+_SUMMARY_JOB_PATH_ERRORS = (IndexError, ValueError)
 
 
 def _delivery_seal_from_event(event_path: Path | None) -> tuple[bool, bool, str]:
@@ -59,7 +61,7 @@ def _delivery_seal_from_event(event_path: Path | None) -> tuple[bool, bool, str]
         return False, True, ""
     try:
         payload = json.loads(event_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except _EVENT_PAYLOAD_READ_ERRORS:
         return False, True, ""
     pull_request = payload.get("pull_request")
     if not isinstance(pull_request, Mapping):
@@ -171,7 +173,7 @@ def _load_summary_records(artifacts_root: Path) -> list[dict]:
     for path in sorted(base.rglob("**/summary.json")):
         try:
             job_name = path.relative_to(artifacts_root).parts[1]
-        except (IndexError, ValueError):
+        except _SUMMARY_JOB_PATH_ERRORS:
             job_name = "unknown"
 
         try:
@@ -429,6 +431,7 @@ def summarize(context: SummaryContext) -> SummaryResult:
     description = "All Gate checks succeeded."
 
     python_result = _normalize(context.python_result or "success")
+    optional_python_skipped = not context.python_required and python_result == "skipped"
     docker_result_norm = _normalize(context.docker_result or "skipped")
     test_quality_result = _normalize(context.test_quality_result or "skipped")
     cosmetic_failure = False
@@ -443,7 +446,7 @@ def summarize(context: SummaryContext) -> SummaryResult:
         description = f"Docs guard result: {docs_guard_result}."
     # Python CI skipped is OK when path classification says no Python-relevant
     # files changed.
-    elif not context.python_required and python_result == "skipped":
+    elif optional_python_skipped:
         lines.append("- Python CI skipped: no Python-code changes detected.")
     elif python_result in {"cancelled", "abandoned"}:
         state = "pending"
@@ -459,14 +462,20 @@ def summarize(context: SummaryContext) -> SummaryResult:
             description = f"Python CI result: {python_result}."
             cosmetic_failure, failure_checks = _detect_cosmetic_failure(records)
             format_failure = "format" in failure_checks
-    elif context.docker_changed and docker_result_norm == "cancelled":
-        state = "pending"
-        description = "Docker smoke cancelled; waiting for rerun."
-    elif context.docker_changed and docker_result_norm != "success":
-        state = "failure"
-        description = f"Docker smoke result: {docker_result_norm}."
     elif not context.docker_changed:
         lines.append("- Docker smoke skipped: no Docker-related changes detected.")
+
+    if (
+        state == "success"
+        and context.docker_changed
+        and (not optional_python_skipped or docker_result_norm in {"failure", "cancelled"})
+    ):
+        if docker_result_norm == "cancelled":
+            state = "pending"
+            description = "Docker smoke cancelled; waiting for rerun."
+        elif docker_result_norm != "success":
+            state = "failure"
+            description = f"Docker smoke result: {docker_result_norm}."
 
     if state == "success":
         if test_quality_result == "cancelled":
@@ -519,9 +528,12 @@ def build_context() -> SummaryContext:
         _resolve_path("GITHUB_EVENT_PATH")
     )
     if _normalize(os.environ.get("DELIVERY_SEAL_RESULT"), "success") == "failure":
+        # Keep the event's reason only when it is itself a failure; a valid body record
+        # reports "exact head sealed", which must not explain a failed seal job.
+        if not delivery_seal_required or delivery_seal_valid:
+            delivery_seal_reason = "generated delivery seal job failed"
         delivery_seal_required = True
         delivery_seal_valid = False
-        delivery_seal_reason = delivery_seal_reason or "generated delivery seal job failed"
 
     return SummaryContext(
         doc_only=doc_only,

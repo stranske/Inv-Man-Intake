@@ -18,7 +18,7 @@ RETRY_STATUS_CODES = {429, 500, 502, 503, 504}
 def request_json_once(
     method: str,
     path: str,
-    token: str,
+    token: str | None = None,
     payload: Mapping[str, Any] | None = None,
     *,
     opener: Any = None,
@@ -30,16 +30,18 @@ def request_json_once(
     """
     if not path.startswith("/") or path.startswith("//") or "://" in path:
         raise ValueError("GitHub request requires a relative API path")
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Content-Type": "application/json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(
         GITHUB_API + path,
         data=json.dumps(payload).encode() if payload is not None else None,
         method=method,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github+json",
-            "Content-Type": "application/json",
-            "X-GitHub-Api-Version": "2022-11-28",
-        },
+        headers=headers,
     )
     with (opener or urllib.request.urlopen)(request, timeout=DEFAULT_TIMEOUT) as response:
         return json.load(response)
@@ -58,7 +60,14 @@ class _RequestsModule(Protocol):
     def request(self, method: str, url: str, **kwargs: Any) -> _Response: ...
 
 
-requests = cast(_RequestsModule, importlib.import_module("requests"))
+# The single-attempt urllib path can run on an interpreter without Requests.
+requests: _RequestsModule | None
+try:
+    requests = cast(_RequestsModule, importlib.import_module("requests"))
+except ModuleNotFoundError as exc:
+    if exc.name != "requests":
+        raise
+    requests = None
 
 
 def _should_retry(status_code: int, detail: Any) -> bool:
@@ -85,7 +94,7 @@ def _sleep_with_backoff(backoff: float, attempt: int) -> None:
 def _request_json(
     method: str,
     url: str,
-    token: str,
+    token: str | None,
     payload: dict[str, Any] | None,
     *,
     max_attempts: int = DEFAULT_RETRY_ATTEMPTS,
@@ -107,31 +116,34 @@ def _request_json(
 def _request_response(
     method: str,
     url: str,
-    token: str,
+    token: str | None,
     payload: dict[str, Any] | None,
     *,
     accept: str = "application/vnd.github+json",
     max_attempts: int = DEFAULT_RETRY_ATTEMPTS,
     backoff: float = DEFAULT_RETRY_BACKOFF,
 ) -> _Response:
+    transport = requests
+    if transport is None:
+        transport = cast(_RequestsModule, importlib.import_module("requests"))
     attempts = max(1, max_attempts)
     for attempt in range(1, attempts + 1):
         try:
+            headers = {"Accept": accept}
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
             request_kwargs: dict[str, Any] = {
-                "headers": {
-                    "Authorization": f"Bearer {token}",
-                    "Accept": accept,
-                },
+                "headers": headers,
                 "timeout": DEFAULT_TIMEOUT,
             }
             if payload is not None:
                 request_kwargs["json"] = payload
-            response = requests.request(
+            response = transport.request(
                 method,
                 url,
                 **request_kwargs,
             )
-        except requests.RequestException as exc:
+        except transport.RequestException as exc:
             if attempt >= attempts:
                 raise RuntimeError("GitHub API request failed.") from exc
             _sleep_with_backoff(backoff, attempt)
@@ -197,7 +209,7 @@ def fetch_issue(
 def fetch_pull_request(
     repo: str,
     pull_number: int,
-    token: str,
+    token: str | None = None,
     *,
     retry_attempts: int | None = None,
     retry_backoff: float | None = None,
@@ -214,6 +226,74 @@ def fetch_pull_request(
     if not isinstance(data, dict):
         raise RuntimeError("GitHub API did not return a JSON object for the pull request.")
     return data
+
+
+def fetch_commit_check_runs(
+    owner: str,
+    repo: str,
+    ref: str,
+    token: str | None = None,
+    *,
+    per_page: int = 100,
+    retry_attempts: int | None = None,
+    retry_backoff: float | None = None,
+) -> dict[str, Any]:
+    """Fetch check runs for a commit ref through the shared retrying API client."""
+    url = f"{GITHUB_API}/repos/{owner}/{repo}/commits/{ref}/check-runs?per_page={per_page}"
+    data = _request_json(
+        "GET",
+        url,
+        token,
+        payload=None,
+        **_retry_kwargs(retry_attempts, retry_backoff),
+    )
+    if not isinstance(data, dict):
+        raise RuntimeError("GitHub API did not return a JSON object for commit check runs.")
+    return data
+
+
+def fetch_check_run_annotations(
+    owner: str,
+    repo: str,
+    check_run_id: int,
+    token: str | None = None,
+    *,
+    retry_attempts: int | None = None,
+    retry_backoff: float | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch annotations for a check run through the shared retrying API client."""
+    url = f"{GITHUB_API}/repos/{owner}/{repo}/check-runs/{check_run_id}/annotations"
+    data = _request_json(
+        "GET",
+        url,
+        token,
+        payload=None,
+        **_retry_kwargs(retry_attempts, retry_backoff),
+    )
+    if not isinstance(data, list):
+        raise RuntimeError("GitHub API did not return a JSON array for check run annotations.")
+    return data
+
+
+def fetch_actions_job_log(
+    owner: str,
+    repo: str,
+    job_id: int,
+    token: str | None = None,
+    *,
+    retry_attempts: int | None = None,
+    retry_backoff: float | None = None,
+) -> str:
+    """Fetch a GitHub Actions job log (follows the logs redirect to stored output)."""
+    url = f"{GITHUB_API}/repos/{owner}/{repo}/actions/jobs/{job_id}/logs"
+    response = _request_response(
+        "GET",
+        url,
+        token,
+        payload=None,
+        **_retry_kwargs(retry_attempts, retry_backoff),
+    )
+    return response.text
 
 
 def fetch_pull_request_diff(
@@ -268,10 +348,13 @@ def fetch_issue_comments(
     issue_number: int,
     token: str,
     *,
+    per_page: int = 100,
     retry_attempts: int | None = None,
     retry_backoff: float | None = None,
 ) -> list[dict[str, Any]]:
-    url = f"{GITHUB_API}/repos/{repo}/issues/{issue_number}/comments?per_page=100"
+    if per_page < 1 or per_page > 100:
+        raise ValueError("per_page must be between 1 and 100")
+    url = f"{GITHUB_API}/repos/{repo}/issues/{issue_number}/comments?per_page={per_page}"
     data = _request_json(
         "GET",
         url,
@@ -281,6 +364,28 @@ def fetch_issue_comments(
     )
     if not isinstance(data, list):
         raise RuntimeError("GitHub API did not return a JSON array for issue comments.")
+    return data
+
+
+def create_issue_comment(
+    repo: str,
+    issue_number: int,
+    token: str,
+    body: str,
+    *,
+    retry_attempts: int | None = None,
+    retry_backoff: float | None = None,
+) -> dict[str, Any]:
+    url = f"{GITHUB_API}/repos/{repo}/issues/{issue_number}/comments"
+    data = _request_json(
+        "POST",
+        url,
+        token,
+        payload={"body": body},
+        **_retry_kwargs(retry_attempts, retry_backoff),
+    )
+    if not isinstance(data, dict):
+        raise RuntimeError("GitHub API did not return a JSON object for the issue comment.")
     return data
 
 

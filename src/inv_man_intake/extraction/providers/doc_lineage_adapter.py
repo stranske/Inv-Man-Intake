@@ -14,7 +14,11 @@ from inv_man_intake.extraction.providers.base import (
     SourceLocation,
     validate_extracted_document_result,
 )
-from inv_man_intake.extraction.providers.primary import PrimaryRegexExtractionProvider
+from inv_man_intake.extraction.providers.primary import (
+    PrimaryRegexExtractionProvider,
+    cap_categorical_field_value,
+    management_fee_dedup_key,
+)
 
 _FIELD_LABELS = (
     "manager",
@@ -93,13 +97,14 @@ class DocLineageExtractionProvider:
             delimited = _FIELD_BOUNDARY.sub("\n", span.text)
             parsed = self._field_extractor.extract(source_doc_id, delimited.encode("utf-8"))
             for field in parsed.fields:
-                if field.key in seen_keys:
+                dedup_key = management_fee_dedup_key(field)
+                if dedup_key in seen_keys:
                     continue
-                seen_keys.add(field.key)
+                seen_keys.add(dedup_key)
                 fields.append(
                     ExtractedField(
                         key=field.key,
-                        value=field.value,
+                        value=cap_categorical_field_value(field.key, field.value),
                         confidence=field.confidence,
                         source_doc_id=source_doc_id,
                         source_page=span.page,

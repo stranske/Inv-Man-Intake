@@ -26,6 +26,7 @@ jobs:
       reason: ${{ steps.resolve.outputs.reason }}
     steps:
       - name: Checkout (for API wrappers)
+        if: github.event_name == 'workflow_dispatch'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: |
@@ -37,6 +38,7 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Setup API client
+        if: github.event_name == 'workflow_dispatch'
         uses: ./.github/actions/setup-api-client
         with:
           # named inputs, not the whole secrets context (see #3185)
@@ -60,20 +62,20 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
           script: |
-            const fs = require('fs');
-            const retryPath = './.github/scripts/github-api-with-retry.js';
-            const { createTokenAwareRetry } = fs.existsSync(retryPath)
-              ? require(retryPath)
-              : { createTokenAwareRetry: async () => ({ withRetry: (fn) => fn(github) }) };
-            const { withRetry } = await createTokenAwareRetry({ github, core });
-
             const eventName = context.eventName;
             let shouldRun = "false";
             let prNumber = "";
             let reason = "not_opted_in";
 
             if (eventName === "workflow_dispatch") {
-              const raw = `${core.getInput("pr_number") || ""}`.trim();
+              const fs = require('fs');
+              const retryPath = './.github/scripts/github-api-with-retry.js';
+              const { createTokenAwareRetry } = fs.existsSync(retryPath)
+                ? require(retryPath)
+                : { createTokenAwareRetry: async () => ({ withRetry: (fn) => fn(github) }) };
+              const { withRetry } = await createTokenAwareRetry({ github, core });
+
+              const raw = `${(context.payload.inputs || {}).pr_number || ""}`.trim();
               if (!/^\d+$/.test(raw)) {
                 reason = "invalid_pr_number";
               } else {
@@ -134,10 +136,12 @@ jobs:
 
       - id: workflow-integrity
         name: Check workflow matches base
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
 
-          base_ref="${{ github.base_ref }}"
+          base_ref="$BASE_REF"
           if [ -z "$base_ref" ]; then
             echo "workflow_unchanged=true" >>"$GITHUB_OUTPUT"
             exit 0
@@ -203,7 +207,7 @@ jobs:
       - name: Run Claude Code Review
         id: claude
         continue-on-error: true
-        uses: anthropics/claude-code-action@8cf3482550831fb35a4fc3fbf7ca139cf8028b4c # v1
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           allowed_bots: '*'

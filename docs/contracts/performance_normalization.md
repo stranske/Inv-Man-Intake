@@ -49,6 +49,16 @@ Each `canonical_months` row contains:
 - `annual_value` (`float | None`).
 - `missing_month` (`bool`).
 
+## Headless Run Output
+
+`run.json` includes `performance.quarterly` and `performance.annual` when the
+submitted XLSX contains those rows. Each key contains an array of observations
+with `as_of` (ISO quarter-end or year-end date), `value` (decimal return), and
+`source_file_name` (the registered workbook's file name). These arrays include
+submitted observations outside the canonical monthly range. Each absent
+frequency key is omitted. Monthly data is required and drives metrics and
+source conflict resolution.
+
 ## Missing-Month Semantics
 
 Gap detection is inclusive over the monthly range:

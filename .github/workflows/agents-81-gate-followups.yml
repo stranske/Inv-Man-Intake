@@ -1,12 +1,14 @@
 name: Agents Gate Followups
-run-name: ${{ github.event_name == 'workflow_dispatch' && format('keepalive-dispatch/v2 {0} pr={1}', (inputs.authority_challenge_claim != '' || inputs.authority_challenge_fingerprint != '') && 'authority-candidate' || 'ordinary', inputs.pr_number) || 'Agents Gate Followups' }}
+run-name: ${{ (github.event_name == 'workflow_run' && format('keepalive-gate/v1 run={0} attempt={1} pr={2}', github.event.workflow_run.id, github.event.workflow_run.run_attempt, github.event.workflow_run.pull_requests[0].number || 'unbound')) || github.event_name == 'workflow_dispatch' && format('keepalive-dispatch/v2 {0} pr={1}', (inputs.authority_challenge_claim != '' || inputs.authority_challenge_fingerprint != '') && 'authority-candidate' || 'ordinary', inputs.pr_number) || 'Agents Gate Followups' }}
 
 on:
+  # zizmor: ignore[dangerous-triggers] trusted default-branch checkout only; no PR head checkout in hub jobs and prompt-injection guard enforced
   workflow_run:
     workflows: ["Gate"]
     types: [completed]
   # Keep privileged PR wakeups on the base-defined workflow. The guarded jobs
   # never execute or check out the pull request head.
+  # zizmor: ignore[dangerous-triggers] trusted default-branch checkout only; never checks out PR head and prompt-injection guard enforced
   pull_request_target:
     types:
       - labeled
@@ -44,11 +46,7 @@ on:
         type: boolean
 
 permissions:
-  contents: write
-  pull-requests: write
-  issues: write
-  actions: write
-  models: read
+  contents: read
 
 concurrency:
   group: >-
@@ -75,6 +73,10 @@ jobs:
       }}
     runs-on: ubuntu-latest
     environment: agent-standard
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: read
     outputs:
       pr_number: ${{ steps.evaluate.outputs.pr_number }}
       pr_ref: ${{ steps.evaluate.outputs.pr_ref }}
@@ -219,7 +221,6 @@ jobs:
                       name.startswith("autofix")
                       or name.startswith("agent:")
                       or name in {
-                          "agents:auto-pilot",
                           "agents:keepalive",
                           "agents:paused",
                           "needs-human",
@@ -261,8 +262,39 @@ jobs:
             const payload = context.payload || {};
             let prNumber = 0;
             let pr = null;
+            let actor = context.actor;
+            let config;
 
-            if (context.eventName === 'pull_request_target' && payload.pull_request) {
+            if (context.eventName === 'workflow_dispatch') {
+              const blockDispatch = (reason) => {
+                core.setOutput('blocked', 'true');
+                core.setOutput('reason', reason);
+                core.setFailed(`Security gate blocked: ${reason}`);
+              };
+              const input = String(payload.inputs?.pr_number ?? '');
+              prNumber = Number(input);
+              if (!/^[1-9][0-9]*$/.test(input) || !Number.isSafeInteger(prNumber)) {
+                return blockDispatch('invalid-dispatch-pr-number');
+              }
+
+              try {
+                const { data } = await withRetry((client) => client.rest.pulls.get({
+                  ...context.repo,
+                  pull_number: prNumber,
+                }));
+                pr = data;
+              } catch (error) {
+                core.info(`Could not resolve dispatched PR #${prNumber} (HTTP ${error.status || 'unknown'}).`);
+                return blockDispatch('unresolved-dispatch-pr');
+              }
+              if (pr?.number !== prNumber || !pr.user?.login ||
+                  !pr.head?.repo?.full_name || !pr.base?.repo?.full_name) {
+                return blockDispatch('unresolved-dispatch-pr');
+              }
+              actor = pr.user.login;
+              // Keep the guard's trusted bots and require write access for other authors.
+              config = { allowedUsers: [context.repo.owner] };
+            } else if (context.eventName === 'pull_request_target' && payload.pull_request) {
               prNumber = payload.pull_request.number;
               pr = payload.pull_request;
             } else if (context.eventName === 'workflow_run' && payload.workflow_run) {
@@ -288,7 +320,8 @@ jobs:
               github,
               context,
               pr,
-              actor: context.actor,
+              actor,
+              config,
               promptContent: pr.body || '',
               core,
             });
@@ -454,6 +487,9 @@ jobs:
       needs.evaluate.outputs.action == 'conflict')
     runs-on: ubuntu-latest
     environment: agent-standard
+    permissions:
+      contents: write
+      pull-requests: write
     outputs:
       secrets_ok: ${{ steps.check.outputs.secrets_ok }}
       failure_summary: ${{ steps.check.outputs.failure_summary }}
@@ -593,7 +629,7 @@ jobs:
       - name: Mint KEEPALIVE_APP running token
         id: running_keepalive_app_token
         if: ${{ env.KEEPALIVE_APP_ID != '' && env.KEEPALIVE_APP_PRIVATE_KEY != '' }}
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         continue-on-error: true
         env:
           KEEPALIVE_APP_ID: ${{ secrets.KEEPALIVE_APP_ID || '' }}
@@ -614,7 +650,7 @@ jobs:
           steps.running_keepalive_app_token.outputs.token == '' &&
           env.WORKFLOWS_APP_ID != '' &&
           env.WORKFLOWS_APP_PRIVATE_KEY != ''
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         env:
           WORKFLOWS_APP_ID: ${{ secrets.WORKFLOWS_APP_ID || '' }}
           WORKFLOWS_APP_PRIVATE_KEY: ${{ secrets.WORKFLOWS_APP_PRIVATE_KEY || '' }}
@@ -808,6 +844,8 @@ jobs:
     needs: evaluate
     if: needs.evaluate.outputs.fingerprint_should_run == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - run: |
           echo "Test job ran!"
@@ -823,6 +861,11 @@ jobs:
     if: >-
       needs.evaluate.outputs.agent_type == 'codex' &&
       needs.evaluate.outputs.dispatch_should_run == 'true'
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+      models: read
     uses: stranske/Workflows/.github/workflows/reusable-codex-run.yml@main
     secrets:
       CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
@@ -861,6 +904,11 @@ jobs:
       (needs.evaluate.outputs.action == 'run' ||
        needs.evaluate.outputs.action == 'fix' ||
        needs.evaluate.outputs.action == 'conflict')
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+      models: read
     uses: stranske/Workflows/.github/workflows/reusable-claude-run.yml@main
     secrets: inherit
     with:
@@ -886,6 +934,12 @@ jobs:
       (needs.evaluate.outputs.action == 'run' ||
        needs.evaluate.outputs.action == 'fix' ||
        needs.evaluate.outputs.action == 'conflict')
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: write
+      models: read
     uses: stranske/Workflows/.github/workflows/reusable-cursor-run.yml@main
     secrets:
       CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
@@ -917,6 +971,11 @@ jobs:
       (needs.evaluate.outputs.action == 'run' ||
        needs.evaluate.outputs.action == 'fix' ||
        needs.evaluate.outputs.action == 'conflict')
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+      models: read
     uses: stranske/Workflows/.github/workflows/reusable-muse-run.yml@main
     secrets:
       META_API_KEY: ${{ secrets.META_API_KEY }}
@@ -948,6 +1007,11 @@ jobs:
       (needs.evaluate.outputs.action == 'run' ||
        needs.evaluate.outputs.action == 'fix' ||
        needs.evaluate.outputs.action == 'conflict')
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+      models: read
     uses: stranske/Workflows/.github/workflows/reusable-gemini-run.yml@main
     secrets:
       GEMINI_OAUTH_CREDS: ${{ secrets.GEMINI_OAUTH_CREDS }}
@@ -985,12 +1049,16 @@ jobs:
       needs.evaluate.outputs.pr_number != '0'
     runs-on: ubuntu-latest
     environment: agent-standard
+    permissions:
+      contents: read
+      pull-requests: write
+      actions: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
 
@@ -1191,7 +1259,7 @@ jobs:
       - name: Mint KEEPALIVE_APP summary token
         id: summary_keepalive_app_token
         if: ${{ env.KEEPALIVE_APP_ID != '' && env.KEEPALIVE_APP_PRIVATE_KEY != '' }}
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         continue-on-error: true
         env:
           KEEPALIVE_APP_ID: ${{ secrets.KEEPALIVE_APP_ID || '' }}
@@ -1212,7 +1280,7 @@ jobs:
           steps.summary_keepalive_app_token.outputs.token == '' &&
           env.WORKFLOWS_APP_ID != '' &&
           env.WORKFLOWS_APP_PRIVATE_KEY != ''
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         env:
           WORKFLOWS_APP_ID: ${{ secrets.WORKFLOWS_APP_ID || '' }}
           WORKFLOWS_APP_PRIVATE_KEY: ${{ secrets.WORKFLOWS_APP_PRIVATE_KEY || '' }}
@@ -1603,6 +1671,10 @@ jobs:
       }}
     runs-on: ubuntu-latest
     environment: agent-standard
+    permissions:
+      contents: read
+      pull-requests: write
+      actions: read
     outputs:
       should_run: ${{ steps.evaluate.outputs.should_run }}
       pr_number: ${{ steps.evaluate.outputs.pr_number }}
@@ -1821,34 +1893,42 @@ jobs:
                   .map((label) => (label?.name || '').toLowerCase())
                   .filter(Boolean)
               : [];
-            const nonRoutingAgentLabels = new Set([
-              'agent:rate-limited',
-              'agent:needs-attention',
-              'agent:retry',
-            ]);
+            // One owner per PR (docs/LABELS.md `agents:local-loop`): the local loop fixes
+            // CI on its own PRs, so hosted autofix stops before any label write or runner
+            // reservation.
+            const { isLocalLoopOwned } = require('./.github/scripts/agent_registry.js');
+            if (isLocalLoopOwned(labels)) {
+              return stop('agents:local-loop owns this pull request', 'local_loop');
+            }
+            const { CONTROL_AGENT_KEYS } = require('./.github/scripts/agent_registry.js');
+            const nonRoutingAgentLabels = new Set(CONTROL_AGENT_KEYS.map((key) => `agent:${key}`));
             const hasAgentLabel = labels.some(
               l => l.startsWith('agent:') && !nonRoutingAgentLabels.has(l)
             );
-            const routingLabelObjects = Array.isArray(prData.labels)
-              ? prData.labels.filter((label) => {
-                  const normalized = (label?.name || '').toLowerCase();
-                  if (!normalized.startsWith('agent:')) {
-                    return true;
-                  }
-                  return !nonRoutingAgentLabels.has(normalized);
-                })
-              : [];
 
-            // Resolve agent type from PR labels (for routing autofix to correct runner)
+            // Decide the autofix agent from registry capabilities.pr_autofix BEFORE the
+            // runner reservation (Check runner dispatch debounce). Keepalive reserves the
+            // same PR/head/agent key, so a slot held for an agent autofix cannot run (gemini,
+            // or an unknown label such as agent:vibe that used to fall back to codex) would
+            // refuse that PR's own keepalive round as a duplicate for 30 minutes.
+            let autofixAgent;
             try {
-              const { resolveAgentFromLabels } = require('./.github/scripts/agent_registry.js');
-              outputs.agent_type = resolveAgentFromLabels(routingLabelObjects, {
+              const { resolveAutofixAgent } = require('./.github/scripts/agent_registry.js');
+              autofixAgent = resolveAutofixAgent(prData.labels, {
                 registryPath: './.github/agents/registry.yml',
               });
             } catch (err) {
-              core.warning(`Failed to resolve agent type: ${err.message}; defaulting to codex`);
-              outputs.agent_type = 'codex';
+              const reason = `registry_error: ${err.message}`;
+              autofixAgent = { eligible: false, agentKey: '', reason };
             }
+            if (!autofixAgent.eligible) {
+              return stop(
+                `agent ${autofixAgent.agentKey || '(none)'} has no hosted autofix ` +
+                  `(${autofixAgent.reason})`,
+                'autofix_unsupported',
+              );
+            }
+            outputs.agent_type = autofixAgent.agentKey;
 
             outputs.has_high_privilege = String(labels.includes('agent-high-privilege'));
 
@@ -2119,12 +2199,17 @@ jobs:
       needs.prepare.outputs.dispatch_should_run == 'true' &&
       needs.prepare.outputs.agent_type == 'codex'
     name: Run Codex autofix
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+      models: read
     uses: stranske/Workflows/.github/workflows/reusable-codex-run.yml@main
     with:
       prompt_file: .github/codex/prompts/autofix_from_ci_failure.md
       mode: autofix
       execution_profile: codex-routine
-      codex_model: gpt-5.6-terra
+      codex_model: gpt-6.1-terra
       codex_reasoning_effort: medium
       pr_number: ${{ needs.prepare.outputs.pr_number }}
       pr_ref: ${{ needs.prepare.outputs.head_ref }}
@@ -2141,6 +2226,11 @@ jobs:
       needs.prepare.outputs.dispatch_should_run == 'true' &&
       needs.prepare.outputs.agent_type == 'claude'
     name: Run Claude autofix
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+      models: read
     uses: stranske/Workflows/.github/workflows/reusable-claude-run.yml@main
     with:
       prompt_file: .github/codex/prompts/autofix_from_ci_failure.md
@@ -2161,6 +2251,12 @@ jobs:
       needs.prepare.outputs.dispatch_should_run == 'true' &&
       needs.prepare.outputs.agent_type == 'cursor'
     name: Run Cursor autofix
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: write
+      models: read
     uses: stranske/Workflows/.github/workflows/reusable-cursor-run.yml@main
     with:
       prompt_file: .github/codex/prompts/autofix_from_ci_failure.md
@@ -2180,6 +2276,11 @@ jobs:
       needs.prepare.outputs.dispatch_should_run == 'true' &&
       needs.prepare.outputs.agent_type == 'muse'
     name: Run Muse autofix
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+      models: read
     uses: stranske/Workflows/.github/workflows/reusable-muse-run.yml@main
     with:
       prompt_file: .github/codex/prompts/autofix_from_ci_failure.md
@@ -2192,12 +2293,19 @@ jobs:
       WORKFLOWS_APP_ID: ${{ secrets.WORKFLOWS_APP_ID }}
       WORKFLOWS_APP_PRIVATE_KEY: ${{ secrets.WORKFLOWS_APP_PRIVATE_KEY }}
 
-  needs-human:
+  # Exhausted retries are automation failure, not a confirmed human blocker
+  # (docs/LABELS.md `needs-human`), so this adds the soft `agent:needs-attention`.
+  # `needs-human` stops hosted keepalive, which is the work that could clear the
+  # failure; `agent:needs-attention` flags the PR without stopping it.
+  needs-attention:
     needs: prepare
     if: needs.prepare.outputs.stop_reason == 'max_attempts'
     name: Flag for human follow-up
     runs-on: ubuntu-latest
     environment: agent-standard
+    permissions:
+      contents: read
+      pull-requests: write
     steps:
       - name: Checkout (for retry helpers)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -2208,8 +2316,13 @@ jobs:
             .github/scripts/token_load_balancer.js
           sparse-checkout-cone-mode: false
 
-      - name: Add needs-human label and comment
+      - name: Add agent:needs-attention label and comment
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
+          APPENDIX: ${{ needs.prepare.outputs.appendix }}
+          ATTEMPTS: ${{ needs.prepare.outputs.attempts || 0 }}
+          MAX_ATTEMPTS: ${{ needs.prepare.outputs.max_attempts || 0 }}
         with:
           github-token: ${{ env.WRITE_TOKEN }}
           script: |
@@ -2220,15 +2333,15 @@ jobs:
               : { createTokenAwareRetry: async () => ({ withRetry: (fn) => fn(github) }) };
             const { withRetry } = await createTokenAwareRetry({ github, core });
 
-            const prNumber = Number('${{ needs.prepare.outputs.pr_number }}');
+            const prNumber = Number(process.env.PR_NUMBER);
             if (!prNumber) {
               core.info('No PR number available; skipping comment/label.');
               return;
             }
 
-            const appendix = `${{ toJSON(needs.prepare.outputs.appendix) }}`.replace(/^"|"$/g, '');
-            const attempts = ${{ needs.prepare.outputs.attempts || 0 }};
-            const maxAttempts = ${{ needs.prepare.outputs.max_attempts || 0 }};
+            const appendix = process.env.APPENDIX || '';
+            const attempts = Number(process.env.ATTEMPTS) || 0;
+            const maxAttempts = Number(process.env.MAX_ATTEMPTS) || 0;
 
             const { owner, repo } = context.repo;
 
@@ -2236,7 +2349,7 @@ jobs:
               owner,
               repo,
               issue_number: prNumber,
-              labels: ['needs-human'],
+              labels: ['agent:needs-attention'],
             })).catch((error) => {
               core.warning(`Failed to add label: ${error.message}`);
             });
@@ -2275,6 +2388,10 @@ jobs:
       }}
     runs-on: ubuntu-latest
     environment: agent-standard
+    permissions:
+      contents: read
+      pull-requests: write
+      actions: read
     steps:
       - name: Checkout (for retry helpers)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -2292,6 +2409,21 @@ jobs:
       - name: Collect metrics
         id: collect
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          PR_NUMBER: ${{ needs.prepare.outputs.pr_number || 0 }}
+          ATTEMPT_NUMBER: ${{ needs.prepare.outputs.attempts || 0 }}
+          ATTEMPT_LIMIT: ${{ needs.prepare.outputs.max_attempts || 0 }}
+          HEAD_SHA_BEFORE: ${{ needs.prepare.outputs.head_sha }}
+          GATE_CONCLUSION_BEFORE: ${{ needs.prepare.outputs.gate_conclusion }}
+          GATE_RUN_ID: ${{ needs.prepare.outputs.gate_run_id }}
+          TRIGGER_REASON: ${{ needs.prepare.outputs.trigger_reason || 'unknown' }}
+          TRIGGER_JOB: ${{ needs.prepare.outputs.trigger_job }}
+          TRIGGER_STEP: ${{ needs.prepare.outputs.trigger_step }}
+          STOP_REASON: ${{ needs.prepare.outputs.stop_reason }}
+          CODEX_AUTOFIX_RESULT: ${{ needs.autofix.result }}
+          CLAUDE_AUTOFIX_RESULT: ${{ needs.autofix-claude.result }}
+          CURSOR_AUTOFIX_RESULT: ${{ needs.autofix-cursor.result }}
+          MUSE_AUTOFIX_RESULT: ${{ needs.autofix-muse.result }}
         with:
           github-token: ${{ env.WRITE_TOKEN }}
           script: |
@@ -2320,24 +2452,24 @@ jobs:
                 }) };
             const { withRetry, paginateWithRetry } = await createTokenAwareRetry({ github, core });
 
-            const prNumber = Number('${{ needs.prepare.outputs.pr_number || 0 }}') || 0;
-            const attemptNumber = Number('${{ needs.prepare.outputs.attempts || 0 }}') || 0;
-            const attemptLimit = Number('${{ needs.prepare.outputs.max_attempts || 0 }}') || 0;
-            const headShaBefore = '${{ needs.prepare.outputs.head_sha }}';
+            const prNumber = Number(process.env.PR_NUMBER || 0) || 0;
+            const attemptNumber = Number(process.env.ATTEMPT_NUMBER || 0) || 0;
+            const attemptLimit = Number(process.env.ATTEMPT_LIMIT || 0) || 0;
+            const headShaBefore = process.env.HEAD_SHA_BEFORE || '';
             const gateConclusionBefore =
-              '${{ needs.prepare.outputs.gate_conclusion }}' ||
+              process.env.GATE_CONCLUSION_BEFORE ||
               (context.payload.workflow_run?.conclusion || '');
             const gateRunId =
-              '${{ needs.prepare.outputs.gate_run_id }}' ||
+              process.env.GATE_RUN_ID ||
               String(context.payload.workflow_run?.id || '');
-            const triggerReason = '${{ needs.prepare.outputs.trigger_reason || 'unknown' }}';
-            const triggerJob = '${{ needs.prepare.outputs.trigger_job }}';
-            const triggerStep = '${{ needs.prepare.outputs.trigger_step }}';
-            const stopReason = '${{ needs.prepare.outputs.stop_reason }}';
-            const codexAutofixResult = '${{ needs.autofix.result }}';
-            const claudeAutofixResult = '${{ needs.autofix-claude.result }}';
-            const cursorAutofixResult = '${{ needs.autofix-cursor.result }}';
-            const museAutofixResult = '${{ needs.autofix-muse.result }}';
+            const triggerReason = process.env.TRIGGER_REASON || 'unknown';
+            const triggerJob = process.env.TRIGGER_JOB || '';
+            const triggerStep = process.env.TRIGGER_STEP || '';
+            const stopReason = process.env.STOP_REASON || '';
+            const codexAutofixResult = process.env.CODEX_AUTOFIX_RESULT || '';
+            const claudeAutofixResult = process.env.CLAUDE_AUTOFIX_RESULT || '';
+            const cursorAutofixResult = process.env.CURSOR_AUTOFIX_RESULT || '';
+            const museAutofixResult = process.env.MUSE_AUTOFIX_RESULT || '';
             const autofixResult =
               codexAutofixResult && codexAutofixResult !== 'skipped'
                 ? codexAutofixResult

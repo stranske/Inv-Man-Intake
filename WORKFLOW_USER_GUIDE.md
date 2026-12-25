@@ -1,10 +1,10 @@
 # Workflow User Guide
 
-**Version:** 1.0  
-**Last Updated:** January 11, 2026  
 **Source:** [Workflows Repository](https://github.com/stranske/Workflows)
 
-This guide explains how to use the automated workflows in your repository. All workflows are managed by the central Workflows repository and synced automatically.
+This guide explains how to use the automated workflows in your repository. The central Workflows repository distributes shared workflows. Each consumer also owns its repository-specific configuration.
+
+Use the [template workflow index](https://github.com/stranske/Workflows/blob/main/docs/ci/WORKFLOWS.md#template-workflow-index) to look up any receiving workflow by its Actions name or YAML path. The [sync manifest](https://github.com/stranske/Workflows/blob/main/.github/sync-manifest.yml) controls which files receive shared updates. Workflows seeds `ci.yml`, `pr-00-gate.yml`, `pr-00-gate-fork-status.yml` and `cross-repo-smoke.yml` as create-only defaults. The receiving repository owns existing copies, subject to the manifest's explicit exceptions. The receiver also owns `.github/workflows/autofix-versions.env` and its coverage baseline. Shared callers use Workflows reusables at `@main` by default.
 
 ---
 
@@ -30,17 +30,15 @@ This guide explains how to use the automated workflows in your repository. All w
 2. Add label: `agents:optimize` (AI analyzes and suggests improvements)
 3. Review the suggestions comment
 4. Add label: `agents:apply-suggestions` (applies formatting)
-5. Add label: `agent:codex` (creates a PR automatically)
+5. Add `agent:codex` to request Codex through issue intake, or submit eligible work through the [shared opener](https://github.com/stranske/Workflows/blob/main/docs/ops/LOCAL_LANES.md#lanes-overview)
 
 **What Happens:**
 - Issue is analyzed for clarity and completeness
 - Issue is formatted to standard template
-- Codex agent creates a branch and opens a ready-for-review PR
+- After the issue is eligible and claimed for work, the automation opens a ready-for-review PR
 - Agent works through the tasks automatically
 - Keepalive monitors and continues work until complete
 - Verification runs after merge
-
-**Time:** 5-30 minutes depending on complexity
 
 **Example:**
 ```
@@ -49,7 +47,7 @@ Issue: "Add user authentication"
 → Review suggestions
 → Add `agents:apply-suggestions` 
 → Add `agent:codex`
-→ PR created in ~2 minutes
+→ Look for the linked ready-for-review PR
 ```
 
 ---
@@ -59,20 +57,16 @@ Issue: "Add user authentication"
 **Use Case:** Your PR has formatting or lint errors
 
 **Steps:**
-1. Add label: `autofix` to your PR
-2. Wait ~2 minutes for workflow to run
-3. Check for new commits with fixes
+1. Add `autofix` to an open, non-draft PR from this repository with Python changes.
+2. Open the **Autofix** run for your PR in Actions.
+3. Check for a repair commit, a patch artifact or the skip reason in **Resolve Context**.
 
 **What Gets Fixed:**
-- Code formatting (black, prettier, etc.)
+- Configured Python formatting and lint fixes
 - Import organization
 - Trailing whitespace
-- Basic type annotation issues
-- Lint errors that can be auto-corrected
 
-**Advanced:** Use `autofix:clean` for more aggressive fixes including cosmetic repairs
-
-**Time:** 1-3 minutes
+Use `autofix:clean` when you want eligible cosmetic-only fixes.
 
 ---
 
@@ -101,36 +95,9 @@ Issue: "Add user authentication"
 
 ---
 
-### 4. End-to-End Automation (Auto-Pilot)
+### 4. End-to-end automation
 
-**Use Case:** You want complete hands-off automation from issue to merged PR
-
-**Steps:**
-1. Create a well-structured issue with clear tasks
-2. Add label: `agents:auto-pilot`
-3. (Optional) Add `runner:codex`, `runner:claude`, etc. to pick the agent you want auto-pilot to use (skip this to use the registry default).
-4. Monitor progress comments
-
-**What Happens:**
-1. ✅ Issue is formatted automatically
-2. ✅ Issue is analyzed and optimized
-3. ✅ Suggestions are applied
-4. ✅ Agent creates PR
-5. ✅ Keepalive monitors and continues work
-6. ✅ PR is auto-merged when ready (if conditions met)
-7. ✅ Verification runs post-merge
-
-**Safety Limits:**
-- Maximum 10 workflow cycles
-- 4-hour timeout
-- Pause anytime with `agents:auto-pilot-pause`
-- Stops on errors with `agents:auto-pilot-failed`
-- Routes repeated failures to bounded automation retry and scheduled recovery
-- Uses `needs-human` only for independently confirmed external authority
-
-**Time:** 20 minutes to 2 hours depending on complexity
-
-**Best For:** Well-scoped tasks like adding a new endpoint, refactoring a module, or adding tests
+Use the [shared opener and closer](https://github.com/stranske/Workflows/blob/main/docs/ops/LOCAL_LANES.md#lanes-overview) for eligible issues and guarded promotion. Follow the issue-linked PR for keepalive and post-merge verification.
 
 ---
 
@@ -141,14 +108,12 @@ Issue: "Add user authentication"
 | Label | Where | What It Does |
 |-------|-------|--------------|
 | `autofix` | PR | Auto-fixes formatting/lint errors |
-| `autofix:clean` | PR | Aggressive autofix with cosmetic repairs |
-| `agent:codex` | Issue | Creates PR from issue |
+| `autofix:clean` | PR | Requests cosmetic-only autofix |
+| `agent:codex` | Issue | Requests Codex through issue intake |
 | `agents:format` | Issue | Direct one-step formatting |
 | `agents:optimize` | Issue | Analyze and suggest improvements |
 | `agents:apply-suggestions` | Issue | Apply optimization suggestions |
-| `agents:auto-pilot` | Issue | Full end-to-end automation |
 | `agents:capability-check` | Issue | Check if agent can complete |
-| `agents:decompose` | Issue | Break into smaller issues |
 | `agents:dedup` | Issue | Check for duplicates |
 | `agents:auto-label` | Issue | Apply appropriate labels |
 | `agents:paused` | PR | Pause keepalive/agent work |
@@ -164,9 +129,9 @@ Issue: "Add user authentication"
 | `agents:formatted` | Issue has been formatted |
 | `agents:keepalive` | Keepalive is monitoring this PR |
 | `agent:needs-attention` | Human intervention required |
-| `agents:auto-pilot-pause` | Auto-pilot paused |
-| `agents:auto-pilot-failed` | Auto-pilot stopped due to errors |
-| `agents:allow-change` | Permission signal for `agents-guard`; bypasses guard-level CODEOWNER approval only for dependency-only `uses:` reference updates from Dependabot/Renovate or repository owner/member/collaborator PRs. Auto-applied to dependency-bot PRs by `maint-auto-label-dep-prs.yml`; arbitrary workflow logic edits still require review. |
+| `agents:auto-pilot-pause` | Issue-format hold: the body did not validate; the opener lane rewrites it and clears the label |
+| `agents:auto-pilot-failed` | Legacy marker from the retired Auto-Pilot; nothing writes it now |
+| `agents:allow-change` | Permission signal for `agents-guard`; bypasses guard-level CODEOWNER approval only for dependency-only `uses:` reference updates from Dependabot/Renovate or repository owner/member/collaborator PRs. Workflows applies it to dependency-bot PRs through the label job in `maint-auto-lock-deps.yml`; arbitrary workflow logic edits still require review. |
 | `needs-human` | Escalated to human |
 | `follow-up` | Created as follow-up to another issue/PR |
 | `duplicate` | Potential duplicate detected |
@@ -179,33 +144,29 @@ Issue: "Add user authentication"
 
 | Event | Workflows That Trigger |
 |-------|----------------------|
-| Issue opened | Auto-label, Duplicate detection, Issue intake |
-| Label added: `agents:format` | Issue optimizer |
-| Label added: `agents:optimize` | Issue optimizer |
-| Label added: `agents:apply-suggestions` | Issue optimizer |
-| Label added: `agent:codex` | Issue intake, Capability check |
-| Label added: `agents:decompose` | Task decomposer |
-| Label added: `agents:capability-check` | Capability checker |
-| Label added: `agents:auto-pilot` | Auto-pilot orchestrator |
+| Issue opened | Auto-Label Issues, Duplicate Detection, Agents Issue Format Guard and Agents Issue Intake evaluate eligibility. |
+| Labels `agents:format`, `agents:optimize` or `agents:apply-suggestions` added | Agents Issue Optimizer selects the requested operation. |
+| Label `agent:codex` added | Agents Issue Intake evaluates the request. |
+| Label `agents:capability-check` added | Capability Check evaluates feasibility. |
 
 ### PR Events
 
 | Event | Workflows That Trigger |
 |-------|----------------------|
-| PR opened | Gate (CI), Agents 80 PR Event Hub, Agents Guard |
-| Label added: `autofix` | Autofix loop |
-| Label added: `agents:keepalive` | Enables keepalive loop (runs on Gate workflow_run) |
-| Label removed: `agents:paused` | Keepalive resumes |
-| PR merged | Verifier (if verify labels present) |
-| Label added: `verify:*` (after merge) | Verifier workflows |
+| PR opened | Gate runs PR CI. Agents PR Event Hub and Health 45 Agents Guard evaluate their own event and policy conditions. |
+| Gate completes | Agents Gate Followups evaluates keepalive and repair in consolidated mode. Autofix separately evaluates eligible failed or timed-out checks. |
+| Label `autofix` or `autofix:clean` added | Autofix evaluates the explicit formatter request. |
+| Label `agents:keepalive` added | Agents Gate Followups can evaluate the PR in consolidated mode. |
+| Label `agents:paused` removed | The next eligible evaluation can resume keepalive. Use manual dispatch if an immediate recheck is needed. |
+| Verification label added to a merged PR | Agents Verifier handles eligible `verify:checkbox`, `verify:evaluate` and `verify:compare` requests. Agents PR Event Hub handles `verify:create-issue` in consolidated mode. Create New PR from Verification handles `verify:create-new-pr` and publishes a follow-up issue for the shared opener. |
 
 ### Continuous Monitoring
 
 | Workflow | Runs |
 |----------|------|
-| Keepalive loop | Gate workflow_run for eligible PRs (and manual dispatch) |
-| Auto-pilot | On label changes for active issues |
-| Bot comment handler | On every issue/PR comment |
+| Agents Keepalive Sweep | Hourly recheck of eligible open, non-draft keepalive PRs. |
+| Keepalive Loop Reporter | Reconciles completed Agents Gate Followups attempts and reports missing terminal summaries. |
+| Agents PR Event Hub | Evaluates eligible PR activity, Gate completions and bot review requests when consolidated workflows are enabled. |
 
 ---
 
@@ -261,13 +222,9 @@ Extracts suggestions from the analysis comment and:
 ### Agent Assignment & PR Creation
 
 #### `agent:codex` - Create PR from Issue
-**Assigns Codex agent to create a PR**
+**Requests Codex through Agents Issue Intake**
 
-1. Creates branch `codex/issue-<number>`
-2. Opens a ready-for-review PR linked to the issue
-3. Agent begins implementing tasks
-4. Keeps working through keepalive system
-5. Keeps dependency and progress state in labels, checks, and the PR body
+Issue intake checks the live issue, labels and routing before invoking the shared agent bridge. The shared opener also handles eligible issue intake under its own admission policy. Once a ready-for-review PR opens, use its checks, labels and PR body to track work. Keepalive evaluates eligible PRs after Gate.
 
 **Prerequisites:**
 - Issue must be formatted (`agents:formatted` label)
@@ -289,21 +246,6 @@ Before assigning an agent, validates:
 **Use When:** Uncertain if an issue is suitable for automation
 
 **Result:** Comment with ✅ proceed or ⚠️ concerns
-
----
-
-#### `agents:decompose` - Break Down Large Issues
-**Splits complex issues into smaller sub-issues**
-
-For issues with >5 tasks or large scope:
-1. Analyzes tasks and dependencies
-2. Creates multiple smaller issues
-3. Links them together
-4. Each sub-issue is agent-ready
-
-**Use When:** Issue feels too large for one PR
-
-**Result:** Original issue gets sub-task links, new issues created
 
 ---
 
@@ -364,24 +306,17 @@ Runs repository's configured tools:
 - Linters with auto-fix
 - Type annotation fixes
 
-**Variants:**
-- `autofix:clean` - More aggressive, includes cosmetic repairs
-- `autofix:clean-only` - Only cosmetic changes
-- `autofix:bot-comments` - Removes bot comment artifacts
+Use `autofix:clean` for cosmetic-only repairs. The separate `autofix:bot-comments` label asks Agents PR Event Hub to evaluate unresolved bot review threads.
 
 **Use When:** CI is failing on style/format issues
 
 ---
 
-#### `autofix:patch` - Emergency Fixes
-**Applies fixes when push permissions unavailable**
+<a name="autofixpatch---emergency-fixes"></a>
 
-If autofix can't push directly:
-1. Creates a patch file
-2. Uploads as artifact
-3. Comments on PR with instructions
+#### Autofix patch delivery
 
-**Manual Step Required:** Download and apply patch
+When the formatter reports patch delivery, download the `autofix-patch-pr-<number>` artifact from the Autofix run and review it before applying it.
 
 ---
 
@@ -395,7 +330,7 @@ After PR merge, validates:
 - Acceptance criteria boxes checked
 - No incomplete items
 
-**Result:** Comment on PR, optional follow-up issue
+**Result:** Verification comment on the PR. To request a follow-up, use the follow-up labels below.
 
 ---
 
@@ -425,42 +360,25 @@ Runs verification with multiple models:
 ---
 
 #### `verify:create-issue` - Create Follow-up from Verification
-**Turns verification feedback into new issue**
+Apply the label after an eligible verifier report. Agents PR Event Hub uses that report to create a linked follow-up issue in consolidated mode.
 
-Extracts concerns from verification comment:
-- Low scores (<7/10)
-- Specific concerns noted
-- Creates structured follow-up issue
-- Links back to original PR
-- Auto-adds `agents:optimize` for formatting
+#### `verify:create-new-pr` - Queue Follow-up Work
 
-**Use When:** Verification found issues that need work
+Create New PR from Verification checks the terminal report and chain depth, then creates or reuses a linked follow-up issue for shared opener intake.
+
+See the [workflow catalog](https://github.com/stranske/Workflows/blob/main/docs/ci/WORKFLOWS.md#agents-control-plane) for verdict and follow-up details.
 
 ---
 
 ### Advanced Automation
 
-#### `agents:auto-pilot` - Full End-to-End
-**Complete automation from issue to merge**
-
-Orchestrates entire pipeline:
-1. Format → 2. Optimize → 3. Apply → 4. Agent → 5. Keepalive → 6. Merge → 7. Verify
-
-**Safety:**
-- Max 10 cycles
-- 4-hour timeout
-- Pause: `agents:auto-pilot-pause`
-- Failure: `agents:auto-pilot-failed`
-
-**Agent Selection:** Add `runner:codex`, `runner:claude`, etc. next to `agents:auto-pilot` when you want to pick the agent explicitly. Skip the `runner:` label to use the registry default.
-
-**Best For:** Well-defined, medium complexity tasks
+The [shared opener and closer](https://github.com/stranske/Workflows/blob/main/docs/ops/LOCAL_LANES.md#lanes-overview) own issue admission and guarded promotion.
 
 ---
 
 ## Troubleshooting
 
-### Auto-pilot recovery procedures
+### Issue-format hold recovery procedures
 
 When the issue optimizer detects more than three runs for the same issue in one
 hour, it applies `agents:auto-pilot-pause` to stop the recursion.
@@ -471,7 +389,7 @@ hour, it applies `agents:auto-pilot-pause` to stop the recursion.
 3. Confirm that the issue is no longer being redispatched and that its body is
    valid before resuming automation.
 4. Remove `agents:auto-pilot-pause` to allow the issue through the normal format
-   and auto-pilot gates again.
+   and shared opener gates again.
 
 Do not remove the pause label before correcting the cause; doing so can restart
 the same recursion and exhaust the bounded retry cap again.
@@ -493,7 +411,7 @@ a fresh budget.
 1. Check issue has `agents:formatted` label
    - If not, add `agents:format` or `agents:optimize`
 2. Verify valid agent assignee exists
-3. Check `agents:guard` workflow logs for errors
+3. Check the **Agents Issue Intake** and **Health 45 Agents Guard** runs for an intake or policy error
 4. Look for `agent:needs-attention` label
 
 ---
@@ -519,8 +437,8 @@ a fresh budget.
 1. PR must be open (not merged/closed)
 2. PR must not be from a fork
 3. PR must not be draft
-4. Check `autofix.yml` workflow logs
-5. Ensure CI has push permissions
+4. Check **Autofix** for eligibility and delivery details
+5. Check for a patch artifact if the reusable reports patch delivery
 
 ---
 
@@ -536,21 +454,9 @@ a fresh budget.
 
 ---
 
-### Issue: Auto-Pilot Stopped Early
+### Issue has a legacy `agents:auto-pilot-failed` marker
 
-**Symptoms:** `agents:auto-pilot-failed` label added
-
-**Possible Causes:**
-1. Exceeded 10 cycle limit - issue too complex
-2. Hit 4-hour timeout - issue taking too long
-3. Repeated failures - agent stuck on same task
-4. CI repeatedly failing - infrastructure issue
-
-**Next Steps:**
-1. Review progress comments on issue
-2. Check last PR attempt for errors
-3. Simplify issue scope if too complex
-4. Remove failed label and retry with `agents:paused` for manual control
+Check the issue timeline and linked PR for an existing owner, then read the [shared opener](https://github.com/stranske/Workflows/blob/main/docs/ops/LOCAL_LANES.md#lanes-overview) disposition.
 
 ---
 
@@ -564,18 +470,18 @@ a fresh budget.
 2. Review and edit suggestions comment if needed
 3. Add `agents:apply-suggestions` (apply formatting)
 4. Add `agents:capability-check` (verify agent can do it)
-5. If ✅, add `agent:codex` (create PR)
+5. If the issue is ready, add `agent:codex` to request Codex
 ```
 
 **Pattern 2: Quick Format + Agent**
 ```
 1. Add `agents:format` (quick formatting)
-2. Add `agent:codex` (create PR)
+2. Add `agent:codex` to request Codex
 ```
 
 **Pattern 3: Full Automation**
 ```
-1. Add `agents:auto-pilot` (handles everything)
+1. Submit an eligible issue through the shared opener lane
 ```
 
 ---
@@ -617,7 +523,7 @@ After merge, add: verify:compare
 
 **All verifications:**
 ```
-Add all three labels before or after merge
+Choose the mode that matches the evidence you need. Apply its label after merge or dispatch Agents Verifier.
 ```
 
 ---
@@ -626,10 +532,11 @@ Add all three labels before or after merge
 
 **For large features:**
 ```
-1. Create meta-issue with full scope
-2. Add `agents:decompose` label
-3. Review created sub-issues
-4. Add `agent:codex` to each sub-issue individually
+1. Create a tracking issue with the full scope
+2. Add `agents:optimize` or run Issue Optimizer with phase `analyze`
+3. Review the Task splitting section of the optimizer comment
+4. Apply approved suggestions with `agents:apply-suggestions`, edit Tasks directly, or create and link child issues manually
+5. Add `agent:codex` to individual child issues when they are ready
 ```
 
 **For stepwise development:**
@@ -661,7 +568,7 @@ Add all three labels before or after merge
 
 ---
 
-### When to Use Auto-Pilot
+### Choosing work for the shared opener
 
 ✅ **Good candidates:**
 - Adding new API endpoint
@@ -711,799 +618,83 @@ If concerns → Add verify:create-issue → New issue auto-created
 
 ---
 
-# Workflows Repository Maintenance
-
-*This section is for maintainers of the Workflows repository and consumer repo administrators.*
-
-The Workflows repository includes maintenance workflows that handle sync, updates, health checks, and repo management. These run from the Workflows repository itself and require appropriate permissions.
-
----
-
-## Sync & Distribution
-
-### `maint-68-sync-consumer-repos.yml` - Sync Workflows to Consumer Repos
-**Purpose:** Pushes workflow updates from template to all consumer repos
-
-**Trigger:** Manual dispatch or on push to main
-
-**What It Does:**
-1. Reads `config/sync-manifest.json` for file list
-2. For each consumer repo:
-   - Creates branch `sync/workflows-update`
-   - Copies files from `templates/consumer-repo/`
-   - Opens PR with changes
-3. Assigns reviewers and labels
-
-**Use When:** New workflow version ready to deploy
-
-**Files Synced:** All files listed in sync manifest (workflows, docs, configs)
-
----
-
-### `maint-69-sync-integration-repo.yml` - Sync to Integration Test Repo
-**Purpose:** Deploys workflows to integration test repo for E2E testing
-
-**Trigger:** Manual dispatch or scheduled (nightly)
-
-**What It Does:**
-- Syncs workflows to dedicated integration repo
-- Creates test issues and PRs
-- Validates workflow execution
-- Reports test results
-
-**Use When:** Before production sync, after major changes
-
----
-
-### `maint-71-merge-sync-prs.yml` - Auto-Merge Sync PRs
-**Purpose:** Automatically merges sync PRs after validation
-
-**Trigger:** On sync PR status checks completion
-
-**Conditions:**
-- All status checks pass
-- No merge conflicts
-- Labeled `automation` and `workflows-sync`
-- Approved or auto-approved
-
-**Safety:** Only merges if CI fully green
-
----
-
-### `maint-62-integration-consumer.yml` - Integration Testing
-**Purpose:** Runs end-to-end tests in integration environment
-
-**Trigger:** After sync to integration repo
-
-**Tests:**
-- Agent creation flows
-- Keepalive loops
-- Autofix operations
-- Verification workflows
-- Label automation
-
-**Use When:** Validating new features before production
-
----
-
-## Version Management
-
-### `maint-60-release.yml` - Create Release
-**Purpose:** Creates GitHub release with version tag
-
-**Trigger:** Manual dispatch with version number
-
-**What It Does:**
-1. Validates semantic version format (v1.2.3)
-2. Creates git tag
-3. Generates release notes from PRs
-4. Publishes GitHub release
-5. Triggers changelog update
-
-**Use When:** Ready to cut new version
-
-**Input:** Version number (e.g., `v1.5.0`)
-
----
-
-### `maint-52-sync-dev-versions.yml` - Sync Dev Versions
-**Purpose:** Central Workflows propagation workflow; it has no consumer-template counterpart.
-
-**Trigger:** Runs only in the central Workflows repository after a settled source commit
-
-**What It Does:**
-- Uses the central `autofix-versions.env` pin set
-- Opens at most one propagation PR per consumer repository
-- Records the settled canonical source commit in each delivery marker
-
-**Use When:** Observe central propagation; do not copy or configure this workflow in a consumer repo
-
----
-
-### `maint-sync-action-versions.yml` - Update Action Versions
-**Purpose:** Updates GitHub Action versions in workflows
-
-**Trigger:** Weekly scheduled or manual
-
-**What It Does:**
-1. Scans all workflow files
-2. Finds action usages (e.g., `actions/checkout@v3`)
-3. Checks for latest versions
-4. Updates to newest stable versions
-5. Opens PR with updates
-
-**Use When:** Keeping actions up to date
-
----
-
-## Dependency Management
-
-### `maint-51-dependency-refresh.yml` - Refresh Dependencies
-**Purpose:** Updates Python dependencies to latest compatible versions
-
-**Trigger:** Weekly scheduled or manual
-
-**What It Does:**
-1. Runs `pip list --outdated`
-2. Updates `pyproject.toml` with new versions
-3. Regenerates `requirements.txt`
-4. Runs tests
-5. Opens PR if changes
-
-**Use When:** Regular maintenance or after security advisories
-
----
-
-### `maint-auto-update-pypi-versions.yml` - Auto-Update PyPI Packages
-**Purpose:** Central Workflows source-proposal workflow; it has no consumer-template counterpart.
-
-**Trigger:** Monday 03:00 UTC or an explicit central security override
-
-**What It Does:**
-- Checks PyPI for the central dev-tool pin set
-- Batches routine changes into one mutable weekly source PR
-- Runs source validation before the consumer propagation lane can start
-
-**Safety:** Consumer repos must not create partial copies of the central pin update
-
----
-
-### `maint-auto-label-dep-prs.yml` - Label dependency PRs
-**Purpose:** Auto-labels dependency-bot PRs with `agents:allow-change`
-
-**Trigger:** When Dependabot or Renovate opens a PR
-
-**Labels Applied:**
-- `agents:allow-change` (so dependency-bot protected-workflow version updates can use the guarded dependency-update lane)
-
-**Use When:** Automatic, no action needed
-
----
-
-### `maint-auto-lock-deps.yml` - Auto-lock dependency PRs
-**Purpose:** Keeps `requirements.lock` in sync on dependency-bot PRs
-
-**Trigger:** A `dependabot[bot]`/`renovate[bot]` PR changes a lock input (`pyproject.toml`, `requirements.txt`, `tools/requirements-llm.txt`)
-
-**What It Does:**
-- Re-runs the `uv pip compile` command recorded in the lock header
-- Commits the refreshed `requirements.lock` back to the PR branch if it changed
-- Workflows-local backstop to the fleet Renovate pip-compile manager
-
-**Use When:** Automatic, no action needed
-
----
-
-### `maint-sync-env-from-pyproject.yml` - Sync Environment Files
-**Purpose:** Keeps environment configs in sync with `pyproject.toml`
-
-**Trigger:** When `pyproject.toml` changes
-
-**What It Does:**
-- Generates `requirements.txt`
-- Updates `.python-version`
-- Syncs dev dependencies
-- Commits synchronized files
-
-**Use When:** After editing `pyproject.toml`
-
----
-
-## Health & Quality
-
-### `health-40-repo-selfcheck.yml` - Repository Self-Check
-**Purpose:** Validates repository health and configuration
-
-**Trigger:** Daily scheduled or manual
-
-**Checks:**
-- All required files present
-- Workflow syntax valid
-- Labels configured correctly
-- Branch protection active
-- Required secrets exist
-- Documentation up to date
-
-**Result:** Issue created if problems found
-
----
-
-### `health-41-repo-health.yml` - Comprehensive Health Check
-**Purpose:** Deep health assessment of repository
-
-**Trigger:** Weekly scheduled
-
-**Checks:**
-- Stale issues/PRs
-- Unused labels
-- Deprecated workflows
-- Security vulnerabilities
-- Outdated dependencies
-- Missing documentation
-
-**Result:** Health report issue with action items
-
----
-
-### `health-42-actionlint.yml` - Workflow Linting
-**Purpose:** Validates workflow YAML syntax and best practices
-
-**Trigger:** On workflow file changes
-
-**What It Does:**
-- Runs `actionlint` on all workflow files
-- Checks for syntax errors
-- Validates action versions exist
-- Checks for common mistakes
-- Reports errors in PR
-
-**Use When:** Automatic on PR, also available manually
-
----
-
-### `health-43-ci-signature-guard.yml` - CI Integrity Check
-**Purpose:** Ensures CI workflows haven't been tampered with
-
-**Trigger:** On CI workflow changes
-
-**What It Does:**
-- Computes checksums of CI workflows
-- Compares against known good signatures
-- Blocks PRs with unauthorized changes
-- Requires maintainer review
-
-**Security:** Prevents malicious CI modifications
-
----
-
-### `health-44-gate-branch-protection.yml` - Branch Protection Validation
-**Purpose:** Verifies branch protection rules are active
-
-**Trigger:** Daily check
-
-**Validates:**
-- Main branch protected
-- Required status checks configured
-- Code review required
-- Dismiss stale reviews enabled
-- Force push disabled
-
-**Result:** Alert if protection weakened
-
----
-
-### `health-50-security-scan.yml` - Security Scanning
-**Purpose:** Scans for security vulnerabilities
-
-**Trigger:** Weekly scheduled and on push
-
-**Scans:**
-- Dependency vulnerabilities (GitHub Advisory)
-- Code security issues (CodeQL)
-- Secret leaks
-- Known CVEs in dependencies
-
-**Result:** Security report and alerts
-
----
-
-### `health-67-integration-sync-check.yml` - Integration Sync Status
-**Purpose:** Verifies integration repo is in sync
-
-**Trigger:** After sync operations
-
-**Checks:**
-- Workflow files match source
-- Versions are current
-- No drift from template
-- Integration tests passing
-
-**Result:** Warning if out of sync
-
----
-
-### `health-70-validate-sync-manifest.yml` - Sync Manifest Validation
-**Purpose:** Ensures sync manifest is correct
-
-**Trigger:** On manifest changes
-
-**Validates:**
-- All listed files exist
-- File paths are valid
-- No duplicate entries
-- Required files included
-- Manifest JSON is valid
-
-**Result:** Blocks PR if invalid
-
----
-
-### `health-codex-auth-check.yml` - Codex Authentication Test
-**Purpose:** Validates Codex API credentials
-
-**Trigger:** Daily scheduled
-
-**Tests:**
-- API key valid
-- Authentication successful
-- Rate limits okay
-- Model access available
-
-**Result:** Alert if auth fails
-
----
-
-### `health-keepalive-e2e.yml` - Keepalive End-to-End Test
-**Purpose:** Tests keepalive system with real scenario
-
-**Trigger:** Weekly scheduled
-
-**Test Steps:**
-1. Create test issue
-2. Assign agent
-3. Monitor keepalive operation
-4. Verify progression
-5. Cleanup test artifacts
-
-**Result:** Report on keepalive health
-
----
-
-## Maintenance Operations
-
-### `maint-39-test-llm-providers.yml` - Test LLM Providers
-**Purpose:** Validates all LLM API integrations
-
-**Trigger:** Daily scheduled or manual
-
-**Tests:**
-- OpenAI API
-- Anthropic API
-- Google AI API
-- Azure OpenAI
-- Other configured providers
-
-**Checks:**
-- API keys valid
-- Models accessible
-- Rate limits okay
-- Response quality
-
-**Result:** Status report with any issues
-
----
-
-### `maint-45-cosmetic-repair.yml` - Cosmetic Code Repairs
-**Purpose:** Fixes cosmetic code issues across repo
-
-**Trigger:** Manual dispatch
-
-**Fixes:**
-- Trailing whitespace
-- Missing final newlines
-- Inconsistent line endings
-- Spacing around operators
-- Import organization
-
-**Use When:** Spring cleaning or before release
-
----
-
-### `maint-46-post-ci.yml` - Post-CI Cleanup
-**Purpose:** Cleanup tasks after CI runs
-
-**Trigger:** After CI completion
-
-**Tasks:**
-- Archive test artifacts
-- Clean build directories
-- Update coverage reports
-- Post status comments
-- Upload logs
-
-**Use When:** Automatic
-
----
-
-### `maint-47-disable-legacy-workflows.yml` - Disable Deprecated Workflows
-**Purpose:** Disables old workflow versions
-
-**Trigger:** Manual dispatch with workflow name
-
-**What It Does:**
-- Renames workflow file (adds `.disabled`)
-- Updates documentation
-- Posts deprecation notice
-- Schedules for removal
-
-**Use When:** Replacing old workflow with new version
-
----
-
-### `maint-50-tool-version-check.yml` - Tool Version Audit
-**Purpose:** Central read-only freshness audit; it has no consumer-template counterpart.
-
-**Trigger:** Weekly in the central Workflows repository
-
-**Checks:**
-- PyPI freshness for the central developer-tool pin set (`black`, `ruff`, `mypy`, `pytest`, related tooling)
-- Canonical pin alignment evidence only (no runtime/CLI/Action version inventory)
-
-**Result:** Freshness evidence only; it never creates a competing update issue or PR
-
-**Consumer note:** Maint 50 is not synced into consumer repositories. Older
-consumer-local documentation may still describe a legacy
-`maint-50-tool-version-check.yml`; treat those references as historical unless
-that workflow actually exists in the consumer checkout.
-
----
-
-### `maint-52-validate-workflows.yml` - Workflow Validation
-**Purpose:** Comprehensive workflow validation
-
-**Trigger:** On workflow changes or manual
-
-**Validates:**
-- YAML syntax
-- Schema compliance
-- Action versions valid
-- Secrets referenced correctly
-- Permissions appropriate
-- Trigger events valid
-
-**Result:** Validation report
-
----
-
-### `maint-65-sync-label-docs.yml` - Sync Label Documentation
-**Purpose:** Copies the canonical consumer label guide to registered repositories
-
-**Trigger:** When `templates/consumer-repo/docs/LABELS.md` changes, or manually
-
-**What It Does:**
-1. Loads the shared registered consumer-repository list
-2. Copies `templates/consumer-repo/docs/LABELS.md` to consumer `docs/LABELS.md`
-3. Skips repositories whose copy is already identical
-4. Commits and pushes changed consumer copies, or reports a dry run
-
-**Use When:** After updating the consumer label guide or when reconciling label-doc drift
-
----
-
-### `maint-66-monthly-audit.yml` - Monthly Repository Audit
-**Purpose:** Comprehensive monthly review
-
-**Trigger:** First of each month
-
-**Audits:**
-- All workflows functioning
-- No orphaned branches
-- Issues/PRs properly labeled
-- Documentation current
-- Dependency security
-- Access controls
-- Backup status
-
-**Result:** Detailed audit report issue
-
----
-
-### `maint-70-fix-integration-formatting.yml` - Fix Integration Repo Formatting
-**Purpose:** Auto-fixes formatting in integration repo
-
-**Trigger:** After integration sync
-
-**What It Does:**
-- Runs formatters on integration repo
-- Fixes common lint issues
-- Commits fixes
-- Ensures clean state for testing
-
-**Use When:** Automatic after sync
-
----
-
-### `maint-71-auto-fix-integration.yml` - Auto-Fix Integration Issues
-**Purpose:** Applies autofixes to integration repo
-
-**Trigger:** After integration CI fails
-
-**What It Does:**
-- Identifies fixable issues
-- Applies automatic corrections
-- Re-runs CI
-- Reports remaining issues
-
-**Use When:** Integration CI has auto-fixable errors
-
----
-
-### `maint-72-fix-pr-body-conflicts.yml` - Fix PR Body Conflicts
-**Purpose:** Resolves conflicts in PR descriptions
-
-**Trigger:** When PR body has merge conflict markers
-
-**What It Does:**
-- Detects conflict markers in PR body
-- Resolves using recent version
-- Updates PR description
-- Comments with resolution
-
-**Use When:** Sync PRs with conflicting descriptions
-
----
-
-### `maint-coverage-guard.yml` - Coverage Threshold Check
-**Purpose:** Enforces code coverage requirements
-
-**Trigger:** On PR or manual
-
-**Checks:**
-- Overall coverage meets threshold (80%)
-- No file below minimum (60%)
-- Coverage not decreased
-- All critical paths covered
-
-**Result:** Blocks merge if coverage drops
-
----
-
-## Workflow Monitoring & Debugging
-
-### Using Workflow Logs
-
-**To debug workflow issues:**
-1. Go to Actions tab in repository
-2. Select failed workflow run
-3. Click on failed job
-4. Expand step that failed
-5. Review error messages and logs
-
-**Common Issues:**
-- **Permission errors:** Check repository secrets
-- **API rate limits:** Wait for limit reset
-- **Syntax errors:** Run actionlint locally
-- **Missing files:** Verify sync manifest
-
----
-
-### Testing Workflows Locally
-
-**For workflow development:**
-
-```bash
-# Install act (local GitHub Actions runner)
-brew install act  # or: curl ... | bash
-
-# Run workflow locally
-act -j <job-name> -s GITHUB_TOKEN=<token>
-
-# Dry run to see what would execute
-act -n
-```
-
-**Limitations:** Some GitHub-specific features won't work locally
-
----
-
-### Manual Workflow Dispatch
-
-**To trigger manually:**
-1. Go to Actions tab
-2. Select workflow on left
-3. Click "Run workflow" dropdown
-4. Fill in any required inputs
-5. Click "Run workflow"
-
-**Available Inputs:** See workflow file `workflow_dispatch` section
-
----
-
-## Maintenance Best Practices
-
-### Before Syncing to Consumer Repos
-
-✅ **Checklist:**
-1. All CI checks passing on main
-2. Integration tests pass
-3. Documentation updated
-4. CHANGELOG.md updated
-5. Version bumped (if applicable)
-6. Reviewed by second maintainer
-7. Tested on integration repo
-
----
-
-### After Major Changes
-
-**Recommended sequence:**
-1. Merge to main
-2. Run integration sync
-3. Monitor integration tests (24 hours)
-4. Create release (if stable)
-5. Sync to 1-2 test consumer repos
-6. Monitor for issues (48 hours)
-7. Sync to all consumer repos
-8. Post announcement
-
----
-
-### Regular Maintenance Schedule
-
-**Daily:**
-- Review failed workflows
-- Check security alerts
-- Monitor integration health
-
-**Weekly:**
-- Review open PRs
-- Check dependency updates
-- Run health checks
-- Review audit results
-
-**Monthly:**
-- Full repository audit
-- Label cleanup
-- Documentation review
-- Version planning
-- Consumer repo sync
-
----
-
-### Emergency Rollback
-
-**If sync causes breaking issues:**
-
-```bash
-# In consumer repo:
-git checkout <previous-working-commit>
-git push -f origin main  # If really necessary
-
-# Better: Revert specific files
-git checkout <commit> .github/workflows/<broken-file>.yml
-git commit -m "Revert workflow to stable version"
-git push
-```
-
-**Then fix in Workflows repo and re-sync**
-
----
-
-## Sync Manifest Management
-
-The sync manifest (`config/sync-manifest.json`) controls what gets synced:
-
-```json
-{
-  "files": [
-    {
-      "source": "templates/consumer-repo/.github/workflows/agents-auto-pilot.yml",
-      "dest": ".github/workflows/agents-auto-pilot.yml"
-    },
-    {
-      "source": "templates/consumer-repo/WORKFLOW_USER_GUIDE.md",
-      "dest": "docs/WORKFLOW_USER_GUIDE.md"
-    }
-  ]
-}
-```
-
-**To add new file to sync:**
-1. Add entry to manifest
-2. Validate with `health-70-validate-sync-manifest`
-3. Test sync to integration repo
-4. Sync to consumer repos
-
-**To remove file:**
-1. Remove from manifest
-2. Sync will not delete (manual cleanup needed)
-3. Document removal in CHANGELOG
-
----
-
-## Required Secrets & Configuration
-
-### Repository Secrets (Workflows Repo)
-
-| Secret | Purpose | Used By |
-|--------|---------|---------|
-| `OWNER_PR_PAT` | Owner PAT for cross-repo sync operations | Sync workflows |
-| `OPENAI_API_KEY` | OpenAI API access | Agent workflows |
-| `ANTHROPIC_API_KEY` | Anthropic API access | Agent workflows |
-| `GH_APP_PRIVATE_KEY` | GitHub App authentication | Integration workflows |
-
-### Repository Variables
-
-| Variable | Value | Purpose |
-|----------|-------|---------|
-| `INTEGRATION_REPO` | `stranske/integration-test` | Integration testing target |
-| `CONSUMER_REPOS` | JSON array | List of consumer repos for sync |
-| `SYNC_ENABLED` | `true`/`false` | Enable/disable auto-sync |
-
----
-
-## Troubleshooting Maintenance Workflows
-
-### Sync Not Creating PRs
-
-**Check:**
-1. `OWNER_PR_PAT` or `SERVICE_BOT_PAT` token valid and has repo permissions
-2. Consumer repo exists and accessible
-3. Sync manifest valid (run validation workflow)
-4. No existing open sync PR (closes old ones first)
-
----
-
-### Integration Tests Failing
-
-**Check:**
-1. Integration repo has same secrets as consumer repos
-2. Workflows synced correctly (no file permission issues)
-3. Integration repo clean (no stale test artifacts)
-4. API rate limits not exceeded
-
----
-
-### Auto-Merge Not Working
-
-**Check:**
-1. Required status checks all green
-2. PR has correct labels (`automation`, `workflows-sync`)
-3. No merge conflicts
-4. Branch protection rules allow auto-merge
-5. Actor has merge permissions
-
----
-
-### Dependabot PRs Not Auto-Labeled
-
-**Check:**
-1. PR opened by `dependabot[bot]`
-2. Workflow has `pull_request: [opened]` trigger
-3. Workflow has write permissions on PRs
-4. Label exists in repository
-
----
-
-## Contact & Support
-
-**For workflow issues:**
-- Create issue in Workflows repository
-- Tag with `maintenance` and `bug`
-- Include workflow name and run ID
-
-**For sync issues:**
-- Check integration test results first
-- Review sync PR in consumer repo
-- Check diff for unexpected changes
-
-**For access/permissions:**
-- Contact repository administrator
-- Verify in repository settings > Collaborators
-
----
-
-**Version History:**
-- 1.0 (January 11, 2026): Initial comprehensive guide
-
-**Maintained by:** [Workflows Repository](https://github.com/stranske/Workflows)
+## Workflows Repository Maintenance
+
+Workflows maintainers operate the shared jobs in the central repository. Use these references when a change affects your receiving repository.
+
+<a name="sync--distribution"></a>
+<a name="maint-68-sync-consumer-reposyml---sync-workflows-to-consumer-repos"></a>
+<a name="maint-69-sync-integration-repoyml---sync-to-integration-test-repo"></a>
+<a name="maint-71-merge-sync-prsyml---auto-merge-sync-prs"></a>
+<a name="maint-62-integration-consumeryml---integration-testing"></a>
+<a name="sync-manifest-management"></a>
+
+### Consumer sync and manifest changes
+
+Workflows owns the manifest and stages updates in consumer pull requests. Follow the canary and promotion procedure for the affected repositories. [Consumer maintenance and sync](https://github.com/stranske/Workflows/blob/main/docs/ops/CONSUMER_REPO_MAINTENANCE.md#sync-workflow-details).
+
+<a name="version-management"></a>
+<a name="maint-60-releaseyml---create-release"></a>
+<a name="maint-52-sync-dev-versionsyml---sync-dev-versions"></a>
+<a name="maint-sync-action-versionsyml---update-action-versions"></a>
+<a name="dependency-management"></a>
+<a name="renovate-dependency-and-lockfile-updates"></a>
+<a name="maint-auto-update-pypi-versionsyml---auto-update-pypi-packages"></a>
+<a name="dependency-pr-labels-and-lock-refresh"></a>
+<a name="shared-development-tool-pins"></a>
+<a name="maintenance-operations"></a>
+<a name="maint-39-test-llm-providersyml---test-llm-providers"></a>
+<a name="maint-45-cosmetic-repairyml---cosmetic-code-repairs"></a>
+<a name="maint-46-post-ciyml---post-ci-cleanup"></a>
+<a name="maint-47-disable-legacy-workflowsyml---disable-deprecated-workflows"></a>
+<a name="review-registered-workflows-after-retirement"></a>
+<a name="tool-version-freshness-report-central-only"></a>
+<a name="maint-52-validate-workflowsyml---workflow-validation"></a>
+<a name="label-guide-delivery-no-dedicated-workflow"></a>
+<a name="maint-66-monthly-audityml---monthly-repository-audit"></a>
+<a name="maint-71-auto-fix-integrationyml---auto-fix-integration-issues"></a>
+<a name="maint-72-fix-pr-body-conflictsyml---fix-pr-body-conflicts"></a>
+<a name="maint-coverage-guardyml---coverage-threshold-check"></a>
+
+### Versions, dependencies and maintenance jobs
+
+Check the central workflow catalog for the current job name and trigger. The integration guide explains how version selection works for reusable workflows and templates. [Workflow catalog](https://github.com/stranske/Workflows/blob/main/docs/ci/WORKFLOWS.md#autofix--maintenance). [Version selection](https://github.com/stranske/Workflows/blob/main/docs/INTEGRATION_GUIDE.md#versioning-strategy).
+
+<a name="health--quality"></a>
+<a name="health-40-repo-selfcheckyml---repository-self-check"></a>
+<a name="health-42-actionlintyml---workflow-linting"></a>
+<a name="ci-signature-fixtures-in-workflows"></a>
+<a name="health-44-gate-branch-protectionyml---branch-protection-validation"></a>
+<a name="health-50-security-scanyml---security-scanning"></a>
+<a name="health-67-integration-sync-checkyml---integration-sync-status"></a>
+<a name="health-70-validate-sync-manifestyml---sync-manifest-validation"></a>
+<a name="health-codex-auth-checkyml---codex-authentication-test"></a>
+<a name="health-keepalive-e2eyml---keepalive-end-to-end-test"></a>
+<a name="health-41-repo-healthyml---comprehensive-health-check"></a>
+<a name="workflow-monitoring--debugging"></a>
+<a name="using-workflow-logs"></a>
+<a name="testing-workflows-locally"></a>
+<a name="manual-workflow-dispatch"></a>
+<a name="troubleshooting-maintenance-workflows"></a>
+<a name="sync-not-creating-prs"></a>
+<a name="integration-tests-failing"></a>
+<a name="auto-merge-not-working"></a>
+<a name="dependabot-prs-not-auto-labeled"></a>
+
+### Health checks and troubleshooting
+
+Start with the affected run in the receiver’s Actions tab. For centrally managed checks, use the health inventory and the sync verification checklist. [Repository health checks](https://github.com/stranske/Workflows/blob/main/docs/ci/WORKFLOWS.md#repository-health-checks). [Sync verification checklist](https://github.com/stranske/Workflows/blob/main/docs/ops/CONSUMER_REPO_MAINTENANCE.md#verification-checklist).
+
+<a name="maintenance-best-practices"></a>
+<a name="before-syncing-to-consumer-repos"></a>
+<a name="after-major-changes"></a>
+<a name="regular-maintenance-schedule"></a>
+<a name="emergency-rollback"></a>
+<a name="required-secrets--configuration"></a>
+<a name="repository-secrets-workflows-repo"></a>
+<a name="repository-variables"></a>
+<a name="contact--support"></a>
+
+### Receiver setup and recovery
+
+Use the setup guide for receiver permissions and secrets. To reverse a delivered change, use a reviewed revert through the owning repository and check its receiving head. [Integration and required setup](https://github.com/stranske/Workflows/blob/main/docs/INTEGRATION_GUIDE.md#required-setup).

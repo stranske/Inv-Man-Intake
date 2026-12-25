@@ -1,0 +1,110 @@
+[
+  {
+    "file": "frtib-ipr-2025-05.pdf",
+    "page_index": 0,
+    "period_end": "2025-05-31",
+    "as_reported_value": 6.29,
+    "value": 0.0629,
+    "return_basis": "net",
+    "currency": "USD"
+  },
+  {
+    "file": "frtib-ipr-2025-06.pdf",
+    "page_index": 0,
+    "period_end": "2025-06-30",
+    "as_reported_value": 5.08,
+    "value": 0.0508,
+    "return_basis": "net",
+    "currency": "USD"
+  },
+  {
+    "file": "frtib-ipr-2025-07.pdf",
+    "page_index": 0,
+    "period_end": "2025-07-31",
+    "as_reported_value": 2.24,
+    "value": 0.0224,
+    "return_basis": "net",
+    "currency": "USD"
+  },
+  {
+    "file": "frtib-ipr-2025-08.pdf",
+    "page_index": 0,
+    "period_end": "2025-08-31",
+    "as_reported_value": 2.03,
+    "value": 0.0203,
+    "return_basis": "net",
+    "currency": "USD"
+  },
+  {
+    "file": "frtib-ipr-2025-09.pdf",
+    "page_index": 0,
+    "period_end": "2025-09-30",
+    "as_reported_value": 3.65,
+    "value": 0.0365,
+    "return_basis": "net",
+    "currency": "USD"
+  },
+  {
+    "file": "frtib-ipr-2025-10.pdf",
+    "page_index": 0,
+    "period_end": "2025-10-31",
+    "as_reported_value": 2.34,
+    "value": 0.0234,
+    "return_basis": "net",
+    "currency": "USD"
+  },
+  {
+    "file": "frtib-ipr-2025-11.pdf",
+    "page_index": 0,
+    "period_end": "2025-11-30",
+    "as_reported_value": 0.24,
+    "value": 0.0024,
+    "return_basis": "net",
+    "currency": "USD"
+  },
+  {
+    "file": "frtib-ipr-2025-12.pdf",
+    "page_index": 0,
+    "period_end": "2025-12-31",
+    "as_reported_value": 0.06,
+    "value": 0.0006,
+    "return_basis": "net",
+    "currency": "USD"
+  },
+  {
+    "file": "frtib-ipr-2026-01.pdf",
+    "page_index": 0,
+    "period_end": "2026-01-31",
+    "as_reported_value": 1.45,
+    "value": 0.0145,
+    "return_basis": "net",
+    "currency": "USD"
+  },
+  {
+    "file": "frtib-ipr-2026-02.pdf",
+    "page_index": 0,
+    "period_end": "2026-02-28",
+    "as_reported_value": -0.76,
+    "value": -0.0076,
+    "return_basis": "net",
+    "currency": "USD"
+  },
+  {
+    "file": "frtib-ipr-2026-03.pdf",
+    "page_index": 0,
+    "period_end": "2026-03-31",
+    "as_reported_value": -4.98,
+    "value": -0.0498,
+    "return_basis": "net",
+    "currency": "USD"
+  },
+  {
+    "file": "frtib-ipr-2026-04.pdf",
+    "page_index": 5,
+    "period_end": "2026-04-30",
+    "as_reported_value": 10.49,
+    "value": 0.1049,
+    "return_basis": "net",
+    "currency": "USD"
+  }
+]

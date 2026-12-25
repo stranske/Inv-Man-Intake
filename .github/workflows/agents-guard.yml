@@ -11,6 +11,7 @@ on:
       - reopened
       - synchronize
       - ready_for_review
+  # zizmor: ignore[dangerous-triggers] pull_request_target checks out trusted pull_request.base.sha only (enforced by validatePullRequestTargetSafety)
   pull_request_target:
     types:
       - labeled
@@ -64,7 +65,7 @@ jobs:
             }
             function routingLabelsFromRegistry(text) {
               // Parse only the canonical agents mapping, never execute registry contents.
-              const labels = new Set(['agent:auto', 'agent:copilot', 'agents:auto-pilot', 'agents:keepalive']);
+              const labels = new Set(['agent:auto', 'agent:copilot', 'agents:keepalive']);
               const agents = new Map();
               let inAgents = false;
               let sections = 0;
@@ -128,12 +129,14 @@ jobs:
       - name: Mint GitHub App Token
         if: steps.eligibility.outputs.should-run == 'true'
         id: app_token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
         continue-on-error: true
         with:
           client-id: ${{ secrets.WORKFLOWS_APP_ID || '0' }}
           private-key: ${{ secrets.WORKFLOWS_APP_PRIVATE_KEY || 'dummy' }}
           owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: read
 
       - name: Checkout base ref for safety validation
         if: >-
@@ -197,7 +200,7 @@ jobs:
           github.event_name == 'pull_request_target' &&
           steps.eligibility.outputs.should-run == 'true' &&
           steps.api_client_base.outputs.available != 'true'
-        uses: "stranske/Workflows/.github/actions/setup-api-client@2f66049fd4dd00dad6b9e3d95330367bcd9ef607" # v1.44.24
+        uses: "stranske/Workflows/.github/actions/setup-api-client@b6480b8b191f7443c0c69765e50c1f8873734eb7" # v1.52.19
         with:
           # named inputs, not the whole secrets context (see #3185)
           github_token: ${{ github.token }}
@@ -294,7 +297,7 @@ jobs:
           steps.eligibility.outputs.should-run == 'true' &&
           github.event_name == 'pull_request' &&
           steps.api_client_head.outputs.available != 'true'
-        uses: "stranske/Workflows/.github/actions/setup-api-client@2f66049fd4dd00dad6b9e3d95330367bcd9ef607" # v1.44.24
+        uses: "stranske/Workflows/.github/actions/setup-api-client@b6480b8b191f7443c0c69765e50c1f8873734eb7" # v1.52.19
         with:
           # named inputs, not the whole secrets context (see #3185)
           github_token: ${{ github.token }}
@@ -572,7 +575,7 @@ jobs:
             }
             function routingLabelsFromRegistry(text) {
               // Parse only the canonical agents mapping, never execute registry contents.
-              const labels = new Set(['agent:auto', 'agent:copilot', 'agents:auto-pilot', 'agents:keepalive']);
+              const labels = new Set(['agent:auto', 'agent:copilot', 'agents:keepalive']);
               const agents = new Map();
               let inAgents = false;
               let sections = 0;
@@ -856,7 +859,7 @@ jobs:
             }
             function routingLabelsFromRegistry(text) {
               // Parse only the canonical agents mapping, never execute registry contents.
-              const labels = new Set(['agent:auto', 'agent:copilot', 'agents:auto-pilot', 'agents:keepalive']);
+              const labels = new Set(['agent:auto', 'agent:copilot', 'agents:keepalive']);
               const agents = new Map();
               let inAgents = false;
               let sections = 0;

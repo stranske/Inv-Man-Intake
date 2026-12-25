@@ -1,6 +1,7 @@
 name: Keepalive Loop Reporter
 
 on:
+  # zizmor: ignore[dangerous-triggers] trusted default-branch sparse checkout only with persist-credentials false; no PR head checkout
   workflow_run:
     workflows: ["Agents Gate Followups"]
     types: [completed]
@@ -13,9 +14,6 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write
-  issues: write
-  actions: read
 
 jobs:
   resolve-target:
@@ -154,6 +152,11 @@ jobs:
       group: keepalive-loop-reporter-${{ needs.resolve-target.outputs.lock_pr_number }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      actions: read
     steps:
       - name: Checkout keepalive scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -234,7 +237,7 @@ jobs:
           github.event.workflow_run.conclusion != 'success' &&
           env.KEEPALIVE_APP_ID != '' &&
           env.KEEPALIVE_APP_PRIVATE_KEY != ''
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         continue-on-error: true
         env:
           KEEPALIVE_APP_ID: ${{ secrets.KEEPALIVE_APP_ID || '' }}
@@ -257,7 +260,7 @@ jobs:
           steps.reporter_keepalive_app_token.outputs.token == '' &&
           env.WORKFLOWS_APP_ID != '' &&
           env.WORKFLOWS_APP_PRIVATE_KEY != ''
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         env:
           WORKFLOWS_APP_ID: ${{ secrets.WORKFLOWS_APP_ID || '' }}
           WORKFLOWS_APP_PRIVATE_KEY: ${{ secrets.WORKFLOWS_APP_PRIVATE_KEY || '' }}
@@ -363,6 +366,26 @@ jobs:
             );
             core.info(`Originating worker execution evidence: ${workerEvidence}`);
             if (workerEvidence === 'unknown') {
+              // The one unknown that is not a failure: an attempt cancelled before any job
+              // existed (exact proof in keepalive_worker_evidence.js). Everything else that
+              // is unknown still fails closed below.
+              const { getCancelledBeforeStartEvidence } =
+                require('./.github/scripts/keepalive_worker_evidence.js');
+              const startEvidence = await getCancelledBeforeStartEvidence(
+                github, context.repo.owner, context.repo.repo, run.id, run.run_attempt || 1,
+                run.head_sha || ''
+              );
+              if (startEvidence === 'cancelled-before-start') {
+                const why = `upstream run ${run.id} attempt ${run.run_attempt || 1} ` +
+                  'was cancelled before any job started (0 jobs)';
+                core.notice(`Keepalive reporter not applicable: ${why}`);
+                await core.summary
+                  .addHeading('Keepalive reporter: not applicable', 3)
+                  .addRaw(`${why}; no authority receipt was prepared and no keepalive ` +
+                    'state was marked running by that attempt.\n')
+                  .write();
+                return;
+              }
               core.setFailed('Originating worker execution evidence is unknown; retry this reporter');
               return;
             }

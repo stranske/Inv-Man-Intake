@@ -8,7 +8,7 @@ from collections.abc import Iterable
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, get_args
+from typing import Any, Literal, get_args
 
 ValidationState = Literal[
     "pending_triage",
@@ -64,6 +64,12 @@ class ValidationQueueItem:
     created_at: str
     updated_at: str
     events: tuple[QueueEvent, ...] = ()
+    # Optional JSON evidence for the escalation (e.g. performance comparison counts and
+    # source references). Omitted from the artifact when absent, so older files reload.
+    details: dict[str, Any] | None = None
+    # Submitted document the item is about, for document-scoped reasons; ``None`` for
+    # package-scoped reasons. Omitted from the artifact when absent, so older files reload.
+    document_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -81,11 +87,18 @@ class ValidationQueueRow:
 
 
 def create_queue_item(
-    *, item_id: str, package_id: str, escalation_reason: str
+    *,
+    item_id: str,
+    package_id: str,
+    escalation_reason: str,
+    details: dict[str, Any] | None = None,
+    document_id: str | None = None,
 ) -> ValidationQueueItem:
     """Create an unowned queue item in pending triage state."""
 
     _require_non_empty(item_id=item_id, package_id=package_id, escalation_reason=escalation_reason)
+    if document_id is not None and not document_id.strip():
+        raise ValidationWorkflowError("document_id must be non-empty when provided")
     timestamp = _utc_now()
     return ValidationQueueItem(
         item_id=item_id,
@@ -97,6 +110,8 @@ def create_queue_item(
         created_at=timestamp,
         updated_at=timestamp,
         events=(),
+        details=details,
+        document_id=document_id,
     )
 
 
@@ -255,32 +270,54 @@ def _require_non_empty(*, item_id: str, package_id: str, escalation_reason: str)
 QUEUE_ARTIFACT_SCHEMA = "validation-queue/v1"
 
 
-def queue_replay_key(package_id: str, escalation_reason: str) -> str:
-    """Stable identity across run IDs and replays; pair encoding avoids delimiter collisions."""
+def queue_replay_key(
+    package_id: str, escalation_reason: str, document_id: str | None = None
+) -> str:
+    """Stable identity across run IDs and replays; JSON encoding avoids delimiter collisions.
+
+    Package-scoped reasons keep the original ``[package_id, reason]`` identity. Document-scoped
+    reasons add the document ID, so two documents with the same reason stay separate items.
+    """
     _require_non_empty(item_id="replay", package_id=package_id, escalation_reason=escalation_reason)
-    key = json.dumps([package_id, escalation_reason], ensure_ascii=False, separators=(",", ":"))
+    parts = [package_id, escalation_reason]
+    if document_id is not None:
+        if not document_id.strip():
+            raise ValidationWorkflowError("document_id must be non-empty when provided")
+        parts.append(document_id)
+    key = json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
     return "validation:" + hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+def _replay_identity(
+    package_id: str, escalation_reason: str, document_id: str | None
+) -> tuple[str, str, str]:
+    return (package_id, escalation_reason, document_id or "")
 
 
 def write_validation_queue(path: Path, items: Iterable[ValidationQueueItem]) -> None:
     """Write a local versioned handoff, retaining ownership and the complete event history."""
-    unique: dict[tuple[str, str], ValidationQueueItem] = {}
+    unique: dict[tuple[str, str, str], ValidationQueueItem] = {}
     for item in items:
-        key = (item.package_id, item.escalation_reason)
+        key = _replay_identity(item.package_id, item.escalation_reason, item.document_id)
         if key in unique and unique[key] != item:
             raise ValidationWorkflowError("Conflicting queue records for the same replay key")
         unique[key] = item
     payload = {
         "schema_version": QUEUE_ARTIFACT_SCHEMA,
-        "items": [
-            {**asdict(unique[key]), "events": [asdict(event) for event in unique[key].events]}
-            for key in sorted(unique)
-        ],
+        "items": [_queue_item_payload(unique[key]) for key in sorted(unique)],
     }
     # Use the same decoder before publication, so the writer cannot create an invalid handoff.
     _decode_validation_queue(payload)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _queue_item_payload(item: ValidationQueueItem) -> dict[str, Any]:
+    payload = {**asdict(item), "events": [asdict(event) for event in item.events]}
+    for optional in ("details", "document_id"):
+        if payload[optional] is None:
+            del payload[optional]
+    return payload
 
 
 def load_validation_queue(path: Path) -> tuple[ValidationQueueItem, ...]:
@@ -298,13 +335,25 @@ def _decode_validation_queue(payload: object) -> tuple[ValidationQueueItem, ...]
     if payload["schema_version"] != QUEUE_ARTIFACT_SCHEMA or not isinstance(payload["items"], list):
         raise ValidationWorkflowError("Unsupported validation queue schema or items")
     items = []
-    keys: set[tuple[str, str]] = set()
+    keys: set[tuple[str, str, str]] = set()
     ids: set[str] = set()
     fields = set(ValidationQueueItem.__dataclass_fields__)
+    optional_fields = {"details", "document_id"}
+    required_fields = fields - optional_fields
     event_fields = set(QueueEvent.__dataclass_fields__)
     for raw in payload["items"]:
-        if not isinstance(raw, dict) or set(raw) != fields:
+        if not isinstance(raw, dict) or not required_fields <= set(raw) or not set(raw) <= fields:
             raise ValidationWorkflowError("Invalid queue item fields")
+        raw = {"details": None, "document_id": None, **raw}
+        document_id = raw["document_id"]
+        if document_id is not None and (
+            not isinstance(document_id, str) or not document_id.strip()
+        ):
+            raise ValidationWorkflowError("Queue item document_id must be a non-empty string")
+        if raw.get("details") is not None and not (
+            isinstance(raw["details"], dict) and all(isinstance(key, str) for key in raw["details"])
+        ):
+            raise ValidationWorkflowError("Queue item details must be an object")
         for key in ("item_id", "package_id", "escalation_reason", "created_at", "updated_at"):
             if not isinstance(raw[key], str) or not raw[key].strip():
                 raise ValidationWorkflowError(f"Queue item {key} must be a non-empty string")
@@ -345,7 +394,7 @@ def _decode_validation_queue(payload: object) -> tuple[ValidationQueueItem, ...]
                 raise ValidationWorkflowError("Queue event timestamps are out of order or bounds")
             previous_at = event_at
             events.append(QueueEvent(**event))
-        replay_key = (raw["package_id"], raw["escalation_reason"])
+        replay_key = _replay_identity(raw["package_id"], raw["escalation_reason"], document_id)
         if replay_key in keys or raw["item_id"] in ids:
             raise ValidationWorkflowError("Duplicate queue replay key or item identity")
         keys.add(replay_key)

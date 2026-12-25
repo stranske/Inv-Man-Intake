@@ -614,12 +614,18 @@ def _resolve_fund_id(
     if unique_matches:
         return unique_matches[0]
 
-    # Keep legacy fallback IDs unless another firm already owns the ID.
+    # Keep legacy fallback IDs unless another firm or another fund under this firm owns the ID.
     existing = core_repository.get_fund(fallback_id)
-    if existing is not None and existing.firm_id != firm_id:
-        fallback_id = f"{fallback_id}__{firm_id}"
-        if core_repository.get_fund(fallback_id) is not None:
-            raise ValueError(f"fallback fund_id={fallback_id!r} is already in use")
+    if existing is not None:
+        if existing.firm_id != firm_id:
+            fallback_id = f"{fallback_id}__{firm_id}"
+            if core_repository.get_fund(fallback_id) is not None:
+                raise ValueError(f"fallback fund_id={fallback_id!r} is already in use")
+        elif not _fund_has_alias(existing, normalized):
+            raise ValueError(
+                f"fallback fund_id={fallback_id!r} is already in use by "
+                f"fund_name={existing.fund_name!r} under firm_id={firm_id!r}"
+            )
     return fallback_id
 
 

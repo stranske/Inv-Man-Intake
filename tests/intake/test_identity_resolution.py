@@ -540,3 +540,105 @@ def test_occupied_scoped_fallback_cannot_capture_unrelated_fund() -> None:
     assert repository.count_core_rows() == (2, 2, 2)
     with pytest.raises(KeyError, match="unknown package_id=pkg_beta_global"):
         service.get_record("pkg_beta_global")
+
+
+def test_same_firm_fallback_fund_id_collision_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixture_bundle = json.loads(
+        Path("tests/fixtures/intake/pdf_primary_bundle.json").read_text(encoding="utf-8")
+    )
+    service = IngestionService()
+    connection = sqlite3.connect(":memory:")
+    repository = CoreRepository(connection)
+    repository.ensure_core_schema()
+    store = InMemoryDocumentStore()
+
+    income = copy.deepcopy(fixture_bundle)
+    income["package_id"] = "pkg_north_ridge_income_001"
+    income["metadata"]["fund_name"] = "Income"
+    income["metadata"]["fund_id"] = "fund_global_opportunities"
+    income["files"][0]["document_id"] = "doc_income_001"
+
+    first = register_intake_bundle(income, service, repository, store)
+    assert first.accepted
+    (income_version,) = first.persisted_documents
+    original_fund = repository.get_fund("fund_global_opportunities")
+    assert original_fund is not None
+    assert original_fund.fund_name == "Income"
+    original_rows = tuple(connection.iterdump())
+
+    put_calls: list[tuple[str, str]] = []
+    real_put = store.put
+
+    def _recording_put(
+        document_key: str,
+        file_name: str,
+        content: bytes,
+        received_at: str,
+    ):
+        put_calls.append((document_key, file_name))
+        return real_put(document_key, file_name, content, received_at)
+
+    monkeypatch.setattr(store, "put", _recording_put)
+
+    colliding = copy.deepcopy(fixture_bundle)
+    colliding["package_id"] = "pkg_north_ridge_global_001"
+    colliding["metadata"]["fund_name"] = "Global Opportunities"
+    colliding["metadata"].pop("fund_id", None)
+    colliding["files"][0]["document_id"] = "doc_global_001"
+
+    second = register_intake_bundle(colliding, service, repository, store)
+
+    assert not second.accepted
+    (error,) = second.errors
+    assert error.code == "identity_resolution_error"
+    assert error.path == "metadata"
+    assert "fallback fund_id='fund_global_opportunities'" in error.message
+    assert second.persisted_documents == ()
+    assert put_calls == []
+    assert repository.get_fund("fund_global_opportunities") == original_fund
+    assert repository.count_core_rows() == (1, 1, 1)
+    assert tuple(connection.iterdump()) == original_rows
+    assert store.list_versions(income_version.document_key) == (income_version,)
+    assert store.list_versions("fund_global_opportunities/doc_global_001") == ()
+    with pytest.raises(KeyError, match="unknown package_id=pkg_north_ridge_global_001"):
+        service.get_record("pkg_north_ridge_global_001")
+
+    monkeypatch.undo()
+
+    alias_bundle = copy.deepcopy(fixture_bundle)
+    alias_bundle["package_id"] = "pkg_north_ridge_income_alias_001"
+    alias_bundle["metadata"]["fund_name"] = "Income LP"
+    alias_bundle["metadata"].pop("fund_id", None)
+    alias_bundle["files"][0]["document_id"] = "doc_income_alias_001"
+
+    alias_result = register_intake_bundle(alias_bundle, service, repository, store)
+    assert alias_result.accepted
+    assert service.get_record("pkg_north_ridge_income_alias_001").fund_id == (
+        "fund_global_opportunities"
+    )
+    updated_income = repository.get_fund("fund_global_opportunities")
+    assert updated_income is not None
+    assert updated_income.fund_name == "Income"
+    income_aliases = json.loads(updated_income.aliases_json or "[]")
+    assert {"name": "Income", "normalized": "income"} in income_aliases
+    assert {"name": "Income LP", "normalized": "income"} in income_aliases
+    assert repository.count_core_rows() == (1, 1, 2)
+
+    distinct = copy.deepcopy(fixture_bundle)
+    distinct["package_id"] = "pkg_north_ridge_global_distinct_001"
+    distinct["metadata"]["fund_name"] = "Global Opportunities"
+    distinct["metadata"]["fund_id"] = "fund_global_opportunities_distinct"
+    distinct["files"][0]["document_id"] = "doc_global_distinct_001"
+
+    distinct_result = register_intake_bundle(distinct, service, repository, store)
+    assert distinct_result.accepted
+    assert service.get_record("pkg_north_ridge_global_distinct_001").fund_id == (
+        "fund_global_opportunities_distinct"
+    )
+    distinct_fund = repository.get_fund("fund_global_opportunities_distinct")
+    assert distinct_fund is not None
+    assert distinct_fund.fund_name == "Global Opportunities"
+    assert repository.count_core_rows() == (1, 2, 3)
+    connection.close()

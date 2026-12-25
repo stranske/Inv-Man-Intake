@@ -25,15 +25,18 @@ on:
           - apply
           - format
 
-concurrency:
-  group: >-
-    agents-issue-optimizer-${{
-    github.repository }}-${{
-    github.event.issue.number || github.event.inputs.issue_number || github.run_id }}
-  cancel-in-progress: false
-
 jobs:
   optimize_issue:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'issues' && github.event.action == 'labeled' &&
+       contains(fromJSON('["agents:optimize","agents:apply-suggestions","agents:format"]'), github.event.label.name))
+    concurrency:
+      group: >-
+        agents-issue-optimizer-${{
+        github.repository }}-${{
+        github.event.issue.number || github.event.inputs.issue_number || github.run_id }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       issues: write
@@ -66,14 +69,13 @@ jobs:
               return 1
             fi
             if jq -e '[.labels[].name] | any(
-                . == "agents:auto-pilot" or
                 . == "agents:auto-pilot-pause" or
                 . == "needs-human" or
                 . == "tracker:durable" or
                 . == "automated" or
                 . == "wontfix"
               )' /tmp/format-eligibility.json >/dev/null; then
-              echo "Skipping format: issue is held, exempt, or owned by auto-pilot."
+              echo "Skipping format: issue is held or exempt."
               return 1
             fi
             if jq -er '.author.login // ""' /tmp/format-eligibility.json \
@@ -118,34 +120,16 @@ jobs:
               echo "issue_number=$DISPATCH_ISSUE_NUMBER"
               echo "should_run=$should_run"
             } >> "$GITHUB_OUTPUT"
-          elif [[ "$LABEL_NAME" == "agents:optimize" ]]; then
-            # Skip if auto-pilot label is present (auto-pilot runs optimizer inline)
-            # Use pipefail to ensure gh errors cause check to fail-closed
-            if gh issue view "$EVENT_ISSUE_NUMBER" --json labels \
-                --jq '.labels[].name' | grep -qx 'agents:auto-pilot'; then
-              echo "should_run=false" >> "$GITHUB_OUTPUT"
-              echo "Skipping: auto-pilot label present (runs inline)"
-            else
-              {
-                echo "phase=analyze"
-                echo "issue_number=$EVENT_ISSUE_NUMBER"
-                echo "should_run=true"
-              } >> "$GITHUB_OUTPUT"
+          elif [[ "$LABEL_NAME" == "agents:optimize" || "$LABEL_NAME" == "agents:apply-suggestions" ]]; then
+            phase=analyze
+            if [[ "$LABEL_NAME" == "agents:apply-suggestions" ]]; then
+              phase=apply
             fi
-          elif [[ "$LABEL_NAME" == "agents:apply-suggestions" ]]; then
-            # Skip if auto-pilot label is present (auto-pilot manages this label for state)
-            # Use pipefail to ensure gh errors cause check to fail-closed
-            if gh issue view "$EVENT_ISSUE_NUMBER" --json labels \
-                --jq '.labels[].name' | grep -qx 'agents:auto-pilot'; then
-              echo "should_run=false" >> "$GITHUB_OUTPUT"
-              echo "Skipping: auto-pilot label present (manages apply inline)"
-            else
-              {
-                echo "phase=apply"
-                echo "issue_number=$EVENT_ISSUE_NUMBER"
-                echo "should_run=true"
-              } >> "$GITHUB_OUTPUT"
-            fi
+            {
+              echo "phase=$phase"
+              echo "issue_number=$EVENT_ISSUE_NUMBER"
+              echo "should_run=true"
+            } >> "$GITHUB_OUTPUT"
           elif [[ "$LABEL_NAME" == "agents:format" ]]; then
             if format_issue_is_eligible "$EVENT_ISSUE_NUMBER"; then
               {
@@ -169,10 +153,15 @@ jobs:
         id: app_token
         if: steps.check.outputs.should_run == 'true'
         continue-on-error: true
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         with:
           client-id: ${{ secrets.WORKFLOWS_APP_ID }}
           private-key: ${{ secrets.WORKFLOWS_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-actions: write
+          permission-contents: read
+          permission-issues: write
 
       - name: Select Token
         id: token
@@ -289,7 +278,7 @@ jobs:
             REPO="${{ github.repository }}"
             DOCS_URL="https://github.com/${REPO}"
             DOCS_URL+="/blob/${DEFAULT_BRANCH}/WORKFLOW_USER_GUIDE.md"
-            DOCS_URL+="#auto-pilot-recovery-procedures"
+            DOCS_URL+="#issue-format-hold-recovery-procedures"
             printf '%s\n' \
               "## ⚠️ Optimizer Paused" \
               "" \
@@ -305,7 +294,7 @@ jobs:
               "3. If issue body is corrupted, close and recreate with clean body" \
               "4. Remove \`agents:auto-pilot-pause\` label to retry after fixing" \
               "" \
-              "Auto-pilot has been paused. See [recovery procedures](${DOCS_URL})." \
+              "The optimizer is paused for this issue. See [recovery procedures](${DOCS_URL})." \
               > /tmp/recursion_guard_comment.md
             sed -i "s/__COUNT__/${count}/g" /tmp/recursion_guard_comment.md
             gh issue comment "$ISSUE_NUMBER" --body-file /tmp/recursion_guard_comment.md
@@ -468,7 +457,9 @@ jobs:
 
           # Conservative defaults; can be tuned later.
           threshold = 0.82
-          store = issue_dedup.build_issue_vector_store(open_issues)
+          issue_number = issue['number']
+          candidates = [candidate for candidate in open_issues if candidate.get('number') != issue_number]
+          store = issue_dedup.build_issue_vector_store(candidates)
           if store is None:
               raise SystemExit(0)
 

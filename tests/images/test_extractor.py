@@ -116,3 +116,124 @@ def test_extract_visual_artifacts_skips_pdf_image_objects_without_stream_bytes()
 def test_extract_visual_artifacts_rejects_unsupported_extension() -> None:
     with pytest.raises(UnsupportedVisualSourceError, match="unsupported visual source type"):
         extract_visual_artifacts(source_doc_id="doc_1", file_name="notes.txt", content=b"x")
+
+
+def _reordered_pptx_fixture_bytes() -> bytes:
+    slide_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide"
+    image_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
+    presentation = (
+        '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<p:sldIdLst><p:sldId id="256" r:id="rId7"/><p:sldId id="257" r:id="rId2"/>'
+        "</p:sldIdLst></p:presentation>"
+    )
+    presentation_rels = (
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        f'<Relationship Id="rId2" Type="{slide_type}" Target="slides/slide2.xml"/>'
+        f'<Relationship Id="rId7" Type="{slide_type}" Target="/ppt/slides/slide7.xml"/>'
+        "</Relationships>"
+    )
+    empty_slide = '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>'
+
+    def image_rels(rel_id: str, target: str) -> str:
+        return (
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            f'<Relationship Id="{rel_id}" Type="{image_type}" Target="{target}"/>'
+            "</Relationships>"
+        )
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, mode="w") as archive:
+        archive.writestr("ppt/presentation.xml", presentation)
+        archive.writestr("ppt/_rels/presentation.xml.rels", presentation_rels)
+        # Unreferenced slide1 and slide9 parts must yield no visual artifacts.
+        archive.writestr("ppt/slides/slide1.xml", empty_slide)
+        archive.writestr(
+            "ppt/slides/_rels/slide1.xml.rels", image_rels("rId1", "../media/orphan1.png")
+        )
+        archive.writestr("ppt/slides/slide2.xml", empty_slide)
+        archive.writestr(
+            "ppt/slides/_rels/slide2.xml.rels", image_rels("rIdImg2", "../media/image2.jpg")
+        )
+        archive.writestr("ppt/slides/slide7.xml", empty_slide)
+        archive.writestr(
+            "ppt/slides/_rels/slide7.xml.rels", image_rels("rIdImg7", "/ppt/media/image7.png")
+        )
+        archive.writestr("ppt/slides/slide9.xml", empty_slide)
+        archive.writestr(
+            "ppt/slides/_rels/slide9.xml.rels", image_rels("rId9", "../media/orphan9.png")
+        )
+        archive.writestr("ppt/media/orphan1.png", b"orphan-1")
+        archive.writestr("ppt/media/image2.jpg", b"slide2-jpg")
+        archive.writestr("ppt/media/image7.png", b"slide7-png")
+        archive.writestr("ppt/media/orphan9.png", b"orphan-9")
+    return buffer.getvalue()
+
+
+def test_extract_visual_artifacts_from_pptx_follows_presentation_order_and_excludes_unreferenced_slides() -> (
+    None
+):
+    from inv_man_intake.extraction.providers.pptx_primary import PptxPrimaryExtractionProvider
+
+    content = _reordered_pptx_fixture_bytes()
+    artifacts = extract_visual_artifacts(
+        source_doc_id="doc_pptx_reordered",
+        file_name="reordered_deck.pptx",
+        content=content,
+    )
+
+    assert len(artifacts) == 2
+    assert artifacts[0].source.slide_number == 1
+    assert artifacts[0].source.source_ref == "rIdImg7"
+    assert artifacts[0].mime_type == "image/png"
+    assert artifacts[0].content == b"slide7-png"
+    assert artifacts[0].storage_path == "artifacts/doc_pptx_reordered/pptx/slide-1/image7.png"
+
+    assert artifacts[1].source.slide_number == 2
+    assert artifacts[1].source.source_ref == "rIdImg2"
+    assert artifacts[1].mime_type == "image/jpeg"
+    assert artifacts[1].content == b"slide2-jpg"
+    assert artifacts[1].storage_path == "artifacts/doc_pptx_reordered/pptx/slide-2/image2.jpg"
+
+    ordered = PptxPrimaryExtractionProvider.ordered_slides(content)
+    assert (
+        extract_visual_artifacts(
+            source_doc_id="doc_pptx_reordered",
+            file_name="reordered_deck.pptx",
+            content=content,
+            ordered_slides=ordered,
+        )
+        == artifacts
+    )
+
+
+def test_extract_visual_artifacts_from_pptx_empty_presentation_slide_list_excludes_orphans() -> (
+    None
+):
+    image_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, mode="w") as archive:
+        archive.writestr(
+            "ppt/presentation.xml",
+            '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+            "<p:sldIdLst/></p:presentation>",
+        )
+        archive.writestr(
+            "ppt/_rels/presentation.xml.rels",
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>',
+        )
+        archive.writestr(
+            "ppt/slides/_rels/slide1.xml.rels",
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            f'<Relationship Id="rId1" Type="{image_type}" Target="../media/orphan.png"/>'
+            "</Relationships>",
+        )
+        archive.writestr("ppt/media/orphan.png", b"orphan-png")
+
+    artifacts = extract_visual_artifacts(
+        source_doc_id="doc_pptx_empty",
+        file_name="empty_deck.pptx",
+        content=buffer.getvalue(),
+    )
+
+    assert artifacts == ()

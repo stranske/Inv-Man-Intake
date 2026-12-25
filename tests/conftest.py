@@ -3,10 +3,28 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+
+
+def ensure_extraction_doc_lineage() -> None:
+    """Match ``scripts/emit_reference_run.sh``: production PDF ingest needs Doc-Lineage."""
+
+    try:
+        import doc_lineage.extract  # noqa: F401
+    except ModuleNotFoundError:
+        if os.environ.get("CI") == "true":
+            subprocess.check_call(
+                [sys.executable, "-m", "pip", "install", "-e", ".[extraction-doc-lineage]"],
+            )
+            import doc_lineage.extract  # noqa: F401
+        else:
+            pytest.importorskip("doc_lineage.extract")
 
 
 @pytest.hookimpl(optionalhook=True)
@@ -34,6 +52,11 @@ _HEADLESS_REFERENCE_FILES = (
     "summit_arc_track_record.xlsx",
 )
 _EXTRACTION_FIXTURE_ROOT = Path("tests/fixtures/extraction")
+# Production runs route PDFs to Doc-Lineage, so stage the conforming PDF under
+# the bundle's file name; the pseudo-PDF of that name is the smoke-only corpus.
+_HEADLESS_REFERENCE_SOURCES = {
+    "summit_arc_investment_update.pdf": "summit_arc_investment_update_conforming.pdf",
+}
 
 
 def stage_headless_reference_bundle(tmp_path: Path) -> Path:
@@ -46,7 +69,8 @@ def stage_headless_reference_bundle(tmp_path: Path) -> Path:
         entry for entry in payload["files"] if entry["file_name"] in _HEADLESS_REFERENCE_FILES
     ]
     for file_name in _HEADLESS_REFERENCE_FILES:
-        shutil.copyfile(_EXTRACTION_FIXTURE_ROOT / file_name, bundle_root / file_name)
+        source = _HEADLESS_REFERENCE_SOURCES.get(file_name, file_name)
+        shutil.copyfile(_EXTRACTION_FIXTURE_ROOT / source, bundle_root / file_name)
     bundle_path = bundle_root / "reference_bundle.json"
     bundle_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return bundle_path

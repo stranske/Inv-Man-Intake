@@ -156,7 +156,7 @@ def _normalize_provenance(
     source_kind = provenance.source_kind.strip()
     if source_kind not in _PROVENANCE_SOURCE_KINDS:
         raise ValueError(
-            f"{component_id}.provenance.source_kind must be one of " "document, workbook, analyst"
+            f"{component_id}.provenance.source_kind must be one of document, workbook, analyst"
         )
     reference = provenance.reference.strip()
     if not reference:

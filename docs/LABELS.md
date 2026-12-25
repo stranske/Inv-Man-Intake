@@ -18,13 +18,12 @@ This document describes all labels that trigger automated workflows or affect CI
 | `agent:rate-limited` | Auto-applied | Marks a PR as backing off from a rate-limit failure
 | ~~`agent:codex-invite`~~ | *(deprecated)* | No workflow, script, or tool references this label by name; the generic `agent:<name>-invite` mechanism in `reusable-agents-issue-bridge.yml` still works but this specific label is unmaintained — see detail section below
 | `agent:needs-attention` | Auto-applied | Indicates agent needs human intervention
-| `status:ready` | Issue labeled | Marks issue as ready for agent processing
+| `status:ready` | Issue labeled | Historical Belt readiness marker; carries no current issue-start trigger
 | `agents:format` | Issue labeled | Direct issue formatting
 | `agents:formatted` | Auto-applied | Indicates issue has been formatted
 | `agents:optimize` | Issue labeled | Analyzes issue and posts suggestions
 | `agents:apply-suggestions` | Issue labeled | Applies optimization suggestions
-| `agents:auto-pilot` | Issue labeled | Runs issue-to-PR automation
-| `agents:auto-pilot-pause` | Issue labeled | Pauses auto-pilot dispatch
+| `agents:auto-pilot-pause` | Issue labeled | Format-guard hold: the issue body does not validate against AGENT_ISSUE_FORMAT; the opener lane rewrites it and clears the label (name kept from the retired Auto-Pilot)
 | `agents:paused` | PR labeled | Pauses keepalive loop on PR
 | `agents:keepalive` | PR labeled | Enables keepalive loop on PR
 | `agents:local-loop` | PR labeled (local automation) | The local Orchestrator keepalive loop owns the PR; hosted keepalive stays off it
@@ -32,14 +31,14 @@ This document describes all labels that trigger automated workflows or affect CI
 | `needs-human` | Issue or PR labeled | Blocks automation until a human clears the blocker
 | `security:bypass-guard` | Issue or PR labeled | Bypasses prompt-injection guard after explicit approval
 | `agents:allow-change` | PR labeled | Allows guarded automation changes that require explicit permission
-| `automerge` | PR labeled | Marks a completed agent PR for guarded automerge
+| `automerge` | PR labeled | Marks a completed agent PR for Gate Followups' guarded merge
 | `runtime-ac` / runtime verification labels | PR labeled | Blocks external auto-merge until local Orchestrator runtime AC checks pass
-| `status:in-progress` | Issue labeled | Marks an issue claimed by the belt dispatcher/worker
+| `status:in-progress` | Issue labeled | Records an existing legacy Belt claim; merge or the applicable sweep can clear it
 | `from:<agent>` | PR labeled | Records the automation agent that produced the PR
-| `runner:<agent>` | Issue labeled | Selects an auto-pilot runner without triggering issue intake
+| `runner:<agent>` | Issue labeled | Retired with Auto-Pilot (#5379): no live workflow reads it
 | `verify:checkbox` | PR labeled | Runs verifier checkbox mode after merge
 | `verify:evaluate` | PR labeled | Runs verifier evaluation mode after merge
-| `verify:pr-handoff` | Issue labeled | Auto-pilot recorded a PR-bound verification handoff
+| `verify:pr-handoff` | Issue labeled | Retired with Auto-Pilot (#5379): nothing writes or reads it
 | `verify:compare` | PR labeled | Runs verifier comparison mode after merge
 | `verify:create-issue` | PR labeled | Creates follow-up issue from verification
 | `verify:create-new-pr` | PR labeled | Creates follow-up issue and PR from verification
@@ -130,7 +129,7 @@ This document describes all labels that trigger automated workflows or affect CI
 
 **Lifecycle:** Applied at issue claim / PR creation by an opener that already has Claude capacity. Removed when work completes (PR merged or issue closed). Co-applied with `agents:keepalive` on the PR so keepalive is enabled.
 
-**Workflow:** `agents-auto-label.yml`, `agents-81-gate-followups.yml`, `agents-guard.yml`, `reusable-pr-context.yml`; runner is `reusable-claude-run.yml` per `.github/agents/registry.yml`.
+**Workflow:** `agents-auto-label.yml`, `agents-81-gate-followups.yml` and `agents-guard.yml`. Agents 80 calls [the Workflows-hosted PR-context reusable](https://github.com/stranske/Workflows/blob/main/.github/workflows/reusable-pr-context.yml) for PR metadata. The runner is `reusable-claude-run.yml` per `.github/agents/registry.yml`.
 
 ---
 
@@ -206,9 +205,11 @@ This document describes all labels that trigger automated workflows or affect CI
 - When `agent:auto` is present, a co-present concrete `agent:<name>` label seeds the first round's agent, and the delegation policy decides after that; `agent:auto` always wins
 - Existing delegation state improves switch decisions, but the initial-selection path can choose an agent without a concrete label
 
+**Issue intake:** intake reads `auto` from the one non-agent label list (`NON_AGENT_LABEL_SUFFIXES` in `.github/scripts/agent_registry.js`), so `agent:auto` beside `agent:codex` starts the bridge for `codex`. `agent:auto` alone starts it for the route-weights chooser's agent.
+
 **Lifecycle:** Applied at PR creation by the opener lane, alongside the concrete `agent:<name>` label that records which seat opened the PR, or manually or by the closer when a PR is capacity-stuck. The delegation policy reads it on keepalive ticks and either keeps the current runner choice or switches the runner decision for that dispatch.
 
-**Workflow:** `agents-auto-label.yml`, `reusable-pr-context.yml`, `agents-capability-check.yml`, `agents-guard.yml`; policy implementation is `.github/scripts/agent_delegation_policy.js`.
+**Workflow:** `agents-auto-label.yml`, `agents-capability-check.yml` and `agents-guard.yml`. Agents 80 calls [the Workflows-hosted PR-context reusable](https://github.com/stranske/Workflows/blob/main/.github/workflows/reusable-pr-context.yml) for PR metadata. The policy is implemented in `.github/scripts/agent_delegation_policy.js`.
 
 ---
 
@@ -274,14 +275,7 @@ This document describes all labels that trigger automated workflows or affect CI
 
 **Applies to:** Issues
 
-**Trigger:** When applied to an issue that also has `agents:auto-pilot`
-
-**Effect:**
-1. Overrides the agent that auto-pilot will use (`runner:claude`, `runner:codex`, etc.)
-2. Auto-pilot reads this label during capability/check-pr steps and adds the matching `agent:<name>` label when it dispatches the belt
-3. Does **not** trigger the issue intake workflow by itself, so manual `agent:<name>` behavior is unaffected
-
-**Workflow:** `agents-auto-pilot.yml`
+**Status:** Retired with Auto-Pilot (#5379). It selected the runner Auto-Pilot used; no live workflow reads it now, and it never triggered issue intake.
 
 ---
 
@@ -293,10 +287,12 @@ This document describes all labels that trigger automated workflows or affect CI
 
 **Effect:**
 1. Signals that human intervention is required
-2. Agent processing is paused until addressed
+2. Does not stop hosted keepalive (unlike `needs-human`), so a later agent round can still clear the
+   failure; keepalive removes the label it applied itself once a round succeeds
 3. Typically applied when:
    - Agent encounters an error
-   - CI checks fail repeatedly
+   - CI checks fail repeatedly (autofix in `agents-81-gate-followups.yml` adds it when its attempts
+     for a head are exhausted)
    - Agent requests clarification
 
 **Action Required:** Review the issue/PR, address concerns, and remove the label to resume agent processing.
@@ -309,16 +305,9 @@ This document describes all labels that trigger automated workflows or affect CI
 
 **Applies to:** Issues
 
-**Trigger:** When applied to an issue with agent labels
-
-**Effect:**
-1. Marks the issue as ready for agent processing
-2. Used in conjunction with `agent:codex` to signal readiness
-3. May trigger the next step in the agent automation pipeline
-
-**Workflow:** `agents-issue-intake.yml` handles ordinary agent intake. The
-separate `agents:auto-pilot` route dispatches Agents 71 and the Agents 72
-wrapper when end-to-end automation is requested.
+**Status:** Historical readiness marker from the retired Belt. It supplies no issue-start
+authorization, including on an issue with `agent:codex`. The [shared opener](https://github.com/stranske/Workflows/blob/main/docs/ops/LOCAL_LANES.md#lanes-overview)
+owns current issue admission and starts.
 
 ---
 
@@ -460,6 +449,8 @@ These labels trigger the post-merge verifier workflow on a merged PR.
 
 **Effect:** Runs an LLM evaluation of the work and posts a report with optional follow-up issues.
 
+**Who applies it:** a person, by hand. Auto-Pilot used to add it after merge and was retired in #5379; no workflow applies it now. The closer lane (`closer-core`) labels merged agent PRs `verify:compare` instead.
+
 **CI failure hard gate:** If any polled CI workflow concludes `failure` on the merge commit, the verdict is floored at CONCERNS before the LLM runs, so a merge that breaks `main` can never verify PASS.
 
 **Workflow:** `agents-verifier.yml`
@@ -470,11 +461,7 @@ These labels trigger the post-merge verifier workflow on a merged PR.
 
 **Applies to:** Issues
 
-**Trigger:** Written by `agents-auto-pilot.yml` after it labels a merged source PR with `verify:evaluate`
-
-**Effect:** Marks a PR-bound verification handoff. Auto-pilot treats a closed issue as `done` only when this label is present (or a legacy recovery path applies). Issue-only `verify:evaluate` without this marker stays on `verify`.
-
-**Workflow:** `agents-auto-pilot.yml` (tracking); verifier still runs from the PR label
+**Status:** Retired with Auto-Pilot (#5379). Auto-Pilot wrote it when it labeled a merged source PR; nothing writes or reads it now. The verifier still runs from the PR label.
 
 ---
 
@@ -552,12 +539,17 @@ when the Orchestrator router starts the work on the owner's machine (`router.cho
    controller pass) owns the PR. It re-runs the agent on CI results with the failing lines, gives it the source
    issue's tasks, runs the issue's acceptance commands on a green head, and rotates agents after two
    unproductive rounds.
-2. One owner per PR: a PR with this label never carries `agents:keepalive`, so hosted keepalive
-   (`agents-81-gate-followups.yml`) does not dispatch on it, and the local label sweep does not add hosted labels.
+2. One owner per PR: a PR with this label never carries `agents:keepalive`, and the local label sweep does not
+   add hosted labels. The hosted side also enforces the label itself: hosted keepalive (`keepalive_loop.js`)
+   ends with `skip`/`local-loop` before any label write, runner reservation or comment, and hosted autofix
+   (`agents-81-gate-followups.yml`, `agents-autofix-loop.yml`) stops with `local_loop` before reserving a runner.
+   Both read the one constant `LOCAL_LOOP_LABEL` in `.github/scripts/agent_registry.js`.
 3. The loop ends either when the PR is done (closer-core merges the green PR, after a judge if the PR edits CI
    workflows) or by handing the PR to hosted keepalive. It hands off when its round cap is reached, no untried
    agent is left, or no local slot frees in time: it adds `agents:keepalive` and `autofix`, then removes
-   `agents:local-loop`.
+   `agents:local-loop`. The removal itself starts a hosted keepalive evaluation (the PR event hub
+   `agents-80-pr-event-hub.yml` dispatches `agents-81-gate-followups.yml`), so the PR does not wait for the
+   next Gate result or the hourly sweep.
 
 **To hand off by hand:** add `agents:keepalive` and `autofix`, then remove `agents:local-loop`.
 
@@ -626,14 +618,18 @@ when the Orchestrator router starts the work on the owner's machine (`router.cho
 1. Stops automation until a human removes the label.
 2. Marks an independently confirmed policy, product, or external authority
    blocker; automation failure or exhausted retries alone are insufficient.
-3. May be applied by verifier follow-up policy, auto-pilot blockers, and
+3. May be applied by verifier follow-up policy, and
    capability checks only after they record the exact human action. Keepalive
    failures use `agent:retry` or `agent:needs-attention`, not this label.
 
 **Consumers:** `.github/scripts/keepalive_loop.js`,
-`.github/workflows/agents-auto-pilot.yml`,
 `.github/workflows/agents-verify-to-new-pr.yml`,
 `.github/workflows/agents-capability-check.yml`.
+
+**Issue intake holds:** issue intake does not start the agent bridge while `needs-human`,
+`agents:paused`, `agents:pause`, `agents:auto-pilot-pause` or `intake:held` is on the issue
+(`INTAKE_HOLD_LABELS` in `.github/scripts/agent_registry.js`). Removing the hold fires `unlabeled`,
+which runs intake again.
 
 ---
 
@@ -669,7 +665,7 @@ when the Orchestrator router starts the work on the owner's machine (`router.cho
    or dependency changes whose patch cannot be inspected.
 
 **Consumers:** `.github/scripts/agents-guard.js`,
-`.github/workflows/maint-auto-label-dep-prs.yml`.
+the Workflows-local label job in `.github/workflows/maint-auto-lock-deps.yml`.
 
 ---
 
@@ -691,9 +687,7 @@ Prefixed labels such as `verify:runtime-ac` are treated the same as
 3. Fails closed if an external merge lane cannot read PR labels.
 
 **Consumers:** `.github/scripts/runtime_ac_merge_guard.js`,
-`.github/workflows/agents-73-codex-belt-conveyor.yml`,
-`.github/workflows/agents-81-gate-followups.yml`. Agents 73 is callable-only;
-Agents 81 is the active local guarded merge route.
+`.github/workflows/agents-81-gate-followups.yml`.
 
 ---
 
@@ -706,11 +700,11 @@ Agents 81 is the active local guarded merge route.
 **Effect:**
 1. Marks a completed agent PR as eligible for the guarded automerge path.
 2. Does not bypass required checks, branch protection, or review policy.
-3. Is applied by keepalive on a tasks-complete success terminal when appropriate.
+3. Is applied by keepalive on a tasks-complete success terminal. The `guarded-merge` job in
+   `agents-81-gate-followups.yml` merges such a PR; the local closer lane (`closer-core`) merges everything else
+   (PRs without the label, refused or late merges) and runs the post-merge verify and close.
 
 **Consumers:** `.github/scripts/keepalive_loop.js`,
-`.github/scripts/merge_manager.js`,
-`.github/workflows/agents-auto-pilot.yml`,
 `.github/workflows/agents-81-gate-followups.yml`.
 
 ---
@@ -719,21 +713,16 @@ Agents 81 is the active local guarded merge route.
 
 **Applies to:** Issues
 
-**Trigger:** Belt dispatcher or worker claim
+**Trigger:** An existing legacy belt claim
 
 **Effect:**
-1. Records that an issue has active belt work in progress.
+1. Identifies a claim written by the retired belt workflow.
 2. In the standard consumer flow, is cleared by Agents 81 after it successfully merges the linked PR.
-3. Is cleared by Agents 73 when that callable-only recovery path merges the linked completed PR.
-4. Is reclaimed by the periodic keepalive sweep after 24 hours when the issue has no linked
+3. Is reclaimed by the periodic keepalive sweep after 24 hours when the issue has no linked
    open or merged PR; the sweep writes a timestamp-bearing reclaim-intent comment before
    removing the label.
 
-**Consumers:** `.github/workflows/agents-71-codex-belt-dispatcher.yml`,
-`.github/workflows/agents-72-codex-belt-worker.yml`,
-`.github/workflows/agents-keepalive-sweep.yml`, and the callable-only
-`.github/workflows/agents-73-codex-belt-conveyor.yml` recovery component. The claim-reclaim
-window is shared through `.github/scripts/belt_claim_reclaim.js`.
+**Consumers:** `.github/workflows/agents-keepalive-sweep.yml` reads the shared claim-reclaim window from `.github/scripts/belt_claim_reclaim.js`.
 
 ---
 
@@ -748,9 +737,7 @@ window is shared through `.github/scripts/belt_claim_reclaim.js`.
    `from:claude`, or `from:auto`.
 2. Helps merge and verifier tooling distinguish agent-origin PRs from manual PRs.
 
-**Consumers:** `.github/scripts/merge_manager.js`,
-`.github/workflows/agents-72-codex-belt-worker.yml`,
-`.github/workflows/agents-verify-to-new-pr.yml`,
+**Consumers:** `.github/workflows/agents-verify-to-new-pr.yml`,
 `.github/workflows/agents-verify-to-issue-v2.yml`,
 `.github/workflows/reusable-agents-verifier.yml`.
 
@@ -806,13 +793,12 @@ These labels are used for categorization but do not trigger workflows.
 | `agent:retry` | Manual Gate-followups dispatch | Consolidated only: forces the retry and does not imply automatic label cleanup
 | `agent:rate-limited` | Later progressed completion | Keepalive automatically removes the provider backoff marker
 | `agent:codex` | `agent:codex-invite` | Selects issue-bridge `invite` mode for `agent:codex` when `force_mode: false`; with the default forced input mode, the requested mode still wins
-| `agent:codex` | `status:ready` | Agent begins processing
+| `agent:codex` | `status:ready` | Historical marker only; start depends on current opener admission
 | `agent:needs-attention` | (removed) | Agent resumes processing
 | (none) | `agents:format` | Direct formatting
 | (none) | `agents:optimize` | Analyzes and posts suggestions
 | `agents:optimize` | `agents:apply-suggestions` | Applies suggestions, adds `agents:formatted`
 | `agents:formatted` | `agent:codex` | Issue ready for agent processing
-| `agents:auto-pilot` | `runner:<agent>` | Auto-pilot uses the selected runner when it dispatches work
 | (none) | `agents:keepalive` | Enables keepalive monitoring for an agent PR
 | `agents:keepalive` | `agents:paused` | Pauses keepalive and agent dispatch until resumed
 | `agents:paused` | (removed) | Keepalive can resume on the next eligible event

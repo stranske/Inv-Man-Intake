@@ -35,13 +35,13 @@ subscription_analysis:
   codex:
     execution_profile: codex-extract
   claude:
-    model: claude-haiku-4-5
+    model: claude-haiku-5-5
 
 execution_profiles:
   codex-default:
     agent: codex
-    model: gpt-6.1-sol
-    fallback_model: gpt-5.6-terra
+    model: gpt-6.2-sol
+    fallback_model: gpt-6.1-terra
     runner: reusable-codex-run
     capacity_pool: codex-standard
     safety: standard
@@ -49,8 +49,8 @@ execution_profiles:
     reasoning_effort: high
   codex-fast:
     agent: codex
-    model: gpt-5.6-terra
-    fallback_model: gpt-5.6-terra
+    model: gpt-6.1-terra
+    fallback_model: gpt-6.2-sol
     runner: reusable-codex-run
     capacity_pool: codex-standard
     safety: standard
@@ -58,8 +58,8 @@ execution_profiles:
     reasoning_effort: medium
   codex-implement:
     agent: codex
-    model: gpt-6.1-sol
-    fallback_model: gpt-5.6-terra
+    model: gpt-6.2-sol
+    fallback_model: gpt-6.1-terra
     runner: reusable-codex-run
     capacity_pool: codex-standard
     safety: standard
@@ -67,8 +67,8 @@ execution_profiles:
     reasoning_effort: high
   codex-coordinate:
     agent: codex
-    model: gpt-6.1-sol
-    fallback_model: gpt-5.6-terra
+    model: gpt-6.2-sol
+    fallback_model: gpt-6.1-terra
     runner: reusable-codex-run
     capacity_pool: codex-standard
     safety: standard
@@ -76,8 +76,8 @@ execution_profiles:
     reasoning_effort: medium
   codex-routine:
     agent: codex
-    model: gpt-5.6-terra
-    fallback_model: gpt-5.6-terra
+    model: gpt-6.1-terra
+    fallback_model: gpt-6.2-sol
     runner: reusable-codex-run
     capacity_pool: codex-standard
     safety: standard
@@ -86,7 +86,7 @@ execution_profiles:
   codex-extract:
     agent: codex
     model: gpt-6-luna
-    fallback_model: gpt-5.6-terra
+    fallback_model: gpt-6.1-terra
     runner: reusable-codex-run
     capacity_pool: codex-standard
     safety: standard
@@ -94,8 +94,8 @@ execution_profiles:
     reasoning_effort: low
   codex-hard:
     agent: codex
-    model: gpt-6-astra
-    fallback_model: gpt-5.6-terra
+    model: gpt-6.3-astra
+    fallback_model: gpt-6.1-terra
     runner: reusable-codex-run
     capacity_pool: codex-standard
     safety: standard
@@ -103,8 +103,8 @@ execution_profiles:
     reasoning_effort: medium
   codex-hardest:
     agent: codex
-    model: gpt-6-astra
-    fallback_model: gpt-5.6-terra
+    model: gpt-6.3-astra
+    fallback_model: gpt-6.1-terra
     runner: reusable-codex-run
     capacity_pool: codex-standard
     safety: standard

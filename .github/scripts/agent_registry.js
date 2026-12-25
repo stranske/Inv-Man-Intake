@@ -3,6 +3,11 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
+// One owner per PR (docs/LABELS.md `agents:local-loop`): the Orchestrator's local loop
+// sets this label when it starts a PR on the owner's machine and removes it when it hands
+// the PR to hosted keepalive. Hosted keepalive and hosted autofix read this one constant.
+const LOCAL_LOOP_LABEL = 'agents:local-loop';
+
 const ALLOWED_CAPACITY_WINDOWS = new Set(['5h', 'weekly', 'daily']);
 const ALLOWED_CODEX_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
 
@@ -296,6 +301,107 @@ function normalizeLabel(label) {
   return '';
 }
 
+function isLocalLoopOwned(labels) {
+  const labelList = Array.isArray(labels) ? labels : [];
+  return labelList.map(normalizeLabel).includes(LOCAL_LOOP_LABEL);
+}
+
+// `agent:<key>` labels that report a state or ask for a retry and never ask for agent work
+// (docs/LABELS.md). The one list every label reader uses. Readers that only ask "is this PR
+// agent work" (keepalive evaluation, the keepalive sweeps, Agents PR Health, Gate Followups'
+// autofix gate) use this list, so `agent:auto` counts as agent work there.
+const CONTROL_AGENT_KEYS = Object.freeze(['needs-attention', 'rate-limited', 'retry']);
+
+// Keys that never name a concrete agent: the control keys plus `auto`, which asks the
+// delegation policy to choose one. Readers that need the concrete agent (hosted autofix
+// routing, delegation, intake) use this set.
+const NON_ROUTING_AGENT_KEYS = new Set(['auto', ...CONTROL_AGENT_KEYS]);
+
+// Operator pause labels (docs/LABELS.md `agents:paused`; `agents:pause` is the accepted alias).
+// Keepalive, Agents PR Health and issue intake all read this list.
+const PAUSE_LABELS = Object.freeze(['agents:paused', 'agents:pause']);
+
+// Suffixes after `agent:` / `agents:` that are control or metadata labels, never an agent
+// assignment (docs/LABELS.md). The one list read by issue intake (consumer check_labels, root
+// bridge_preflight and chatgpt_sync) and the reusable issue bridge. `agent:auto` sits beside a
+// concrete `agent:<name>` label on issues, so it must not count as a second agent.
+const NON_AGENT_LABEL_SUFFIXES = new Set([
+  ...NON_ROUTING_AGENT_KEYS,
+  'keepalive',
+  'formatted',
+  'optimize',
+  'allow-change',
+  'apply-suggestions',
+  'debug',
+  'format',
+  'sync-failed',
+  'sync-required',
+  'auto-pilot',
+  'auto-pilot-pause',
+  'auto-pilot-failed',
+  'activated',
+  'decompose',
+  'paused',
+  'pause',
+  'local-loop',
+]);
+
+// Holds that keep an issue out of the agent bridge (docs/LABELS.md). Intake does not start the
+// bridge while one is present. Removing the hold fires an `unlabeled` event, and that event
+// re-runs intake, so the hold is cleared by the same action that lifts it.
+const INTAKE_HOLD_LABELS = Object.freeze([
+  'needs-human',
+  ...PAUSE_LABELS,
+  'agents:auto-pilot-pause',
+  'intake:held',
+]);
+
+// The agent key a label assigns (`agent:codex` -> `codex`), or '' for a control, metadata or
+// non-agent label.
+function agentKeyFromLabel(label) {
+  const match = normalizeLabel(label).match(/^agents?:([a-z0-9-]+)$/);
+  if (!match || NON_AGENT_LABEL_SUFFIXES.has(match[1])) {
+    return '';
+  }
+  return match[1];
+}
+
+// The intake holds present on an issue, in INTAKE_HOLD_LABELS order.
+function findIntakeHoldLabels(labels) {
+  const present = new Set((Array.isArray(labels) ? labels : []).map(normalizeLabel));
+  return INTAKE_HOLD_LABELS.filter((label) => present.has(label));
+}
+
+// Which agent hosted autofix would run for these PR labels, decided from the registry's
+// `capabilities.pr_autofix` before any runner slot is reserved. Fails closed: an agent label
+// the registry does not know (agent:vibe), an agent without hosted autofix (gemini), or two
+// explicit agent labels yield eligible=false. No explicit agent label means the default agent
+// (the human-PR escalation path).
+function resolveAutofixAgent(labels, options = {}) {
+  const { registryPath } = normalizeRegistryOptions(options);
+  const registry = loadAgentRegistry({ registryPath });
+  const labelList = Array.isArray(labels) ? labels : [];
+  const requested = Array.from(new Set(
+    labelList
+      .map(normalizeLabel)
+      .filter((value) => value.startsWith('agent:'))
+      .map((value) => value.slice('agent:'.length))
+      .filter((key) => key && !NON_ROUTING_AGENT_KEYS.has(key)),
+  ));
+  if (requested.length > 1) {
+    return { eligible: false, agentKey: '', reason: 'multiple_agent_labels' };
+  }
+  const agentKey = requested[0] || registry.default_agent;
+  const config = registry.agents[agentKey];
+  if (!config) {
+    return { eligible: false, agentKey, reason: 'unknown_agent' };
+  }
+  if (config.capabilities?.pr_autofix !== true) {
+    return { eligible: false, agentKey, reason: 'autofix_unsupported' };
+  }
+  return { eligible: true, agentKey, reason: 'eligible' };
+}
+
 function resolveAgentRoutingFromLabels(labels, options = {}) {
   const { registryPath } = normalizeRegistryOptions(options);
   const registry = loadAgentRegistry({ registryPath });
@@ -457,6 +563,9 @@ function getAgentPreflightConfigs({ registryPath, includeDisabled = false } = {}
 }
 
 module.exports = {
+  agentKeyFromLabel,
+  CONTROL_AGENT_KEYS,
+  findIntakeHoldLabels,
   getAllAutomationLogins,
   getAgentConfig,
   getAgentEntries,
@@ -464,10 +573,17 @@ module.exports = {
   getKeepaliveMarkerPrefix,
   getReadinessCandidates,
   getRunnerWorkflow,
+  INTAKE_HOLD_LABELS,
+  isLocalLoopOwned,
+  LOCAL_LOOP_LABEL,
   loadAgentRegistry,
+  NON_AGENT_LABEL_SUFFIXES,
+  NON_ROUTING_AGENT_KEYS,
   parseRegistryYaml,
+  PAUSE_LABELS,
   resolveExecutionProfile,
   resolveAgentFromLabels,
   resolveAgentRoutingFromLabels,
+  resolveAutofixAgent,
   validateAgentRegistry,
 };

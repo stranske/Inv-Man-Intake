@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,6 +12,60 @@ from inv_man_intake import v1_smoke
 from inv_man_intake.extraction.providers.base import ExtractedDocumentResult
 from inv_man_intake.observability import InMemoryTraceSink, Tracer, new_trace_context
 from inv_man_intake.v1_smoke import run_v1_smoke_pipeline
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (".5%", 0.005),
+        ("-.5%", -0.005),
+        ("+.5%", 0.005),
+        ("1.25%", 0.0125),
+        ("-1.25%", -0.0125),
+        (" 5 % ", 0.05),
+        ("abc5%", None),
+        ("1.2.3%", None),
+        ("1.%", None),
+        ("--5%", None),
+        ("5% extra", None),
+        ("5% 6%", None),
+        ("5", None),
+    ],
+)
+def test_parse_percent(value: str, expected: float | None) -> None:
+    assert v1_smoke._parse_percent(value) == expected
+
+
+def _parse_percent_prefixed_search(value: str) -> float | None:
+    """Pre-issue-1147 parser: suffix ``re.search`` match, not a full percent token."""
+
+    match = re.search(r"(-?[0-9]+(?:\.[0-9]+)?)\s*%", value.strip())
+    return float(match.group(1)) / 100.0 if match else None
+
+
+_LEGACY_PERCENT_SUFFIX_SEARCH = re.compile(r're\.search\(r"\(-\?\[0-9\]\+')
+
+
+def test_parse_percent_v1_smoke_source_omits_legacy_prefixed_search_regex() -> None:
+    """Production parser must not regress to suffix ``re.search`` percent matching."""
+
+    source = Path(v1_smoke.__file__).read_text(encoding="utf-8")
+    assert _LEGACY_PERCENT_SUFFIX_SEARCH.search(source) is None
+    assert "def _parse_percent" in source
+    assert "re.fullmatch" in source
+    assert "[0-9]*\\.?[0-9]+" in source
+
+
+def test_parse_percent_deliberate_break_rejects_prefixed_search_parser() -> None:
+    """Leading-decimal tokens must not normalize via the old suffix-only matcher."""
+
+    assert _parse_percent_prefixed_search(".5%") == 0.05
+    assert _parse_percent_prefixed_search("-.5%") == 0.05
+    assert v1_smoke._parse_percent(".5%") == 0.005
+    assert v1_smoke._parse_percent("-.5%") == -0.005
+    # Ordinary tokens with a leading digit must stay unchanged across parsers.
+    assert _parse_percent_prefixed_search("1.25%") == 0.0125
+    assert v1_smoke._parse_percent("1.25%") == 0.0125
 
 
 def test_pptx_primary_bundle_reaches_scoring_without_escalation() -> None:

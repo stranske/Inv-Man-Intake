@@ -3,26 +3,45 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
+import math
 import re
 import shutil
+import struct
+import subprocess
+import sys
+import zlib
+from calendar import monthrange
 from collections import Counter
+from collections.abc import Sequence
 from datetime import UTC, date, datetime
 from itertools import permutations
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
+from scripts.validate_run_contract import main as validate_shared_run_contract
 
+from inv_man_intake import v1_smoke
 from inv_man_intake.cli.ingest import main
+from inv_man_intake.emit.identity_refs import normalize_legacy_identity_refs
+from inv_man_intake.run_manifest import build_manifest
 
 _BUNDLE = "tests/fixtures/intake/pdf_primary_mixed_bundle.json"
 _FIXTURE_EXTRACTION = Path("tests/fixtures/extraction")
+# Production PDFs route to Doc-Lineage, which needs a conforming PDF; the
+# historical pseudo-PDF of the same name stays the smoke-only pdf-primary corpus.
+_PRODUCTION_FIXTURE_SOURCES = {
+    "summit_arc_investment_update.pdf": "summit_arc_investment_update_conforming.pdf",
+}
 _ARTIFACT_FILES = (
     "run.json",
     "metadata.json",
     "threshold-summary.json",
     "explainability.json",
     "validation-queue.json",
+    "visual-artifacts.json",
 )
 _KEY_FIELDS = (
     "strategy.asset_class",
@@ -49,11 +68,31 @@ def _minimal_external_bundle_payload() -> dict[str, object]:
     return payload
 
 
+def _production_fixture(file_name: str) -> Path:
+    return _FIXTURE_EXTRACTION / _PRODUCTION_FIXTURE_SOURCES.get(file_name, file_name)
+
+
+def _write_review_policy(tmp_path: Path) -> Path:
+    """Explicit policy that escalates the reference run for analyst review.
+
+    Doc-Lineage scores every parsed field 0.82, which the default policy accepts;
+    escalation must come from caller policy rather than a parser's fixed AUM score.
+    """
+    policy = tmp_path / "review-thresholds.yaml"
+    policy.write_text(
+        Path("config/extraction_thresholds.yaml")
+        .read_text(encoding="utf-8")
+        .replace("key_field_confidence_min: 0.75", "key_field_confidence_min: 0.85"),
+        encoding="utf-8",
+    )
+    return policy
+
+
 def _write_external_layout_bundle(tmp_path: Path) -> Path:
     tmp_path.mkdir(parents=True, exist_ok=True)
     bundle_payload = _minimal_external_bundle_payload()
     for entry in bundle_payload["files"]:
-        source = _FIXTURE_EXTRACTION / entry["file_name"]
+        source = _production_fixture(entry["file_name"])
         target = tmp_path / entry["file_name"]
         shutil.copyfile(source, target)
     bundle_path = tmp_path / "external_intake_bundle.json"
@@ -69,6 +108,313 @@ def test_ingest_entrypoint_writes_run_and_named_artifacts(tmp_path: Path) -> Non
     assert exit_code == 0
     for name in _ARTIFACT_FILES:
         assert (output_dir / name).is_file(), f"missing artifact on disk: {name}"
+
+
+def _assert_zero_visual_artifacts_inventory(output_dir: Path, run: dict[str, object]) -> None:
+    """Headless runs must always emit an explicit empty visual-artifacts inventory (#1149)."""
+
+    inventory = run["visual_artifacts"]
+    assert inventory == {"count": 0, "artifacts": []}
+    assert (
+        json.loads((output_dir / "visual-artifacts.json").read_text(encoding="utf-8")) == inventory
+    )
+    assert "visual-artifacts.json" in run["artifact_refs"]
+    manifest = json.loads((output_dir / "manifest.json").read_text(encoding="utf-8"))
+    entry = next(item for item in manifest["artifacts"] if item["path"] == "visual-artifacts.json")
+    payload = (output_dir / "visual-artifacts.json").read_bytes()
+    assert entry["sha256"] == hashlib.sha256(payload).hexdigest()
+
+
+def _write_visual_artifacts_bundle(tmp_path: Path, *, images: str) -> Path:
+    deck = "harborline_strategy_review.pptx"
+    bundle = json.loads(
+        Path("tests/fixtures/intake/pptx_primary_mixed_bundle.json").read_text(encoding="utf-8")
+    )
+    bundle["files"] = [entry for entry in bundle["files"] if entry["file_name"] == deck]
+    bundle_path = tmp_path / "bundle.json"
+    bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
+
+    with ZipFile(_production_fixture(deck)) as source, ZipFile(tmp_path / deck, "w") as target:
+        for entry in source.infolist():
+            target.writestr(entry, source.read(entry))
+        if images == "unreadable":
+            target.writestr("ppt/slides/_rels/slide1.xml.rels", "<Relationships>")
+        elif images == "classified":
+            for slide, description in (
+                (1, "Q2 2026 performance chart: portfolio return 9.1%, benchmark and risk table."),
+                (2, "Confidential. For professional investors. Terms of use. All rights reserved."),
+            ):
+
+                def chunk(kind: bytes, payload: bytes) -> bytes:
+                    return (
+                        struct.pack(">I", len(payload))
+                        + kind
+                        + payload
+                        + struct.pack(">I", zlib.crc32(kind + payload))
+                    )
+
+                png = (
+                    b"\x89PNG\r\n\x1a\n"
+                    + chunk(b"IHDR", struct.pack(">IIBBBBB", 32, 32, 8, 2, 0, 0, 0))
+                    + chunk(b"tEXt", b"Description\x00" + description.encode("latin-1"))
+                    + chunk(b"IDAT", zlib.compress(bytes(32 * (1 + 32 * 3))))
+                    + chunk(b"IEND", b"")
+                )
+                target.writestr(f"ppt/media/image{slide}.png", png)
+                target.writestr(
+                    f"ppt/slides/_rels/slide{slide}.xml.rels",
+                    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/'
+                    f'officeDocument/2006/relationships/image" Target="../media/image{slide}.png"/>'
+                    "</Relationships>",
+                )
+    return bundle_path
+
+
+def test_ingest_visual_artifacts_classifies_and_hashes_manifest_entry(tmp_path: Path) -> None:
+    bundle = _write_visual_artifacts_bundle(tmp_path, images="classified")
+    out = tmp_path / "out"
+    assert main([str(bundle), "--out", str(out)]) == 0
+
+    run = json.loads((out / "run.json").read_text(encoding="utf-8"))
+    visuals = run["visual_artifacts"]
+    assert visuals["count"] == 2
+    rows = visuals["artifacts"]
+    assert [(row["label"], row["source_page"], row["source_slide"]) for row in rows] == [
+        ("informative", None, 1),
+        ("boilerplate", None, 2),
+    ]
+    assert all(0.0 < row["confidence"] <= 1.0 for row in rows)
+    assert {row["source_doc_id"] for row in rows} == {run["documents"][0]["document_id"]}
+
+    name = "visual-artifacts.json"
+    payload = (out / name).read_bytes()
+    assert json.loads(payload) == visuals
+    assert name in run["artifact_refs"]
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    entry = next(entry for entry in manifest["artifacts"] if entry["path"] == name)
+    assert entry["sha256"] == hashlib.sha256(payload).hexdigest()
+    assert entry["kind"] == "data"
+
+
+@pytest.mark.parametrize("images", ["none", "unreadable"])
+def test_ingest_visual_artifacts_empty_and_extraction_warning(tmp_path: Path, images: str) -> None:
+    bundle = _write_visual_artifacts_bundle(tmp_path, images=images)
+    out = tmp_path / "out"
+    assert main([str(bundle), "--out", str(out)]) == 0
+
+    run = json.loads((out / "run.json").read_text(encoding="utf-8"))
+    _assert_zero_visual_artifacts_inventory(out, run)
+    warnings = [
+        warning["code"]
+        for warning in run["warnings"]
+        if warning["code"].startswith("visual_artifacts:")
+    ]
+    if images == "unreadable":
+        document_id = run["documents"][0]["document_id"]
+        assert warnings == [f"visual_artifacts:extraction_failed:{document_id}:ParseError"]
+    else:
+        assert warnings == []
+
+
+def test_ingest_visual_artifacts_durable_replay_preserves_rows(tmp_path: Path) -> None:
+    import sqlite3
+
+    from inv_man_intake.contracts.image_feedback_contract import ImageFeedbackRecord
+    from inv_man_intake.data.repository import VisualArtifactRepository
+    from inv_man_intake.images.feedback_service import VisualArtifactFeedbackService
+
+    bundle = _write_visual_artifacts_bundle(tmp_path, images="classified")
+    durable_args = _durable_args(tmp_path)
+    out = tmp_path / "first"
+    assert main([str(bundle), "--out", str(out), *durable_args]) == 0
+    run = json.loads((out / "run.json").read_text(encoding="utf-8"))
+    expected = {
+        row["artifact_id"]: (row["source_slide"], row["sha256"])
+        for row in run["visual_artifacts"]["artifacts"]
+    }
+    document_id = run["documents"][0]["document_id"]
+
+    connection = sqlite3.connect(durable_args[1])
+    try:
+        repository = VisualArtifactRepository(connection)
+        first = repository.list_artifacts(document_id)
+        assert len(first) == 2
+        assert {row.artifact_id: (row.source_slide, row.sha256) for row in first} == expected
+        assert all(row.source_type == "pptx" and row.source_page is None for row in first)
+
+        def visual_artifact_row_count() -> int:
+            return connection.execute(
+                "SELECT COUNT(*) FROM visual_artifacts WHERE document_id = ?",
+                (document_id,),
+            ).fetchone()[0]
+
+        assert visual_artifact_row_count() == 2
+
+        service = VisualArtifactFeedbackService(repository)
+        feedback = ImageFeedbackRecord(
+            artifact_id=first[0].artifact_id,
+            is_informative=True,
+            quality_rank=4,
+            reviewer="analyst",
+            timestamp="2026-03-04T12:00:00Z",
+        )
+        service.record_feedback(feedback)
+        assert main([str(bundle), "--out", str(tmp_path / "second"), *durable_args]) == 0
+        assert repository.list_artifacts(document_id) == first
+        assert visual_artifact_row_count() == 2
+        assert service.list_feedback(first[0].artifact_id) == (feedback,)
+    finally:
+        connection.close()
+
+
+def test_ingest_visual_artifacts_deliberate_break_without_stage_fails_acceptance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deliberate-break guard (#1149): acceptance fails when the images stage is absent."""
+
+    monkeypatch.setattr(v1_smoke, "extract_and_classify_visual_artifacts", lambda **_: ())
+    with pytest.raises(AssertionError):
+        test_ingest_visual_artifacts_classifies_and_hashes_manifest_entry(tmp_path)
+    with pytest.raises(AssertionError):
+        test_ingest_visual_artifacts_durable_replay_preserves_rows(tmp_path)
+    with pytest.raises(AssertionError):
+        test_ingest_visual_artifacts_empty_and_extraction_warning(tmp_path, images="unreadable")
+
+
+@pytest.mark.parametrize(
+    ("explicit_ids", "include_workbook"),
+    [
+        pytest.param(False, False, id="derived-ids"),
+        pytest.param(True, False, id="explicit-ids"),
+        pytest.param(False, True, id="pptx-with-track-record"),
+    ],
+)
+def test_production_run_emits_canonical_identity_refs(
+    tmp_path: Path, explicit_ids: bool, include_workbook: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bundle = json.loads(
+        Path("tests/fixtures/intake/pptx_primary_mixed_bundle.json").read_text(encoding="utf-8")
+    )
+    deck_name = "harborline_strategy_review.pptx"
+    bundle["files"] = [
+        entry
+        for entry in bundle["files"]
+        if entry["file_name"] == deck_name
+        or (include_workbook and entry["role"] == "performance_track_record")
+    ]
+    if include_workbook:
+        workbook_name = "harborline_performance_snapshot.xlsx"
+        _write_performance_workbook(tmp_path / workbook_name, list(_SCORE_ROWS))
+    if explicit_ids:
+        firm_id, fund_id = "Harborline Partners / USA", "fund:lei_5493001kjtiigc8y1r12"
+        bundle["metadata"].update(firm_id=firm_id, fund_id=fund_id)
+        expected_entities = ["manager:harborline_partners_usa", "fund:lei_5493001kjtiigc8y1r12"]
+        legacy_refs = ["firm:Harborline Partners / USA", "fund:fund:lei_5493001kjtiigc8y1r12"]
+    else:
+        firm_id, fund_id = "firm_harborline_partners", "fund_harborline_fund_ii"
+        expected_entities = ["manager:harborline_partners", "fund:harborline_fund_ii"]
+        legacy_refs = ["firm:firm_harborline_partners", "fund:fund_harborline_fund_ii"]
+    shutil.copyfile(_production_fixture(deck_name), tmp_path / deck_name)
+    bundle_path = tmp_path / "bundle.json"
+    bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
+    output_dir = tmp_path / "out"
+
+    result = subprocess.run(
+        ["inv-man-ingest", str(bundle_path), "--out", str(output_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    run_path = output_dir / "run.json"
+    manifest_path = output_dir / "manifest.json"
+    run = json.loads(run_path.read_text(encoding="utf-8"))
+    assert run["identity_refs"] == [*expected_entities, "strategy:credit_long_short"]
+    assert (run["inputs"]["firm_id"], run["inputs"]["fund_id"]) == (firm_id, fund_id)
+    fields = {field["key"]: field["value"] for field in run["fields"]}
+    assert fields["strategy.asset_class"] == "credit"
+    if include_workbook:
+        assert run["inputs"]["file_count"] == 2
+        assert run["performance"]["monthly"] == [
+            {"as_of": as_of, "value": value} for as_of, value in _SCORE_ROWS
+        ]
+
+    repo = "stranske/Inv-Man-Intake"
+    registry_path = tmp_path / "registry.json"
+    registry_path.write_text(
+        json.dumps(
+            {
+                "participants": [
+                    {
+                        "repo": repo,
+                        "role": "producer",
+                        "status": "conformant",
+                        "required_sections": ["identity_refs", "evidence_refs", "latency"],
+                        "emitted_evidence_policy": "manifest-evidence-closure/v1",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    validator_args = [
+        "--registry",
+        str(registry_path),
+        "--schema-dir",
+        "docs/contracts/schemas",
+        "--repo",
+        repo,
+    ]
+
+    def validate_consumed_run(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-m", "inv_man_intake.emit.validate_evidence", *args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    canonical_args = [str(run_path), "--manifest", str(manifest_path), *validator_args]
+    assert validate_shared_run_contract(canonical_args) == 0
+    result = validate_consumed_run(*canonical_args)
+    assert result.returncode == 0, result.stderr
+
+    legacy_dir = tmp_path / "legacy-out"
+    shutil.copytree(output_dir, legacy_dir)
+    # These aliases were emitted by 3812996 for the same bundles and intake metadata.
+    legacy_run = {**run, "identity_refs": legacy_refs}
+    legacy_path = legacy_dir / "run.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    legacy_manifest_path = legacy_dir / "manifest.json"
+
+    def write_legacy_control(envelope: dict[str, object]) -> None:
+        legacy_path.write_text(json.dumps(envelope), encoding="utf-8")
+        legacy_manifest = build_manifest(
+            manifest["run_id"],
+            manifest["trace_id"],
+            (legacy_dir / artifact["path"] for artifact in manifest["artifacts"]),
+        )
+        legacy_manifest_path.write_text(json.dumps(legacy_manifest), encoding="utf-8")
+
+    write_legacy_control(legacy_run)
+    legacy_args = [str(legacy_path), "--manifest", str(legacy_manifest_path), *validator_args]
+
+    assert normalize_legacy_identity_refs(legacy_run)["identity_refs"] == expected_entities
+    result = validate_consumed_run(*legacy_args)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(legacy_path.read_text(encoding="utf-8")) == legacy_run
+
+    if explicit_ids:
+        assert validate_shared_run_contract(legacy_args) == 1
+        assert "[identity_refs/0]" in capsys.readouterr().err
+        # A malformed alias for a different firm must still fail validation.
+        write_legacy_control(
+            {**legacy_run, "identity_refs": ["firm:Other Firm / USA", legacy_refs[1]]}
+        )
+        result = validate_consumed_run(*legacy_args)
+        assert result.returncode == 1, result.stderr
+        assert "[identity_refs/0]" in result.stderr
 
 
 @pytest.mark.parametrize("toggle", ["false", "true", None])
@@ -101,7 +447,10 @@ def test_ingest_ignores_langsmith_key_when_tracing_disabled(
 def test_ingest_run_json_carries_score_escalation_and_evidence(tmp_path: Path) -> None:
     bundle_path = _write_external_layout_bundle(tmp_path / "bundle-root")
     output_dir = tmp_path / "out"
-    assert main([str(bundle_path), "--out", str(output_dir)]) == 0
+    policy = _write_review_policy(tmp_path)
+    assert (
+        main([str(bundle_path), "--out", str(output_dir), "--threshold-config", str(policy)]) == 0
+    )
 
     run_payload = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
 
@@ -164,27 +513,32 @@ _SMOKE_MODE_MARKERS = (
     "if smoke_mode:",
     'analyst_id="analyst_001"',
     "created_at=datetime(2026, 3, 4, 10, 0, tzinfo=UTC)",
-    "return _fixture_performance_series()",
-    "return _workbook_performance_series(track_record_bytes), None, None",
+    "fixture_payload, deck, benchmark = _fixture_performance_series()",
+    "workbook_read = _workbook_performance_series(track_record_bytes)",
     'sqlite3.connect(":memory:")',
     "InMemoryDocumentStore()",
-    'fallback_name="fixture-fallback"',
+    '("fixture-fallback", _fixture_id_only_extractor)',
+    "(INCOMPLETE_EXTRACTION_DISPOSITION, _incomplete_extraction_extractor)",
     "build_legacy_pdf_fixture_service()",
+    "build_pyodide_light_service(primary_file_name, require_doc_lineage=True)",
     'model="deterministic-pdf-parser"',
 )
 # One entry per conditional, including repeated predicates in the same function.
 # Boundary IDs tie both statement and expression branches to the audit table.
 _AUDITED_SMOKE_BRANCHES = (
-    ("_run_pipeline_core", "IfExp", "smoke_mode", "B02"),
-    ("_run_pipeline_core", "If", "expected_document_ids is None", "B03"),
-    ("_run_pipeline_core", "If", "smoke_mode", "B05"),
-    ("_run_pipeline_core", "IfExp", "smoke_mode", "B07"),
-    ("_run_pipeline_core", "If", "smoke_mode", "B10"),
-    ("_run_pipeline_core", "If", "not smoke_mode", "B08"),
-    ("_run_pipeline_core", "If", "smoke_mode", "B09"),
-    ("_run_pipeline_core", "IfExp", "smoke_mode", "B10"),
+    ("_run_pipeline_stages", "IfExp", "smoke_mode", "B02"),
+    ("_run_pipeline_stages", "If", "expected_document_ids is None", "B03"),
+    ("_run_pipeline_stages", "IfExp", "smoke_mode", "B05"),
+    ("_run_pipeline_stages", "If", "smoke_mode", "B05"),
+    ("_run_pipeline_stages", "IfExp", "smoke_mode", "B07"),
+    ("_run_pipeline_stages", "If", "smoke_mode", "B10"),
+    ("_run_pipeline_stages", "If", "not smoke_mode", "B08"),
+    ("_run_pipeline_stages", "If", "smoke_mode", "B09"),
+    ("_run_pipeline_stages", "IfExp", "smoke_mode", "B10"),
     ("_pipeline_document_bytes", "If", "smoke_mode", "B04"),
     ("_resolve_performance_series", "If", "smoke_mode", "B06"),
+    ("_run_extraction_smoke", "If", "smoke_mode", "B15"),
+    ("_run_extraction_smoke", "IfExp", "smoke_mode", "B18"),
 )
 # Classification buckets from docs/reports/production_vs_smoke_audit.md.
 _CLASSIFICATION_SUMMARY = {
@@ -192,10 +546,10 @@ _CLASSIFICATION_SUMMARY = {
         {"B02", "B03", "B04", "B05", "B06", "B09", "B14", "B19"}
     ),
     "prevention assertions (tests must hold)": frozenset({"B01", "B07", "B13"}),
-    "production path ok / shared policy": frozenset({"B08", "B10", "B17"}),
+    "production path ok / shared policy": frozenset({"B08", "B10", "B15", "B17", "B18"}),
     "confirmed gaps → product review (no auto-file)": frozenset({"B11"}),
     "superseded review claim": frozenset({"B16"}),
-    "architectural / mixed / unknown": frozenset({"B12", "B15", "B18", "B20"}),
+    "architectural / mixed / unknown": frozenset({"B12", "B20"}),
 }
 _EVIDENCE_CLASS_TO_SUMMARY = {
     "prevention assertion": "prevention assertions (tests must hold)",
@@ -204,7 +558,11 @@ _EVIDENCE_CLASS_TO_SUMMARY = {
     "intentional production path (post-#1019 seam)": "production path ok / shared policy",
     "intentional shared policy": "production path ok / shared policy",
     "confirmed production gap": "confirmed gaps → product review (no auto-file)",
+    "partially repaired by #1084 (benchmark gap remains)": (
+        "confirmed gaps → product review (no auto-file)"
+    ),
     "production path repaired by #1018 / #1034": "production path ok / shared policy",
+    "production path repaired by #1083": "production path ok / shared policy",
     "architectural seam": "architectural / mixed / unknown",
     "intentional / prevention": "prevention assertions (tests must hold)",
     "mixed / historical corpus seam": "architectural / mixed / unknown",
@@ -327,7 +685,9 @@ def _assert_audit_test_evidence(
         "B11",
         "B13",
         "B14",
+        "B15",
         "B16",
+        "B18",
     }:
         assert cited_names & entrypoint_names, f"{boundary_id} must cite an existing CLI test"
     if boundary_id in {"B08", "B09"}:
@@ -388,13 +748,22 @@ def test_production_smoke_audit_classifies_boundaries_with_existing_tests() -> N
         assert row["production_contract"].strip(), f"{boundary_id} missing production contract"
         assert disposition.strip(), f"{boundary_id} missing disposition"
 
-        if evidence_class == "confirmed production gap":
+        if evidence_class in {
+            "confirmed production gap",
+            "partially repaired by #1084 (benchmark gap remains)",
+        }:
             assert "no auto-filed" in disposition or "return for human" in disposition
 
         _assert_audit_test_evidence(boundary_id, evidence, entrypoint_tests, engine_tests)
 
     for label, expected_ids in _CLASSIFICATION_SUMMARY.items():
         assert classified[label] == expected_ids, f"summary drift for {label}"
+    # #1084: B11's deck comparison is repaired; only the benchmark gap stays with a human.
+    assert rows["B11"]["evidence_class"] == "partially repaired by #1084 (benchmark gap remains)"
+    assert (
+        "test_production_conflict_over_5pct_emits_performance_conflict_queue_item"
+        in rows["B11"]["classification_evidence"]
+    )
 
     human_section = audit.split("## Uncovered items returned for human review", maxsplit=1)[1]
     assert "No automatic follow-up issues are created" in human_section
@@ -493,6 +862,7 @@ def test_production_queue_assignment_is_unowned_and_uses_live_clock(
 ) -> None:
     """Retain the production queue handoff delivered by #1018 / #1034."""
     from inv_man_intake import v1_smoke, workflow_validation
+    from inv_man_intake.extraction.confidence import load_threshold_config
     from inv_man_intake.run import run_pipeline
 
     current_time = datetime(2031, 7, 9, 14, 23, 11, tzinfo=UTC)
@@ -506,10 +876,12 @@ def test_production_queue_assignment_is_unowned_and_uses_live_clock(
     monkeypatch.setattr(workflow_validation, "datetime", ControlledDateTime)
     bundle_path = _write_external_layout_bundle(tmp_path / "bundle-root")
     package_id = json.loads(bundle_path.read_text(encoding="utf-8"))["package_id"]
+    policy = _write_review_policy(tmp_path)
     artifacts = v1_smoke._run_pipeline_core(
         fixture_root=bundle_path.parent,
         intake_bundle_file=bundle_path.name,
         package_id=package_id,
+        threshold_config=load_threshold_config(policy),
         content_root=bundle_path.parent,
         allow_remote_tracing=False,
     )
@@ -524,7 +896,7 @@ def test_production_queue_assignment_is_unowned_and_uses_live_clock(
     # Advance within the same day: checking only the date would miss a fixed clock.
     current_time = datetime(2031, 7, 9, 14, 23, 37, tzinfo=UTC)
     output_dir = tmp_path / "out"
-    run_pipeline(bundle_path, output_dir=output_dir)
+    run_pipeline(bundle_path, output_dir=output_dir, threshold_config_path=policy)
     (saved_item,) = workflow_validation.load_validation_queue(output_dir / "validation-queue.json")
     assert saved_item.owner_id is saved_item.owner_role is None
     assert saved_item.state == "pending_triage"
@@ -544,7 +916,7 @@ def test_ingest_primary_only_pdf_and_pptx(tmp_path, monkeypatch, primary):
     payload = json.loads(bundle.read_text())
     entry = payload["files"][0]
     entry["file_name"] = primary
-    shutil.copyfile(_FIXTURE_EXTRACTION / primary, bundle.parent / primary)
+    shutil.copyfile(_production_fixture(primary), bundle.parent / primary)
     payload["files"] = [entry]
     bundle.write_text(json.dumps(payload))
 
@@ -554,7 +926,8 @@ def test_ingest_primary_only_pdf_and_pptx(tmp_path, monkeypatch, primary):
     monkeypatch.setattr(v1_smoke, "_fixture_performance_series", no_fixture_performance)
     output = tmp_path / "out"
     assert main([str(bundle), "--out", str(output)]) == 0
-    result = json.loads((output / "run.json").read_text())
+    result = json.loads((output / "run.json").read_text(encoding="utf-8"))
+    _assert_zero_visual_artifacts_inventory(output, result)
     assert result["performance"]["monthly"] is None
     assert result["performance"]["status"] == "unavailable"
     assert "performance:unavailable" in {warning["code"] for warning in result["warnings"]}
@@ -563,9 +936,12 @@ def test_ingest_primary_only_pdf_and_pptx(tmp_path, monkeypatch, primary):
 
 @pytest.mark.parametrize("extension", ["docx", "eml", "txt", "md"])
 @pytest.mark.parametrize("reverse", [False, True])
-def test_ingest_primary_with_non_workbook_secondary(tmp_path, monkeypatch, extension, reverse):
-    """Supported attachments must not enter the XLSX-only secondary boundary."""
+def test_ingest_secondary_disposition_routes_attachment_to_review(
+    tmp_path, monkeypatch, extension, reverse
+):
+    """#1125: a non-workbook attachment enters the review boundary and gets a review item."""
     from inv_man_intake import v1_smoke
+    from inv_man_intake.workflow_validation import load_validation_queue
 
     bundle = _write_external_layout_bundle(tmp_path / "bundle")
     payload = json.loads(bundle.read_text())
@@ -575,18 +951,24 @@ def test_ingest_primary_with_non_workbook_secondary(tmp_path, monkeypatch, exten
         "role": "supporting_material",
         "source_ref": "email:test-optional-attachment",
     }
-    (bundle.parent / attachment_name).write_bytes(b"supported attachment; not a workbook")
+    attachment_bytes = b"supported attachment; not a workbook"
+    (bundle.parent / attachment_name).write_bytes(attachment_bytes)
     if reverse:
         payload["files"].reverse()
     bundle.write_text(json.dumps(payload))
+    attachment_id = f"{payload['package_id']}:doc:{0 if reverse else 1}"
+    observed: list[tuple[str, bytes]] = []
+    original = v1_smoke._run_secondary_extraction_boundary_smoke
 
-    def forbidden_secondary(**kwargs):
-        pytest.fail("a non-workbook attachment entered the workbook boundary")
+    def recording_secondary(**kwargs):
+        observed.append((kwargs["source_doc_id"], kwargs["content"]))
+        return original(**kwargs)
 
-    monkeypatch.setattr(v1_smoke, "_run_secondary_extraction_boundary_smoke", forbidden_secondary)
+    monkeypatch.setattr(v1_smoke, "_run_secondary_extraction_boundary_smoke", recording_secondary)
     output = tmp_path / "out"
     assert main([str(bundle), "--out", str(output)]) == 0
     result = json.loads((output / "run.json").read_text())
+    assert observed == [(attachment_id, attachment_bytes)]
     assert result["performance"]["monthly"] is None
     assert result["performance"]["status"] == "unavailable"
     assert result["fields"]
@@ -595,6 +977,175 @@ def test_ingest_primary_with_non_workbook_secondary(tmp_path, monkeypatch, exten
     assert {pointer["source_doc_id"] for pointer in result["provenance"]["evidence"].values()} == {
         expected_id
     }
+    dispositions = {row["document_id"]: row["disposition"] for row in result["documents"]}
+    assert dispositions[attachment_id]["role"] == "secondary"
+    assert dispositions[attachment_id]["status"] == "review_required"
+    assert dispositions[attachment_id]["reason"] == "unsupported_secondary"
+    items = [
+        item
+        for item in load_validation_queue(output / "validation-queue.json")
+        if item.document_id == attachment_id
+    ]
+    assert len(items) == 1
+    assert items[0].escalation_reason == "unsupported_secondary"
+    assert items[0].details["escalation_route"] == "ops_review"
+    assert dispositions[attachment_id]["queue_item_id"] == items[0].item_id
+
+
+def _compressed_two_page_pdf() -> bytes:
+    from io import BytesIO
+
+    from reportlab.pdfgen import canvas
+
+    stream = BytesIO()
+    pdf = canvas.Canvas(stream, pageCompression=1, invariant=1)
+    pdf.drawString(72, 720, "Strategy Asset Class: credit")
+    pdf.drawString(72, 700, "Management Fee: 1.25%")
+    pdf.showPage()
+    pdf.drawString(72, 720, "AUM: $1.2bn")
+    pdf.drawString(72, 700, "Net Return 1Y: 8.4%")
+    pdf.drawString(72, 680, "Strategy: Summit Arc Credit")
+    pdf.showPage()
+    pdf.save()
+    return stream.getvalue()
+
+
+def _forbid_legacy_pdf_fixture_service(monkeypatch: pytest.MonkeyPatch) -> None:
+    from inv_man_intake import v1_smoke
+
+    def legacy_fixture_service():
+        raise AssertionError("production PDFs must not use build_legacy_pdf_fixture_service")
+
+    monkeypatch.setattr(v1_smoke, "build_legacy_pdf_fixture_service", legacy_fixture_service)
+
+
+def test_production_pdf_routes_to_doc_lineage_not_legacy_fixture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B15: production .pdf extraction uses Doc-Lineage, never the pseudo-PDF parser."""
+    from inv_man_intake.extraction.providers.pdf_primary import PdfPrimaryExtractionProvider
+
+    _forbid_legacy_pdf_fixture_service(monkeypatch)
+    pdf_bytes = _compressed_two_page_pdf()
+    # Compressed content streams carry no literal text the legacy parser can read.
+    assert b"/FlateDecode" in pdf_bytes
+    assert PdfPrimaryExtractionProvider().extract("probe", pdf_bytes).fields == ()
+    bundle = _write_external_layout_bundle(tmp_path / "bundle")
+    (bundle.parent / "summit_arc_investment_update.pdf").write_bytes(pdf_bytes)
+
+    output = tmp_path / "out"
+    assert main([str(bundle), "--out", str(output)]) == 0
+
+    run = json.loads((output / "run.json").read_text(encoding="utf-8"))
+    fields = {field["key"]: field for field in run["fields"]}
+    assert not any(
+        field["key"] == "strategy.name" and field["source_page"] == 1 for field in run["fields"]
+    )
+    expected = {
+        "strategy.asset_class": ("credit", 1),
+        "terms.management_fee": ("1.25%", 1),
+        "operations.aum": ("$1.2bn", 2),
+        "performance.net_return_1y": ("8.4%", 2),
+        "strategy.name": ("Summit Arc Credit", 2),
+    }
+    for key, (value, page) in expected.items():
+        assert fields[key]["value"] == value
+        assert fields[key]["source_page"] == page
+        assert fields[key]["location"]["source_page"] == page
+        assert fields[key]["method"] == "doc-lineage:text_layer"
+        assert run["provenance"]["evidence"][key]["source_page"] == page
+
+
+def test_production_pdf_missing_doc_lineage_extra_fails_visibly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B15: an absent extra is a named dependency error, not a pdf-primary downgrade."""
+    from inv_man_intake.extraction import MissingExtractionDependencyError
+    from inv_man_intake.extraction.providers import doc_lineage_adapter, pdf_primary
+
+    class AbsentDocLineage:
+        def __init__(self) -> None:
+            raise ModuleNotFoundError("No module named 'doc_lineage'", name="doc_lineage")
+
+    class ForbiddenPdfPrimary:
+        def __init__(self) -> None:
+            raise AssertionError("production must not downgrade to pdf-primary")
+
+    _forbid_legacy_pdf_fixture_service(monkeypatch)
+    monkeypatch.setattr(doc_lineage_adapter, "DocLineageExtractionProvider", AbsentDocLineage)
+    monkeypatch.setattr(pdf_primary, "PdfPrimaryExtractionProvider", ForbiddenPdfPrimary)
+    bundle = _write_external_layout_bundle(tmp_path / "bundle")
+    output = tmp_path / "out"
+
+    with pytest.raises(MissingExtractionDependencyError, match="extraction-doc-lineage") as caught:
+        main([str(bundle), "--out", str(output)])
+
+    assert caught.value.package == "doc_lineage"
+    assert caught.value.file_name == "summit_arc_investment_update.pdf"
+    assert not (output / "run.json").exists()
+
+
+def test_production_pdf_broken_doc_lineage_install_propagates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B15: a transitive import failure inside Doc-Lineage is not relabelled as missing."""
+    from inv_man_intake.extraction import MissingExtractionDependencyError
+    from inv_man_intake.extraction.providers import doc_lineage_adapter
+
+    class BrokenDocLineage:
+        def __init__(self) -> None:
+            raise ModuleNotFoundError("No module named 'pypdf'", name="pypdf")
+
+    _forbid_legacy_pdf_fixture_service(monkeypatch)
+    monkeypatch.setattr(doc_lineage_adapter, "DocLineageExtractionProvider", BrokenDocLineage)
+    bundle = _write_external_layout_bundle(tmp_path / "bundle")
+    output = tmp_path / "out"
+
+    with pytest.raises(ModuleNotFoundError) as caught:
+        main([str(bundle), "--out", str(output)])
+
+    assert caught.value.name == "pypdf"
+    assert not isinstance(caught.value, MissingExtractionDependencyError)
+    assert not (output / "run.json").exists()
+
+
+def test_production_incomplete_extraction_routes_to_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """B18: unresolved production extraction is an attributable review outcome, not id-only."""
+    from inv_man_intake import v1_smoke
+    from inv_man_intake.observability import Tracer, new_trace_context
+
+    _forbid_legacy_pdf_fixture_service(monkeypatch)
+    # The historical pseudo-PDF has no font resources: Doc-Lineage reads no page text.
+    unreadable = (_FIXTURE_EXTRACTION / "summit_arc_investment_update.pdf").read_bytes()
+    bundle = _write_external_layout_bundle(tmp_path / "bundle")
+    (bundle.parent / "summit_arc_investment_update.pdf").write_bytes(unreadable)
+    output = tmp_path / "out"
+
+    assert main([str(bundle), "--out", str(output)]) == 1
+    err = capsys.readouterr().err
+    assert "incomplete-extraction" in err
+    assert "Doc-Lineage left unreadable PDF pages" in err
+    assert not (output / "run.json").exists()
+
+    with pytest.raises(v1_smoke.ExtractionReviewRequiredError) as caught:
+        v1_smoke._run_extraction_smoke(
+            tracer=Tracer(enabled=False),
+            trace_context=new_trace_context(),
+            source_doc_id="doc-unreadable",
+            primary_file_name="manager_update.pdf",
+            content=unreadable,
+            correlation_id="corr-unreadable",
+            smoke_mode=False,
+        )
+    failure = caught.value
+    assert failure.disposition == v1_smoke.INCOMPLETE_EXTRACTION_DISPOSITION
+    assert failure.file_name == "manager_update.pdf"
+    assert failure.escalation_route == "ops_review"
+    assert failure.errors[0].startswith("pyodide-light: Doc-Lineage left unreadable PDF pages")
+    assert failure.errors[1].startswith("incomplete-extraction: no production fallback")
+    assert "doc-unreadable" in failure.errors[1]
 
 
 @pytest.mark.parametrize(
@@ -614,7 +1165,7 @@ def test_ingest_primary_uses_submitted_bytes_filename_and_id(
     primary_entry = next(entry for entry in payload["files"] if entry["file_name"].endswith(".pdf"))
     (bundle_path.parent / primary_entry["file_name"]).unlink()
     submitted_name = f"submitted-manager-update{Path(primary).suffix}"
-    submitted_bytes = (_FIXTURE_EXTRACTION / primary).read_bytes() + b"\nsubmitted-primary-marker\n"
+    submitted_bytes = _production_fixture(primary).read_bytes() + b"\nsubmitted-primary-marker\n"
     primary_entry["file_name"] = submitted_name
     if explicit_id:
         primary_entry["document_id"] = "external-manager-update-902"
@@ -769,7 +1320,20 @@ def test_ingest_multiple_workbooks_selects_track_record_by_role(
     run = _run_score(bundle_path, tmp_path / "out")
 
     assert run["inputs"]["file_count"] == 3
-    assert observed == [(workbook_id, (bundle_path.parent / workbook_name).read_bytes())]
+    decoy_index = next(
+        index for index, entry in enumerate(payload["files"]) if entry["file_name"] == decoy_name
+    )
+    decoy_id = f"{payload['package_id']}:doc:{decoy_index}"
+    # #1125: the extra workbook also reaches the review boundary, in file-name order.
+    assert observed == [
+        (decoy_id, (bundle_path.parent / decoy_name).read_bytes()),
+        (workbook_id, (bundle_path.parent / workbook_name).read_bytes()),
+    ]
+    dispositions = {row["document_id"]: row["disposition"] for row in run["documents"]}
+    assert dispositions[workbook_id]["role"] == "performance_workbook"
+    assert dispositions[workbook_id]["status"] == "analysed"
+    assert dispositions[decoy_id]["status"] == "review_required"
+    assert dispositions[decoy_id]["reason"] == "extra_workbook"
     assert run["performance"]["monthly"] == [
         {"as_of": as_of, "value": value} for as_of, value in _SCORE_ROWS
     ]
@@ -857,16 +1421,84 @@ def test_ingest_rejected_registration_stops_before_extraction(
     assert not output_dir.exists(), "rejected intake must not emit successful run artifacts"
 
 
-def _write_performance_workbook(path: Path, rows: list[tuple[object, ...]]) -> None:
+def _write_performance_workbook(
+    path: Path, rows: list[tuple[object, ...]], *, include_frequency: bool = False
+) -> None:
     from openpyxl import Workbook
 
     workbook = Workbook()
     sheet = workbook.active
-    sheet.append(("as_of", "value"))
+    sheet.append(("as_of", "value", "frequency") if include_frequency else ("as_of", "value"))
     for row in rows:
         sheet.append(row)
     workbook.save(path)
     workbook.close()
+
+
+@pytest.mark.parametrize("frequencies", [("quarterly", "annual"), ("quarterly",), ("annual",)])
+def test_ingest_quarterly_annual_returns(tmp_path: Path, frequencies: tuple[str, ...]) -> None:
+    bundle_path = _write_external_layout_bundle(tmp_path / "bundle-root")
+    bundle = json.loads(bundle_path.read_text())
+    workbook_name = "submitted-manager-returns.xlsx"
+    for entry in bundle["files"]:
+        if entry["role"] == "performance_track_record":
+            entry["file_name"] = workbook_name
+    bundle_path.write_text(json.dumps(bundle))
+    workbook_path = bundle_path.parent / workbook_name
+
+    monthly_rows = [("2024-01-31", 0.12), ("2024-02-29", -0.07), ("2024-03-31", 0.03)]
+    _write_performance_workbook(workbook_path, monthly_rows)
+    monthly_out = tmp_path / "monthly-only"
+    assert main([str(bundle_path), "--out", str(monthly_out)]) == 0
+    monthly_only = json.loads((monthly_out / "run.json").read_text())["performance"]
+    assert monthly_only["monthly"] == [
+        {"as_of": as_of, "value": value} for as_of, value in monthly_rows
+    ]
+    assert monthly_only["status"] == "available"
+    assert "quarterly" not in monthly_only
+    assert "annual" not in monthly_only
+
+    optional_rows = {
+        "quarterly": ("2024-02-15", 0.09, "quarterly"),
+        "annual": ("2023-05-20", 0.18, "annual"),
+    }
+    rows = [(as_of, value, "monthly") for as_of, value in monthly_rows]
+    rows.extend(optional_rows[frequency] for frequency in frequencies)
+    _write_performance_workbook(workbook_path, rows, include_frequency=True)
+    mixed_out = tmp_path / "mixed"
+    assert main([str(bundle_path), "--out", str(mixed_out)]) == 0
+    mixed = json.loads((mixed_out / "run.json").read_text())["performance"]
+    expected = {
+        "quarterly": [
+            {"as_of": "2024-03-31", "value": 0.09, "source_file_name": workbook_name},
+        ],
+        "annual": [
+            {"as_of": "2023-12-31", "value": 0.18, "source_file_name": workbook_name},
+        ],
+    }
+    assert mixed == {
+        **monthly_only,
+        **{frequency: expected[frequency] for frequency in frequencies},
+    }
+
+
+def test_ingest_quarterly_annual_without_monthly_is_unavailable(tmp_path: Path) -> None:
+    bundle_path = _write_external_layout_bundle(tmp_path / "bundle-root")
+    _write_performance_workbook(
+        bundle_path.parent / "summit_arc_track_record.xlsx",
+        [("2024-03-31", 0.09, "quarterly"), ("2024-12-31", 0.18, "annual")],
+        include_frequency=True,
+    )
+    output_dir = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output_dir)]) == 0
+    run = json.loads((output_dir / "run.json").read_text())
+    performance = run["performance"]
+    assert performance["status"] == "unavailable"
+    assert performance["monthly"] is None
+    assert performance["metrics"] is None
+    assert "quarterly" not in performance
+    assert "annual" not in performance
+    assert any(warning["code"] == "performance:unavailable" for warning in run["warnings"])
 
 
 @pytest.mark.parametrize(
@@ -955,6 +1587,9 @@ def _write_score_bundle(
 
 
 def _run_score(bundle_path: Path, output_dir: Path) -> dict:
+    from tests.conftest import ensure_extraction_doc_lineage
+
+    ensure_extraction_doc_lineage()
     assert main([str(bundle_path), "--out", str(output_dir)]) == 0
     return json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
 
@@ -1099,6 +1734,49 @@ def test_ingest_score_within_class_aum_change_changes_operational_component(
     assert changed["final_score"] != pytest.approx(baseline["final_score"])
 
 
+def test_ingest_score_baseline_management_fee_yields_decimal_0_0125(tmp_path: Path) -> None:
+    """Ordinary ``1.25%`` management fee must normalize to 0.0125 on the scoring path."""
+    bundle = json.loads(
+        Path("tests/fixtures/intake/pptx_primary_mixed_bundle.json").read_text(encoding="utf-8")
+    )
+    bundle["files"] = [
+        entry
+        for entry in bundle["files"]
+        if entry["role"] in {"investment_deck", "performance_track_record"}
+    ]
+    deck_name, workbook_name = (entry["file_name"] for entry in bundle["files"])
+    shutil.copyfile(_production_fixture(deck_name), tmp_path / deck_name)
+    _write_performance_workbook(
+        tmp_path / workbook_name,
+        [("2024-01-31", 0.01), ("2024-02-29", -0.01), ("2024-03-31", 0.0)],
+    )
+    bundle_path = tmp_path / "bundle.json"
+    bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
+
+    output = tmp_path / "out-base"
+    run = _run_score(bundle_path, output)
+    fee_field = next(f for f in run["fields"] if f["key"] == "terms.management_fee")
+    assert fee_field["value"] == "1.25%"
+    fee = v1_smoke._parse_percent(fee_field["value"])
+    assert fee == pytest.approx(0.0125)
+
+    aum_field = next(f for f in run["fields"] if f["key"] == "operations.aum")
+    aum = v1_smoke._parse_aum(aum_field["value"])
+    assert aum is not None
+    aum_score = v1_smoke._clamp01((math.log10(aum) - 6.0) / 4.0)
+    operational_score = round(
+        v1_smoke._clamp01(0.6 * aum_score + 0.4 * v1_smoke._clamp01(1.0 - fee / 0.03)),
+        6,
+    )
+    explainability = json.loads((output / "explainability.json").read_text(encoding="utf-8"))
+    operational = next(
+        item for item in explainability["components"] if item["component"] == "operational_quality"
+    )
+    assert operational["contribution"] == pytest.approx(
+        round(operational["weight"] * operational_score, 6)
+    )
+
+
 def test_ingest_score_fee_change_changes_only_operational_component(tmp_path: Path) -> None:
     baseline = _run_score(_write_score_bundle(tmp_path, name="bundle-base"), tmp_path / "out-base")
     changed = _run_score(
@@ -1149,6 +1827,79 @@ def test_ingest_score_net_return_change_changes_only_risk_adjusted_component(
     assert changed["final_score"] < baseline["final_score"]
 
 
+def test_ingest_score_signed_leading_decimal(tmp_path: Path) -> None:
+    from zipfile import ZipFile
+
+    bundle = json.loads(
+        Path("tests/fixtures/intake/pptx_primary_mixed_bundle.json").read_text(encoding="utf-8")
+    )
+    bundle["files"] = [
+        entry
+        for entry in bundle["files"]
+        if entry["role"] in {"investment_deck", "performance_track_record"}
+    ]
+    deck_name, workbook_name = (entry["file_name"] for entry in bundle["files"])
+    bundle_path = tmp_path / "bundle.json"
+    bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
+
+    with (
+        ZipFile(_production_fixture(deck_name)) as original,
+        ZipFile(tmp_path / deck_name, "w") as updated,
+    ):
+        for member in original.infolist():
+            data = original.read(member)
+            if member.filename == "ppt/slides/slide1.xml":
+                data = data.replace(b"Net return 1y: 8.40%", b"Net Return 1Y: -.5%")
+            updated.writestr(member, data)
+    _write_performance_workbook(
+        tmp_path / workbook_name,
+        [("2024-01-31", 0.01), ("2024-02-29", -0.01), ("2024-03-31", 0.0)],
+    )
+
+    output = tmp_path / "out"
+    run = _run_score(bundle_path, output)
+    explainability = json.loads((output / "explainability.json").read_text(encoding="utf-8"))
+    risk_adjusted = next(
+        item
+        for item in explainability["components"]
+        if item["component"] == "risk_adjusted_returns"
+    )
+
+    key = "performance.net_return_1y"
+    field = next(field for field in run["fields"] if field["key"] == key)
+    assert field["value"] == "-.5%"
+    net_return = v1_smoke._parse_percent(field["value"])
+    assert net_return == pytest.approx(-0.005)
+    # Zero-mean workbook -> Sharpe and Sortino are both 0; risk uses parsed net return.
+    sharpe_like = 0.0
+    risk_score = v1_smoke._clamp01(
+        0.8 * v1_smoke._clamp01(0.5 + sharpe_like / 4.0)
+        + 0.2 * v1_smoke._clamp01(0.5 + net_return / 0.20)
+    )
+    assert risk_adjusted["contribution"] == pytest.approx(risk_adjusted["weight"] * risk_score)
+    evidence_pointer = run["provenance"]["evidence"][key]
+    assert evidence_pointer["snippet"] == "Net Return 1Y: -.5%"
+    assert field["snippet"] == evidence_pointer["snippet"]
+    evidence = [
+        json.loads(path.read_text(encoding="utf-8")) for path in output.glob("evidence-*.json")
+    ]
+    net_return_evidence = next(item for item in evidence if item["fact_ref"] == key)
+    assert net_return_evidence["excerpt"] == evidence_pointer["snippet"]
+    assert "-.5%" in net_return_evidence["excerpt"]
+
+    document_ids = set(run["inputs"]["document_ids"])
+    for provenance in risk_adjusted["provenance"]:
+        if provenance["source_kind"] != "document":
+            continue
+        assert provenance["source_doc_id"] in document_ids
+        resolved = run["provenance"]["evidence"][provenance["reference"]]
+        assert provenance["source_doc_id"] == resolved["source_doc_id"]
+        assert provenance["source_page"] == resolved["source_page"]
+        if provenance["reference"] == key:
+            assert resolved["snippet"] == evidence_pointer["snippet"]
+            assert field["value"] in resolved["snippet"]
+
+
 def test_ingest_score_key_person_change_changes_only_team_component(tmp_path: Path) -> None:
     baseline = _run_score(_write_score_bundle(tmp_path, name="bundle-base"), tmp_path / "out-base")
     changed = _run_score(
@@ -1185,6 +1936,59 @@ def test_ingest_score_unsupported_asset_class_is_unavailable(tmp_path: Path) -> 
     assert run["explainability"]["status"] == "unavailable"
     assert run["explainability"]["reason"] == "evidence_backed_score_components_unavailable"
     assert any(w["code"] == "scoring:unavailable" for w in run["warnings"])
+
+
+def test_ingest_invalid_asset_class_enqueues_review(tmp_path: Path) -> None:
+    from tests.conftest import ensure_extraction_doc_lineage
+
+    from inv_man_intake.workflow_validation import load_validation_queue, queue_replay_key
+
+    ensure_extraction_doc_lineage()
+
+    prose_bundle = _write_score_bundle(
+        tmp_path,
+        name="bundle-macro-prose",
+        pdf_replacements=((b"credit", b"macro We trade global rates across G10"),),
+    )
+    prose_run = _run_score(prose_bundle, tmp_path / "out-macro-prose")
+    prose_fields = {field["key"]: field["value"] for field in prose_run["fields"]}
+    assert prose_fields["strategy.asset_class"] == "macro"
+    assert isinstance(prose_run["final_score"], float)
+    assert not any(
+        item.escalation_reason == "evidence_backed_scoring_blocked"
+        for item in load_validation_queue(tmp_path / "out-macro-prose" / "validation-queue.json")
+    )
+
+    semicolon_bundle = _write_score_bundle(
+        tmp_path,
+        name="bundle-macro-semicolon",
+        pdf_replacements=((b"credit", b"macro; We trade global rates across G10"),),
+    )
+    semicolon_run = _run_score(semicolon_bundle, tmp_path / "out-macro-semicolon")
+    semicolon_fields = {field["key"]: field["value"] for field in semicolon_run["fields"]}
+    assert semicolon_fields["strategy.asset_class"] == "macro"
+    assert isinstance(semicolon_run["final_score"], float)
+
+    invalid_bundle = _write_score_bundle(
+        tmp_path,
+        name="bundle-banana-prose",
+        pdf_replacements=((b"credit", b"banana extra prose"),),
+    )
+    invalid_out = tmp_path / "out-banana-prose"
+    invalid_run = _run_score(invalid_bundle, invalid_out)
+    assert invalid_run["final_score"] is None
+    assert invalid_run["explainability"]["reason"] == "evidence_backed_score_components_unavailable"
+    queue_items = load_validation_queue(invalid_out / "validation-queue.json")
+    blocked = [
+        item for item in queue_items if item.escalation_reason == "evidence_backed_scoring_blocked"
+    ]
+    assert len(blocked) == 1
+    item = blocked[0]
+    assert item.item_id == queue_replay_key(
+        invalid_run["inputs"]["package_id"], "evidence_backed_scoring_blocked"
+    )
+    assert item.details is not None
+    assert item.details["blocking_field_keys"] == ["strategy.asset_class"]
 
 
 def test_ingest_score_ambiguous_aum_is_unavailable(tmp_path: Path) -> None:
@@ -1230,6 +2034,32 @@ def test_ingest_score_insufficient_evidence_is_unavailable(tmp_path: Path) -> No
     assert any(w["code"] == "scoring:unavailable" for w in run["warnings"])
 
 
+def _write_operator_confirmation(
+    path: Path,
+    *,
+    package_id: str,
+    evidence_hash: str,
+    reviewer: str | None = "analyst_001",
+    decision: str = "confirm",
+    decided_at: str = "2026-03-04T12:00:00Z",
+    schema_version: str = "operator-confirmation/v1",
+    note: str | None = None,
+) -> Path:
+    payload: dict[str, object] = {
+        "schema_version": schema_version,
+        "package_id": package_id,
+        "decision": decision,
+        "decided_at": decided_at,
+        "evidence_hash": evidence_hash,
+    }
+    if reviewer is not None:
+        payload["reviewer"] = reviewer
+    if note is not None:
+        payload["note"] = note
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return path
+
+
 def test_ingest_score_nonstandard_series_requires_operator_confirmation(
     tmp_path: Path,
 ) -> None:
@@ -1237,6 +2067,8 @@ def test_ingest_score_nonstandard_series_requires_operator_confirmation(
     # scoring gate blocks scoring until an operator confirms it: the run
     # stays unavailable with the operator-action reason, not a score and
     # not the minimum-evidence reason (evidence is otherwise sufficient).
+    from inv_man_intake.workflow_validation import load_validation_queue, queue_replay_key
+
     rows = [
         ("2024-01-31", 0.12),
         ("2024-03-31", 0.03),
@@ -1244,12 +2076,399 @@ def test_ingest_score_nonstandard_series_requires_operator_confirmation(
         ("2024-05-31", 0.04),
     ]
     bundle = _write_score_bundle(tmp_path, name="bundle-gap", rows=rows)
-    run = _run_score(bundle, tmp_path / "out-gap")
+    first_out = tmp_path / "out-gap"
+    run = _run_score(bundle, first_out)
     assert run["performance"]["status"] == "available"
     assert run["final_score"] is None
     assert run["explainability"]["status"] == "unavailable"
     assert run["explainability"]["reason"] == "operator_confirmation_required"
     assert any(w["code"] == "scoring:unavailable" for w in run["warnings"])
+
+    queue_items = load_validation_queue(first_out / "validation-queue.json")
+    assert len(queue_items) == 1
+    item = queue_items[0]
+    assert item.state == "pending_triage"
+    assert item.owner_id is None and item.owner_role is None
+    assert item.package_id == run["inputs"]["package_id"]
+    assert item.escalation_reason == "operator_confirmation_required"
+    assert item.item_id == queue_replay_key(item.package_id, "operator_confirmation_required")
+    assert item.details is not None
+    assert item.details["tag"] == "backfilled"
+    assert item.details["rationale"]
+    assert "missing_months:1" in item.details["evidence"]
+    assert "missing_month:2024-02-29" in item.details["evidence"]
+    evidence_hash = item.details["evidence_hash"]
+    assert isinstance(evidence_hash, str) and evidence_hash.startswith("sha256:")
+
+    confirmation_path = _write_operator_confirmation(
+        tmp_path / "operator-confirmation.json",
+        package_id=item.package_id,
+        evidence_hash=evidence_hash,
+        reviewer="analyst_001",
+        decided_at="2026-03-04T12:00:00Z",
+        note="Verified missing Feb 2024 month with manager.",
+    )
+    second_out = tmp_path / "out-confirmed"
+    assert (
+        main(
+            [
+                str(bundle),
+                "--out",
+                str(second_out),
+                "--operator-confirmation",
+                str(confirmation_path),
+            ]
+        )
+        == 0
+    )
+    confirmed_run = json.loads((second_out / "run.json").read_text(encoding="utf-8"))
+    assert isinstance(confirmed_run["final_score"], float)
+    assert confirmed_run["explainability"]["overall_score"] == pytest.approx(
+        confirmed_run["final_score"]
+    )
+    assert confirmed_run["explainability"]["operator_confirmation"] == {
+        "reviewer": "analyst_001",
+        "decided_at": "2026-03-04T12:00:00Z",
+        "evidence_hash": evidence_hash,
+        "source_path": str(confirmation_path),
+        "note": "Verified missing Feb 2024 month with manager.",
+    }
+    explainability_artifact = json.loads(
+        (second_out / "explainability.json").read_text(encoding="utf-8")
+    )
+    assert explainability_artifact == confirmed_run["explainability"]
+    assert not any(w["code"] == "scoring:unavailable" for w in confirmed_run["warnings"])
+    assert confirmed_run["explainability"].get("confirmed_missing_months") == ["2024-02-29"]
+    assert any(
+        w["code"] == "performance:confirmed_missing_months:2024-02-29"
+        for w in confirmed_run["warnings"]
+    )
+    assert load_validation_queue(second_out / "validation-queue.json") == ()
+
+
+_MISSING_MONTH_FIXTURES: tuple[tuple[str, list[tuple[str, float]], tuple[str, ...]], ...] = (
+    (
+        "two_gaps_short_series",
+        [
+            ("2024-01-31", 0.12),
+            ("2024-03-31", 0.03),
+            ("2024-05-31", 0.04),
+            ("2024-06-30", 0.02),
+        ],
+        ("2024-02-29", "2024-04-30"),
+    ),
+    (
+        "non_contiguous_gaps_longer_series",
+        [
+            ("2024-01-31", 0.12),
+            ("2024-03-31", 0.03),
+            ("2024-04-30", -0.02),
+            ("2024-06-30", 0.04),
+            ("2024-07-31", 0.01),
+            ("2024-08-31", 0.02),
+            ("2024-09-30", 0.01),
+            ("2024-10-31", 0.02),
+        ],
+        ("2024-02-29", "2024-05-31"),
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    "fixture_name,rows,expected_missing",
+    _MISSING_MONTH_FIXTURES,
+    ids=[fixture[0] for fixture in _MISSING_MONTH_FIXTURES],
+)
+def test_ingest_missing_months_lists_dates_in_queue_and_warning_after_confirm(
+    tmp_path: Path,
+    fixture_name: str,
+    rows: list[tuple[str, float]],
+    expected_missing: tuple[str, ...],
+) -> None:
+    from inv_man_intake.workflow_validation import load_validation_queue
+
+    bundle = _write_score_bundle(tmp_path, name=f"bundle-{fixture_name}", rows=rows)
+    first_out = tmp_path / f"out-{fixture_name}"
+    run = _run_score(bundle, first_out)
+    assert run["final_score"] is None
+    assert run["explainability"]["reason"] == "operator_confirmation_required"
+
+    queue_items = load_validation_queue(first_out / "validation-queue.json")
+    confirmation_items = [
+        item for item in queue_items if item.escalation_reason == "operator_confirmation_required"
+    ]
+    assert len(confirmation_items) == 1
+    item = confirmation_items[0]
+    evidence = item.details["evidence"]
+    assert f"missing_months:{len(expected_missing)}" in evidence
+    for month in expected_missing:
+        assert f"missing_month:{month}" in evidence
+
+    evidence_hash = item.details["evidence_hash"]
+    confirmation_path = _write_operator_confirmation(
+        tmp_path / f"operator-confirmation-{fixture_name}.json",
+        package_id=item.package_id,
+        evidence_hash=evidence_hash,
+    )
+    second_out = tmp_path / f"out-{fixture_name}-confirmed"
+    assert (
+        main(
+            [
+                str(bundle),
+                "--out",
+                str(second_out),
+                "--operator-confirmation",
+                str(confirmation_path),
+            ]
+        )
+        == 0
+    )
+    confirmed_run = json.loads((second_out / "run.json").read_text(encoding="utf-8"))
+    assert isinstance(confirmed_run["final_score"], float)
+    explainability_artifact = json.loads(
+        (second_out / "explainability.json").read_text(encoding="utf-8")
+    )
+    assert explainability_artifact == confirmed_run["explainability"]
+    assert confirmed_run["explainability"].get("confirmed_missing_months") == list(expected_missing)
+    expected_warning = "performance:confirmed_missing_months:" + ",".join(expected_missing)
+    assert any(w["code"] == expected_warning for w in confirmed_run["warnings"])
+
+
+def test_ingest_operator_confirmation_keeps_document_scoped_queue_items(tmp_path: Path) -> None:
+    """#1125 + #1126: the package-scoped confirmation item joins, never replaces, document items."""
+    from inv_man_intake.workflow_validation import load_validation_queue, queue_replay_key
+
+    rows = [
+        ("2024-01-31", 0.12),
+        ("2024-03-31", 0.03),
+        ("2024-04-30", -0.02),
+        ("2024-05-31", 0.04),
+    ]
+    bundle_path = _write_score_bundle(tmp_path, name="bundle-gap-notes", rows=rows)
+    payload = json.loads(bundle_path.read_text())
+    (bundle_path.parent / "call_notes.txt").write_bytes(b"call notes")
+    payload["files"].append(
+        {"file_name": "call_notes.txt", "role": "supporting_material", "source_ref": "email:x"}
+    )
+    bundle_path.write_text(json.dumps(payload))
+
+    output = tmp_path / "out"
+    run = _run_score(bundle_path, output)
+    assert run["explainability"]["reason"] == "operator_confirmation_required"
+
+    queue_items = load_validation_queue(output / "validation-queue.json")
+    notes = next(row for row in run["documents"] if row["file_name"] == "call_notes.txt")
+    package_id = run["inputs"]["package_id"]
+    assert [(item.escalation_reason, item.document_id) for item in queue_items] == [
+        ("operator_confirmation_required", None),
+        ("unsupported_secondary", notes["document_id"]),
+    ]
+    assert queue_items[0].item_id == queue_replay_key(package_id, "operator_confirmation_required")
+    assert notes["disposition"]["queue_item_id"] == queue_items[1].item_id
+
+
+@pytest.mark.parametrize(
+    ("mutation", "expected_rejection"),
+    [
+        ("wrong_package_id", "package_id_mismatch"),
+        ("missing_reviewer", "missing_reviewer"),
+        ("blank_reviewer", "missing_reviewer"),
+        ("wrong_decision", "invalid_decision"),
+        ("wrong_schema_version", "unsupported_schema_version"),
+        ("naive_decided_at", "invalid_decided_at"),
+        ("different_workbook_hash", "evidence_hash_mismatch"),
+        ("unexpected_field", "unexpected_fields"),
+        ("malformed_json", "invalid_json"),
+    ],
+)
+def test_ingest_score_operator_confirmation_rejects_invalid_or_mismatched(
+    tmp_path: Path,
+    mutation: str,
+    expected_rejection: str,
+) -> None:
+    from inv_man_intake.workflow_validation import load_validation_queue
+
+    rows = [
+        ("2024-01-31", 0.12),
+        ("2024-03-31", 0.03),
+        ("2024-04-30", -0.02),
+        ("2024-05-31", 0.04),
+    ]
+    bundle = _write_score_bundle(tmp_path, name="bundle-gap", rows=rows)
+    first_out = tmp_path / "out-first"
+    _run_score(bundle, first_out)
+    first_item = load_validation_queue(first_out / "validation-queue.json")[0]
+    assert first_item.details is not None
+    evidence_hash = str(first_item.details["evidence_hash"])
+
+    other_rows = [
+        ("2024-01-31", 0.09),
+        ("2024-03-31", 0.01),
+        ("2024-04-30", -0.01),
+        ("2024-05-31", 0.02),
+    ]
+    other_bundle = _write_score_bundle(tmp_path, name="bundle-other", rows=other_rows)
+    other_out = tmp_path / "out-other"
+    _run_score(other_bundle, other_out)
+    other_item = load_validation_queue(other_out / "validation-queue.json")[0]
+    assert other_item.details is not None
+    other_hash = str(other_item.details["evidence_hash"])
+    assert other_hash != evidence_hash
+
+    confirmation_path = tmp_path / f"confirmation-{mutation}.json"
+    if mutation == "malformed_json":
+        confirmation_path.write_text("{not-json", encoding="utf-8")
+    elif mutation == "unexpected_field":
+        _write_operator_confirmation(
+            confirmation_path,
+            package_id=first_item.package_id,
+            evidence_hash=evidence_hash,
+        )
+        payload = json.loads(confirmation_path.read_text(encoding="utf-8"))
+        payload["extra"] = "unexpected"
+        confirmation_path.write_text(json.dumps(payload), encoding="utf-8")
+    else:
+        package_id = "pkg_wrong_999" if mutation == "wrong_package_id" else first_item.package_id
+        reviewer: str | None = "analyst_001"
+        if mutation == "missing_reviewer":
+            reviewer = None
+        elif mutation == "blank_reviewer":
+            reviewer = "   "
+        decision = "reject" if mutation == "wrong_decision" else "confirm"
+        schema_version = (
+            "operator-confirmation/v999"
+            if mutation == "wrong_schema_version"
+            else "operator-confirmation/v1"
+        )
+        decided_at = (
+            "2026-03-04T12:00:00" if mutation == "naive_decided_at" else "2026-03-04T12:00:00Z"
+        )
+        confirmed_hash = other_hash if mutation == "different_workbook_hash" else evidence_hash
+        _write_operator_confirmation(
+            confirmation_path,
+            package_id=package_id,
+            evidence_hash=confirmed_hash,
+            reviewer=reviewer,
+            decision=decision,
+            schema_version=schema_version,
+            decided_at=decided_at,
+        )
+
+    rejected_out = tmp_path / f"out-{mutation}"
+    assert (
+        main(
+            [
+                str(bundle),
+                "--out",
+                str(rejected_out),
+                "--operator-confirmation",
+                str(confirmation_path),
+            ]
+        )
+        == 0
+    )
+    run = json.loads((rejected_out / "run.json").read_text(encoding="utf-8"))
+    assert run["final_score"] is None
+    assert run["explainability"]["status"] == "unavailable"
+    assert run["explainability"]["reason"] == "operator_confirmation_required"
+    assert "operator_confirmation" not in run["explainability"]
+    warning_codes = {w["code"] for w in run["warnings"]}
+    assert "scoring:unavailable" in warning_codes
+    assert f"operator_confirmation:rejected:{expected_rejection}" in warning_codes
+    queue_items = load_validation_queue(rejected_out / "validation-queue.json")
+    assert len(queue_items) == 1
+    assert queue_items[0].escalation_reason == "operator_confirmation_required"
+
+
+def test_ingest_score_operator_confirmation_rejected_after_workbook_return_change(
+    tmp_path: Path,
+) -> None:
+    from inv_man_intake.workflow_validation import load_validation_queue
+
+    rows = [
+        ("2024-01-31", 0.12),
+        ("2024-03-31", 0.03),
+        ("2024-04-30", -0.02),
+        ("2024-05-31", 0.04),
+    ]
+    bundle = _write_score_bundle(tmp_path, name="bundle-stale", rows=rows)
+    first_out = tmp_path / "out-1"
+    _run_score(bundle, first_out)
+    first_item = load_validation_queue(first_out / "validation-queue.json")[0]
+    assert first_item.details is not None
+    original_hash = str(first_item.details["evidence_hash"])
+
+    confirmation_path = _write_operator_confirmation(
+        tmp_path / "confirmation.json",
+        package_id=first_item.package_id,
+        evidence_hash=original_hash,
+    )
+    confirmed_out = tmp_path / "out-2"
+    assert (
+        main(
+            [
+                str(bundle),
+                "--out",
+                str(confirmed_out),
+                "--operator-confirmation",
+                str(confirmation_path),
+            ]
+        )
+        == 0
+    )
+    confirmed_run = json.loads((confirmed_out / "run.json").read_text(encoding="utf-8"))
+    assert isinstance(confirmed_run["final_score"], float)
+
+    # Mutate a single workbook return: the earlier confirmation is now stale.
+    updated_rows = list(rows)
+    updated_rows[0] = ("2024-01-31", 0.15)
+    _write_performance_workbook(bundle.parent / "summit_arc_track_record.xlsx", updated_rows)
+
+    stale_out = tmp_path / "out-3"
+    assert (
+        main(
+            [
+                str(bundle),
+                "--out",
+                str(stale_out),
+                "--operator-confirmation",
+                str(confirmation_path),
+            ]
+        )
+        == 0
+    )
+    stale_run = json.loads((stale_out / "run.json").read_text(encoding="utf-8"))
+    assert stale_run["final_score"] is None
+    assert stale_run["explainability"]["status"] == "unavailable"
+    assert stale_run["explainability"]["reason"] == "operator_confirmation_required"
+    assert "operator_confirmation" not in stale_run["explainability"]
+    assert any(
+        w["code"] == "operator_confirmation:rejected:evidence_hash_mismatch"
+        for w in stale_run["warnings"]
+    )
+    stale_items = load_validation_queue(stale_out / "validation-queue.json")
+    assert len(stale_items) == 1
+    assert stale_items[0].details is not None
+    assert stale_items[0].details["evidence_hash"] != original_hash
+
+
+def test_ingest_score_operator_confirmation_missing_file_fails_cleanly(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bundle = _write_score_bundle(tmp_path, name="bundle-missing-conf")
+    missing_path = tmp_path / "does-not-exist.json"
+    exit_code = main(
+        [
+            str(bundle),
+            "--out",
+            str(tmp_path / "out-missing-conf"),
+            "--operator-confirmation",
+            str(missing_path),
+        ]
+    )
+    assert exit_code == 1
+    assert "operator confirmation not found" in capsys.readouterr().err
 
 
 def test_ingest_score_deliberate_break_constants_would_fail(tmp_path: Path) -> None:
@@ -1261,7 +2480,8 @@ def test_ingest_score_deliberate_break_constants_would_fail(tmp_path: Path) -> N
     baseline = _run_score(_write_score_bundle(tmp_path, name="bundle-base"), tmp_path / "out-base")
     scores = _component_scores(baseline)
     assert scores["operational_quality"] != pytest.approx(0.69)
-    assert scores["transparency"] == pytest.approx(0.788)
+    # Mean Doc-Lineage confidence of the five key fields; the smoke constant is 0.74.
+    assert scores["transparency"] == pytest.approx(0.82)
     assert scores["team_experience"] == pytest.approx(0.35)
     changed = _run_score(
         _write_score_bundle(
@@ -1297,6 +2517,173 @@ def test_ingest_performance_unavailable_for_unparseable_rows(tmp_path: Path, row
     assert run["performance"]["metrics"] is None
     assert run["final_score"] is None
     assert any(warning["code"] == "performance:unavailable" for warning in run["warnings"])
+
+
+@pytest.mark.parametrize(
+    ("rows", "include_frequency"),
+    [
+        pytest.param([("2025-01-01", 0.01), ("2025-01-15", 0.02)], False, id="iso-text"),
+        pytest.param([(date(2025, 1, 1), 0.01), (date(2025, 1, 15), 0.02)], False, id="excel-date"),
+        pytest.param(
+            [
+                ("2025-01-10", 0.015, "monthly"),
+                ("2025-02-12", -0.008, "monthly"),
+                ("2025-03-18", 0.022, "monthly"),
+                ("2025-01-01", 0.01, "quarterly"),
+                ("2025-01-15", 0.02, "quarterly"),
+            ],
+            True,
+            id="quarterly",
+        ),
+    ],
+)
+def test_ingest_retains_artifacts_when_workbook_dates_normalize_to_duplicate_period(
+    tmp_path: Path, rows: list[tuple[object, ...]], include_frequency: bool
+) -> None:
+    """A reporting-period collision preserves artifacts and raw workbook evidence (#1180)."""
+    from inv_man_intake.storage.document_store import FilesystemDocumentStore
+
+    bundle_path = _write_external_layout_bundle(tmp_path / "bundle-root")
+    workbook_name = "summit_arc_track_record.xlsx"
+    primary_name = "summit_arc_investment_update.pdf"
+    workbook_path = bundle_path.parent / workbook_name
+    _write_performance_workbook(workbook_path, rows, include_frequency=include_frequency)
+    workbook_bytes = workbook_path.read_bytes()
+    workbook_sha256 = hashlib.sha256(workbook_bytes).hexdigest()
+    primary_bytes = (bundle_path.parent / primary_name).read_bytes()
+    primary_sha256 = hashlib.sha256(primary_bytes).hexdigest()
+
+    output_dir = tmp_path / "output"
+    durable_args = _durable_args(tmp_path)
+    assert main([str(bundle_path), "--out", str(output_dir), *durable_args]) == 0
+
+    for name in (*_ARTIFACT_FILES, "facts.json", "manifest.json"):
+        assert (output_dir / name).is_file(), f"missing artifact on disk: {name}"
+
+    run = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
+    metadata = json.loads((output_dir / "metadata.json").read_text(encoding="utf-8"))
+    facts_payload = json.loads((output_dir / "facts.json").read_text(encoding="utf-8"))
+    manifest = json.loads((output_dir / "manifest.json").read_text(encoding="utf-8"))
+
+    # Accepted primary document artifacts and extracted fields are preserved.
+    extracted_keys = {field["key"] for field in run["fields"]}
+    assert set(_KEY_FIELDS) <= extracted_keys
+    assert run["evidence_refs"]
+    evidence_files = sorted(output_dir.glob("evidence-*.json"))
+    evidence_ids = {
+        json.loads(path.read_text(encoding="utf-8"))["evidence_id"] for path in evidence_files
+    }
+    assert set(run["evidence_refs"]) == evidence_ids
+    copied_primary = output_dir / "source" / primary_name
+    assert copied_primary.is_file()
+    assert hashlib.sha256(copied_primary.read_bytes()).hexdigest() == primary_sha256
+    assert copied_primary.read_bytes() == primary_bytes
+    assert any(
+        fact["ontology_key"] == "fees.management_fee_rate" for fact in facts_payload["facts"]
+    )
+    assert not any(fact["ontology_key"] == "perf.period_return" for fact in facts_payload["facts"])
+
+    manifest_paths = {entry["path"] for entry in manifest["artifacts"]}
+    assert {*_ARTIFACT_FILES, "facts.json", f"source/{primary_name}"} <= manifest_paths
+    assert {path.name for path in evidence_files} <= manifest_paths
+
+    # Performance falls back to the existing unavailable contract with workbook attribution.
+    performance = run["performance"]
+    assert performance["status"] == "unavailable"
+    assert performance["source"] == "submitted_workbook"
+    assert performance["monthly"] is None
+    assert performance["metrics"] is None
+    assert run["final_score"] is None
+    assert any(warning["code"] == "performance:unavailable" for warning in run["warnings"])
+
+    docs_by_name = {doc["file_name"]: doc for doc in metadata["documents"]}
+    assert docs_by_name[primary_name]["file_hash"] == primary_sha256
+    assert docs_by_name[primary_name]["disposition"]["role"] == "primary"
+    assert docs_by_name[primary_name]["disposition"]["status"] == "analysed"
+
+    workbook_meta = docs_by_name[workbook_name]
+    workbook_doc_id = workbook_meta["document_id"]
+    assert workbook_meta["file_hash"] == workbook_sha256
+    assert workbook_meta["disposition"] == {
+        "document_id": workbook_doc_id,
+        "file_name": workbook_name,
+        "role": "performance_workbook",
+        "status": "unavailable",
+        "reason": "performance_unavailable",
+        "field_count": None,
+        "queue_item_id": None,
+    }
+    assert performance["comparison"]["status"] == "unavailable"
+    assert performance["comparison"]["reason"] == "workbook_unavailable"
+    assert performance["comparison"]["workbook_source"] == {
+        "document_id": workbook_doc_id,
+        "file_name": workbook_name,
+    }
+
+    # Raw workbook bytes remain persisted in the document store without alteration.
+    store = FilesystemDocumentStore(tmp_path / "document-store")
+    workbook_key = f"{metadata['fund_id']}/{workbook_doc_id}"
+    versions = store.list_versions(workbook_key)
+    assert len(versions) == 1
+    assert store.get(workbook_key, versions[-1].version_id) == workbook_bytes
+
+
+@pytest.mark.parametrize("include_quarters", [False, True], ids=["monthly", "mixed-frequency"])
+def test_ingest_distinct_reporting_periods_normalize_to_expected_performance(
+    tmp_path: Path, include_quarters: bool
+) -> None:
+    """Distinct reporting periods normalize to the expected performance values (#1180)."""
+    bundle_path = _write_external_layout_bundle(tmp_path / "bundle-root")
+    workbook_name = "summit_arc_track_record.xlsx"
+    monthly_rows = [("2025-01-10", 0.015), ("2025-02-12", -0.008), ("2025-03-18", 0.022)]
+    rows: list[tuple[object, ...]] = list(monthly_rows)
+    if include_quarters:
+        rows = [(as_of, value, "monthly") for as_of, value in monthly_rows]
+        rows.extend([("2025-01-01", 0.01, "quarterly"), ("2025-04-15", 0.02, "quarterly")])
+    _write_performance_workbook(
+        bundle_path.parent / workbook_name, rows, include_frequency=include_quarters
+    )
+    output_dir = tmp_path / "output"
+    assert main([str(bundle_path), "--out", str(output_dir)]) == 0
+
+    run = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
+    performance = run["performance"]
+    assert performance["status"] == "available"
+    assert performance["source"] == "submitted_workbook"
+    assert performance["monthly"] == [
+        {"as_of": "2025-01-31", "value": 0.015},
+        {"as_of": "2025-02-28", "value": -0.008},
+        {"as_of": "2025-03-31", "value": 0.022},
+    ]
+    if include_quarters:
+        assert performance["quarterly"] == [
+            {"as_of": "2025-03-31", "value": 0.01, "source_file_name": workbook_name},
+            {"as_of": "2025-06-30", "value": 0.02, "source_file_name": workbook_name},
+        ]
+    assert performance["metrics"] is not None
+    assert performance["metrics"]["observation_count"] == 3
+    assert isinstance(run["final_score"], float)
+    assert not any(warning["code"] == "performance:unavailable" for warning in run["warnings"])
+
+
+def test_ingest_normalize_boundary_propagates_unrelated_value_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only duplicate-period normalization collisions are routed to unavailable performance."""
+    from inv_man_intake.run import run_pipeline
+
+    bundle_path = _write_external_layout_bundle(tmp_path / "bundle-root")
+    _write_performance_workbook(
+        bundle_path.parent / "summit_arc_track_record.xlsx",
+        [("2025-01-10", 0.015), ("2025-02-12", -0.008)],
+    )
+
+    def raise_unrelated(_metadata):
+        raise ValueError("unexpected workbook metadata normalization error")
+
+    monkeypatch.setattr(v1_smoke, "normalize_monthly_workbook_metadata", raise_unrelated)
+    with pytest.raises(ValueError, match="unexpected workbook metadata normalization error"):
+        run_pipeline(bundle_path, output_dir=tmp_path / "output")
 
 
 def test_ingest_performance_smoke_retains_fixture_returns(v1_smoke_artifacts) -> None:
@@ -1424,15 +2811,9 @@ def test_ingest_queue_artifact_reloads_real_outcomes_and_manifest(
     bundle = _write_external_layout_bundle(tmp_path / "bundle")
     output = tmp_path / "output"
     args = [str(bundle), "--out", str(output)]
-    if accepted:
-        # A real caller-supplied policy accepts AUM(.72) while leaving the fixture defaults alone.
-        policy = tmp_path / "thresholds.yaml"
-        policy.write_text(
-            Path("config/extraction_thresholds.yaml")
-            .read_text()
-            .replace("key_field_confidence_min: 0.75", "key_field_confidence_min: 0.70")
-        )
-        args += ["--threshold-config", str(policy)]
+    if not accepted:
+        # A real caller-supplied policy rejects Doc-Lineage's 0.82 fields; defaults accept them.
+        args += ["--threshold-config", str(_write_review_policy(tmp_path))]
     started = datetime.now(UTC).replace(microsecond=0)
     assert main(args) == 0
     run = json.loads((output / "run.json").read_text())
@@ -1471,7 +2852,7 @@ def test_ingest_queue_artifact_reloads_real_outcomes_and_manifest(
         item.item_id for item in records
     ]
     replayed_run = json.loads((output / "run.json").read_text())
-    assert replayed_run["run_id"] != run["run_id"]
+    assert replayed_run["run_id"] == run["run_id"]
     if records:
         claimed = claim_for_analyst_triage(
             load_validation_queue(queue_file)[0], analyst_id="explicit-owner", note="Review started"
@@ -1512,7 +2893,8 @@ def test_ingest_queue_replay_preserves_saved_review_by_requiring_new_output(
 
     bundle = _write_external_layout_bundle(tmp_path / "bundle")
     output = tmp_path / "output"
-    args = [str(bundle), "--out", str(output)]
+    policy_args = ["--threshold-config", str(_write_review_policy(tmp_path))]
+    args = [str(bundle), "--out", str(output), *policy_args]
     assert main(args) == 0
     queue_file = output / "validation-queue.json"
     reviewed = claim_for_analyst_triage(
@@ -1523,13 +2905,1536 @@ def test_ingest_queue_replay_preserves_saved_review_by_requiring_new_output(
             reviewed, actor_id="explicit-owner", actor_role="analyst", to_state="completed"
         )
     write_validation_queue(queue_file, [reviewed])
-    saved_files = {path.name: path.read_bytes() for path in output.iterdir()}
+    saved_files = {
+        path.relative_to(output).as_posix(): path.read_bytes()
+        for path in output.rglob("*")
+        if path.is_file()
+    }
 
     assert main(args) == 1
     assert "queue review progress" in capsys.readouterr().err
     assert load_validation_queue(queue_file) == (reviewed,)
-    assert {path.name: path.read_bytes() for path in output.iterdir()} == saved_files
+    assert {
+        path.relative_to(output).as_posix(): path.read_bytes()
+        for path in output.rglob("*")
+        if path.is_file()
+    } == saved_files
 
     # A new run directory remains usable without discarding the previous review.
-    assert main([str(bundle), "--out", str(tmp_path / "new-output")]) == 0
+    assert main([str(bundle), "--out", str(tmp_path / "new-output"), *policy_args]) == 0
     assert load_validation_queue(queue_file) == (reviewed,)
+
+
+_CONFLICT_MONTHS = [date(2023 + (index // 12), index % 12 + 1, 15) for index in range(20)]
+_CONFLICT_WORKBOOK_DATES = [
+    month.replace(day=monthrange(month.year, month.month)[1]).isoformat()
+    for month in _CONFLICT_MONTHS
+]
+_CONFLICT_WORKBOOK_VALUES = [round(0.004 + 0.001 * index, 6) for index in range(20)]
+
+
+def _monthly_return_lines(conflicts: int) -> list[str]:
+    values = list(_CONFLICT_WORKBOOK_VALUES)
+    for index in range(conflicts):
+        values[index * 7] = round(values[index * 7] + 0.02, 6)
+    return [
+        f"MONTHLY_RETURN as_of={as_of} value={value} frequency=monthly"
+        for as_of, value in zip(_CONFLICT_MONTHS, values, strict=True)
+    ]
+
+
+def _write_pptx_with_slide_lines(
+    source: Path,
+    target: Path,
+    lines: list[str],
+    *,
+    layout: str,
+) -> None:
+    import zipfile
+    from xml.sax.saxutils import escape
+
+    def _paragraph_xml(line: str) -> str:
+        run = f"<a:r><a:t>{escape(line)}</a:t></a:r>"
+        if layout == "split_runs":
+            midpoint = len(line) // 2
+            run = (
+                f"<a:r><a:t>{escape(line[:midpoint])}</a:t></a:r>"
+                f"<a:r><a:t>{escape(line[midpoint:])}</a:t></a:r>"
+            )
+        elif layout == "trailing_field":
+            run += "<a:fld><a:t> draft</a:t></a:fld>"
+        return f"<a:p>{run}</a:p>"
+
+    paragraphs = "".join(_paragraph_xml(line) for line in lines)
+    slide = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+        "<p:cSld><p:spTree><p:sp><p:txBody><a:bodyPr/>"
+        f"{paragraphs}</p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+    )
+    with zipfile.ZipFile(source) as original, zipfile.ZipFile(target, "w") as updated:
+        for info in original.infolist():
+            data = original.read(info.filename)
+            if info.filename == "ppt/presentation.xml":
+                data = data.replace(
+                    b"</p:sldIdLst>", b'<p:sldId id="258" r:id="rId3"/></p:sldIdLst>'
+                )
+            elif info.filename == "ppt/_rels/presentation.xml.rels":
+                data = data.replace(
+                    b"</Relationships>",
+                    b'<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/'
+                    b'officeDocument/2006/relationships/slide" Target="slides/slide3.xml"/>'
+                    b"</Relationships>",
+                )
+            updated.writestr(info, data)
+        updated.writestr("ppt/slides/slide3.xml", slide)
+
+
+@pytest.mark.parametrize(
+    (
+        "lines",
+        "expected_status",
+        "expected_reason",
+        "expected_conflicts",
+        "expected_overlap",
+        "expected_unmatched",
+        "layout",
+    ),
+    [
+        (_monthly_return_lines(2), "comparable", None, 2, 20, [], "run"),
+        (_monthly_return_lines(2), "comparable", None, 2, 20, [], "split_runs"),
+        (_monthly_return_lines(1), "comparable", None, 1, 20, [], "run"),
+        (
+            _monthly_return_lines(1)[:10]
+            + ["MONTHLY_RETURN as_of=2024-09-15 value=0.03 frequency=monthly"],
+            "comparable",
+            None,
+            1,
+            10,
+            ["2024-09"],
+            "run",
+        ),
+        (None, "unavailable", "unsupported_document_format", None, 0, [], "run"),
+        ([], "unavailable", "no_document_monthly_rows", None, 0, [], "run"),
+        (
+            _monthly_return_lines(0)[:19]
+            + [f"MONTHLY_RETURN as_of={_CONFLICT_MONTHS[19]} value=2%"],
+            "unavailable",
+            "unsupported_document_rows",
+            None,
+            0,
+            [],
+            "run",
+        ),
+        (
+            _monthly_return_lines(0)[:1],
+            "unavailable",
+            "unsupported_document_rows",
+            None,
+            0,
+            [],
+            "trailing_field",
+        ),
+        (
+            _monthly_return_lines(0)
+            + ["MONTHLY_RETURN as_of=2023-01-05 value=0.5 frequency=monthly"],
+            "non_comparable",
+            "ambiguous_document_rows",
+            None,
+            0,
+            [],
+            "run",
+        ),
+        (
+            ["MONTHLY_RETURN as_of=2019-01-31 value=0.01 frequency=monthly"],
+            "non_comparable",
+            "no_overlapping_periods",
+            None,
+            0,
+            ["2019-01"],
+            "run",
+        ),
+    ],
+    ids=[
+        "2-of-20-escalates",
+        "2-of-20-escalates-split-runs",
+        "1-of-20-at-threshold",
+        "1-of-10-partial-overlap-escalates",
+        "pdf-primary-unavailable",
+        "no-rows-unavailable",
+        "malformed-row-unavailable",
+        "trailing-field-unavailable",
+        "ambiguous-month-non-comparable",
+        "nonoverlapping-non-comparable",
+    ],
+)
+def test_production_conflict_over_5pct_emits_performance_conflict_queue_item(
+    tmp_path: Path,
+    lines: list[str] | None,
+    expected_status: str,
+    expected_reason: str | None,
+    expected_conflicts: int | None,
+    expected_overlap: int,
+    expected_unmatched: list[str],
+    layout: str,
+) -> None:
+    """#1084: submitted deck returns reach the resolver and >5% conflicts reach the queue."""
+    from inv_man_intake.workflow_validation import load_validation_queue
+
+    bundle_path = _write_external_layout_bundle(tmp_path / "bundle")
+    payload = json.loads(bundle_path.read_text())
+    primary_entry = next(
+        entry for entry in payload["files"] if entry["role"] != "performance_track_record"
+    )
+    if lines is not None:
+        (bundle_path.parent / primary_entry["file_name"]).unlink()
+        primary_entry["file_name"] = "submitted-deck.pptx"
+        _write_pptx_with_slide_lines(
+            _FIXTURE_EXTRACTION / "harborline_strategy_review.pptx",
+            bundle_path.parent / primary_entry["file_name"],
+            lines,
+            layout=layout,
+        )
+    bundle_path.write_text(json.dumps(payload))
+    workbook_name = "summit_arc_track_record.xlsx"
+    _write_performance_workbook(
+        bundle_path.parent / workbook_name,
+        list(zip(_CONFLICT_WORKBOOK_DATES, _CONFLICT_WORKBOOK_VALUES, strict=True)),
+    )
+
+    output = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output)]) == 0
+    run = json.loads((output / "run.json").read_text())
+    performance = run["performance"]
+    comparison = performance["comparison"]
+    queue = {
+        item.escalation_reason: item
+        for item in load_validation_queue(output / "validation-queue.json")
+    }
+
+    # Workbook precedence: the resolved series is the workbook's, whatever the deck says.
+    assert [point["value"] for point in performance["monthly"]] == _CONFLICT_WORKBOOK_VALUES
+    assert [point["as_of"] for point in performance["monthly"]] == _CONFLICT_WORKBOOK_DATES
+    assert comparison["status"] == expected_status
+    assert comparison["reason"] == expected_reason
+    assert comparison["overlap_count"] == expected_overlap
+    assert comparison["unmatched_document_periods"] == expected_unmatched
+    assert comparison["threshold_percent"] == 5.0
+    assert comparison["workbook_source"]["file_name"] == workbook_name
+    assert comparison["document_source"]["file_name"] == primary_entry["file_name"]
+    primary_id = comparison["document_source"]["document_id"]
+    assert primary_id in run["inputs"]["document_ids"]
+
+    if expected_conflicts is None:
+        assert performance["comparison_available"] is False
+        assert comparison["overlap_count"] == comparison["conflict_count"] == 0
+        assert comparison["escalate"] is False and comparison["audit"] == []
+        assert "performance_conflict" not in queue
+        return
+
+    assert performance["comparison_available"] is True
+    assert comparison["conflict_count"] == expected_conflicts
+    expected_percentage = 100 * expected_conflicts / expected_overlap
+    assert comparison["conflict_percentage"] == pytest.approx(expected_percentage)
+    assert comparison["escalate"] is (expected_percentage > 5.0)
+    assert len(comparison["audit"]) == expected_overlap
+    conflicts = [row for row in comparison["audit"] if row["is_conflict"]]
+    assert len(conflicts) == expected_conflicts
+    for index, row in enumerate(comparison["audit"]):
+        evidence = row["document_evidence"]
+        assert row["workbook_as_of"] == _CONFLICT_WORKBOOK_DATES[index]
+        assert evidence["document_as_of"] == _CONFLICT_MONTHS[index].isoformat()
+        assert evidence["source_doc_id"] == primary_id
+        assert evidence["source_page"] == 3
+        assert evidence["snippet"].startswith(f"MONTHLY_RETURN as_of={evidence['document_as_of']}")
+    if comparison["escalate"]:
+        item = queue["performance_conflict"]
+        assert item.state == "pending_triage" and item.owner_id is None
+        assert item.details == comparison
+    else:
+        assert "performance_conflict" not in queue
+
+
+def _break_member_crc(path: Path, member: str) -> None:
+    """Store ``member`` uncompressed, then flip one data byte so only its CRC-32 check fails."""
+    import io
+    import zipfile
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(path) as original, zipfile.ZipFile(buffer, "w") as updated:
+        for info in original.infolist():
+            data = original.read(info.filename)
+            if info.filename == member:
+                info.compress_type = zipfile.ZIP_STORED
+            updated.writestr(info, data)
+    content = bytearray(buffer.getvalue())
+    with zipfile.ZipFile(io.BytesIO(bytes(content))) as archive:
+        header = archive.getinfo(member).header_offset
+    name_length = int.from_bytes(content[header + 26 : header + 28], "little")
+    extra_length = int.from_bytes(content[header + 28 : header + 30], "little")
+    content[header + 30 + name_length + extra_length] ^= 0x01
+    path.write_bytes(bytes(content))
+
+
+def test_production_bad_crc_presentation_part_leaves_comparison_unavailable(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#1091 + #1179: bad-CRC presentation manifest fails deck extraction cleanly without BadZipFile."""
+    import zipfile
+
+    from inv_man_intake.extraction.service import read_pptx_monthly_return_rows
+    from inv_man_intake.workflow_validation import load_validation_queue
+
+    bundle_path = _write_external_layout_bundle(tmp_path / "bundle")
+    payload = json.loads(bundle_path.read_text())
+    primary_entry = next(
+        entry for entry in payload["files"] if entry["role"] != "performance_track_record"
+    )
+    deck_name = "submitted-deck.pptx"
+    deck_path = bundle_path.parent / deck_name
+    # 2-of-20 conflicting rows would escalate if the comparison could read the deck.
+    _write_pptx_with_slide_lines(
+        _FIXTURE_EXTRACTION / "harborline_strategy_review.pptx",
+        deck_path,
+        _monthly_return_lines(2),
+        layout="run",
+    )
+    _break_member_crc(deck_path, "ppt/presentation.xml")
+    workbook_name = "summit_arc_track_record.xlsx"
+    _write_performance_workbook(
+        bundle_path.parent / workbook_name,
+        list(zip(_CONFLICT_WORKBOOK_DATES, _CONFLICT_WORKBOOK_VALUES, strict=True)),
+    )
+    with zipfile.ZipFile(deck_path) as archive:
+        with pytest.raises(zipfile.BadZipFile, match="Bad CRC-32"):
+            archive.read("ppt/presentation.xml")
+        assert all(
+            archive.read(name) for name in archive.namelist() if name.startswith("ppt/slides/slide")
+        )
+
+    assert read_pptx_monthly_return_rows("doc_bad_crc", deck_path.read_bytes()) is None
+
+    # Sole-primary bad-CRC deck routes cleanly to incomplete-extraction (no unhandled BadZipFile).
+    sole_bundle_payload = {
+        **payload,
+        "files": [
+            {**primary_entry, "file_name": deck_name},
+            next(
+                entry for entry in payload["files"] if entry["role"] == "performance_track_record"
+            ),
+        ],
+    }
+    sole_bundle_path = bundle_path.parent / "sole_bad_crc_bundle.json"
+    sole_bundle_path.write_text(json.dumps(sole_bundle_payload))
+    assert main([str(sole_bundle_path), "--out", str(tmp_path / "sole-out")]) == 1
+    assert "incomplete-extraction" in capsys.readouterr().err
+
+    # Alongside a valid primary PDF, ingest exits 0, queues incomplete-extraction for the corrupt
+    # deck, keeps workbook returns intact, and never raises BadZipFile or performance_conflict.
+    payload["files"].append(
+        {"file_name": deck_name, "role": "investment_deck", "source_ref": "email:corrupt-deck"}
+    )
+    bundle_path.write_text(json.dumps(payload))
+
+    output = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output)]) == 0
+
+    run = json.loads((output / "run.json").read_text())
+    performance = run["performance"]
+    assert [point["value"] for point in performance["monthly"]] == _CONFLICT_WORKBOOK_VALUES
+    assert [point["as_of"] for point in performance["monthly"]] == _CONFLICT_WORKBOOK_DATES
+    comparison = performance["comparison"]
+    assert performance["comparison_available"] is False
+    assert comparison["status"] == "unavailable"
+    assert comparison["reason"] == "unsupported_document_format"
+    assert comparison["workbook_source"]["file_name"] == workbook_name
+    assert comparison["overlap_count"] == comparison["conflict_count"] == 0
+    assert comparison["escalate"] is False and comparison["audit"] == []
+    dispositions = {row["file_name"]: row["disposition"] for row in run["documents"]}
+    assert dispositions[deck_name]["status"] == "review_required"
+    assert dispositions[deck_name]["reason"] == "incomplete-extraction"
+    queue = load_validation_queue(output / "validation-queue.json")
+    assert "performance_conflict" not in {item.escalation_reason for item in queue}
+    assert "incomplete-extraction" in {item.escalation_reason for item in queue}
+
+
+# --- #1125: every supported primary is processed; every document gets a disposition ---
+
+_DECK_NAME = "summit_arc_strategy_deck.pptx"  # sorts after summit_arc_investment_update.pdf
+
+
+def _write_multi_primary_bundle(
+    tmp_path: Path, *, extra_files: dict[str, bytes] | None = None
+) -> Path:
+    """PDF + conflicting PPTX + XLSX; the PDF sorts first by file name."""
+    bundle_path = _write_external_layout_bundle(tmp_path / "bundle")
+    payload = json.loads(bundle_path.read_text())
+    _write_pptx_with_slide_lines(
+        _FIXTURE_EXTRACTION / "harborline_strategy_review.pptx",
+        bundle_path.parent / _DECK_NAME,
+        _monthly_return_lines(2),
+        layout="run",
+    )
+    _write_performance_workbook(
+        bundle_path.parent / "summit_arc_track_record.xlsx",
+        list(zip(_CONFLICT_WORKBOOK_DATES, _CONFLICT_WORKBOOK_VALUES, strict=True)),
+    )
+    payload["files"].append(
+        {"file_name": _DECK_NAME, "role": "investment_deck", "source_ref": "email:deck"}
+    )
+    for name, content in (extra_files or {}).items():
+        (bundle_path.parent / name).write_bytes(content)
+        payload["files"].append(
+            {"file_name": name, "role": "supporting_material", "source_ref": "email:extra"}
+        )
+    bundle_path.write_text(json.dumps(payload))
+    return bundle_path
+
+
+def _ids_by_file_name(run: dict) -> dict[str, str]:
+    return {row["file_name"]: row["document_id"] for row in run["documents"]}
+
+
+def test_ingest_multi_primary_pdf_first_conflicting_pptx_reaches_queue(tmp_path: Path) -> None:
+    """#1125: the PPTX's >5% MONTHLY_RETURN conflict is queued even though the PDF sorts first."""
+    from inv_man_intake.workflow_validation import load_validation_queue
+
+    bundle_path = _write_multi_primary_bundle(tmp_path)
+    output = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output)]) == 0
+    run = json.loads((output / "run.json").read_text())
+    metadata = json.loads((output / "metadata.json").read_text())
+    ids = _ids_by_file_name(run)
+    pdf_id, deck_id = ids["summit_arc_investment_update.pdf"], ids[_DECK_NAME]
+
+    dispositions = {row["document_id"]: row["disposition"] for row in run["documents"]}
+    assert len(dispositions) == 3 == len(run["inputs"]["document_ids"])
+    for primary_id in (pdf_id, deck_id):
+        assert dispositions[primary_id]["role"] == "primary"
+        assert dispositions[primary_id]["status"] == "analysed"
+        assert dispositions[primary_id]["field_count"] > 0
+    assert {row["document_id"]: row["disposition"] for row in metadata["documents"]} == (
+        dispositions
+    )
+    # Both primaries have written extraction evidence.
+    evidence = [json.loads(path.read_text()) for path in output.glob("*.json")]
+    evidence_by_id = {
+        item["evidence_id"]: item
+        for item in evidence
+        if item.get("schema_version") == "evidence-object/v1"
+    }
+    assert set(run["evidence_refs"]) == set(evidence_by_id)
+    assert {item["source_id"] for item in evidence_by_id.values()} == {pdf_id, deck_id}
+    assert run["reconciliation"]["document_ids"] == [pdf_id, deck_id]
+
+    comparisons = {
+        entry["document_source"]["document_id"]: entry
+        for entry in run["performance"]["comparisons"]
+    }
+    assert comparisons[pdf_id]["reason"] == "unsupported_document_format"
+    assert comparisons[deck_id]["status"] == "comparable"
+    assert comparisons[deck_id]["escalate"] is True
+    assert run["performance"]["comparison"] == comparisons[deck_id]
+    queue = load_validation_queue(output / "validation-queue.json")
+    conflicts = [item for item in queue if item.escalation_reason == "performance_conflict"]
+    assert len(conflicts) == 1
+    assert conflicts[0].document_id == deck_id
+    assert conflicts[0].details == comparisons[deck_id]
+    assert dispositions[deck_id]["queue_item_id"] == conflicts[0].item_id
+
+
+def test_ingest_mixed_pptx_xlsx_docx_disposition(tmp_path: Path) -> None:
+    """#1125: a PPTX + XLSX + DOCX DDQ submission records three dispositions and one DDQ item."""
+    from inv_man_intake.workflow_validation import load_validation_queue
+
+    bundle_path = _write_external_layout_bundle(tmp_path / "bundle")
+    _write_performance_workbook(bundle_path.parent / "summit_arc_track_record.xlsx", _SCORE_ROWS)
+    payload = json.loads(bundle_path.read_text())
+    (bundle_path.parent / "summit_arc_investment_update.pdf").unlink()
+    payload["files"][0]["file_name"] = "harborline_strategy_review.pptx"
+    shutil.copyfile(
+        _FIXTURE_EXTRACTION / "harborline_strategy_review.pptx",
+        bundle_path.parent / "harborline_strategy_review.pptx",
+    )
+    (bundle_path.parent / "harborline_ddq.docx").write_bytes(b"PK\x03\x04 ddq response")
+    payload["files"].append(
+        {"file_name": "harborline_ddq.docx", "role": "due_diligence_response", "source_ref": "x"}
+    )
+    bundle_path.write_text(json.dumps(payload))
+
+    output = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output)]) == 0
+    run = json.loads((output / "run.json").read_text())
+    ids = _ids_by_file_name(run)
+    ddq_id = ids["harborline_ddq.docx"]
+    dispositions = {row["file_name"]: row["disposition"] for row in run["documents"]}
+    assert {name: (row["role"], row["status"]) for name, row in dispositions.items()} == {
+        "harborline_strategy_review.pptx": ("primary", "analysed"),
+        "summit_arc_track_record.xlsx": ("performance_workbook", "analysed"),
+        "harborline_ddq.docx": ("secondary", "review_required"),
+    }
+    queue = load_validation_queue(output / "validation-queue.json")
+    document_items = [item for item in queue if item.document_id is not None]
+    assert [item.document_id for item in document_items] == [ddq_id]
+    assert document_items[0].escalation_reason == "unsupported_secondary"
+    assert dispositions["harborline_ddq.docx"]["queue_item_id"] == document_items[0].item_id
+
+
+@pytest.mark.parametrize(
+    ("file_name", "content", "reason"),
+    [
+        ("manager_note.eml", b"From: manager\n\nnote", "unsupported_secondary"),
+        ("call_notes.txt", b"call notes", "unsupported_secondary"),
+        ("summary.md", b"# summary", "unsupported_secondary"),
+        ("zz_second_returns.xlsx", None, "extra_workbook"),
+    ],
+    ids=["eml", "txt", "md", "second-xlsx"],
+)
+def test_ingest_secondary_disposition_covers_every_document(
+    tmp_path: Path, file_name: str, content: bytes | None, reason: str
+) -> None:
+    """#1125: no registered document is missing from run.json or metadata.json dispositions."""
+    from inv_man_intake.workflow_validation import load_validation_queue
+
+    bundle_path = _write_external_layout_bundle(tmp_path / "bundle")
+    _write_performance_workbook(bundle_path.parent / "summit_arc_track_record.xlsx", _SCORE_ROWS)
+    payload = json.loads(bundle_path.read_text())
+    target = bundle_path.parent / file_name
+    if content is None:
+        _write_performance_workbook(target, [("2024-01-31", 0.5)])
+    else:
+        target.write_bytes(content)
+    payload["files"].append(
+        {"file_name": file_name, "role": "supporting_material", "source_ref": "email:extra"}
+    )
+    bundle_path.write_text(json.dumps(payload))
+
+    output = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output)]) == 0
+    run = json.loads((output / "run.json").read_text())
+    metadata = json.loads((output / "metadata.json").read_text())
+    assert [row["document_id"] for row in run["documents"]] != []
+    assert sorted(row["document_id"] for row in run["documents"]) == sorted(
+        run["inputs"]["document_ids"]
+    )
+    assert all(row["disposition"] is not None for row in metadata["documents"])
+    extra = next(row["disposition"] for row in run["documents"] if row["file_name"] == file_name)
+    assert (extra["role"], extra["status"], extra["reason"]) == (
+        "secondary",
+        "review_required",
+        reason,
+    )
+    items = [
+        item
+        for item in load_validation_queue(output / "validation-queue.json")
+        if item.document_id == extra["document_id"]
+    ]
+    assert [item.escalation_reason for item in items] == [reason]
+    # The declared track record still drives performance.
+    assert run["performance"]["status"] == "available"
+
+
+def test_ingest_disposition_same_reason_documents_get_separate_queue_items(tmp_path: Path) -> None:
+    """#1125: two unsupported DOCX files with one reason stay two attributable queue items."""
+    from inv_man_intake.workflow_validation import load_validation_queue, queue_replay_key
+
+    bundle_path = _write_external_layout_bundle(tmp_path / "bundle")
+    payload = json.loads(bundle_path.read_text())
+    for name in ("ddq_part_1.docx", "ddq_part_2.docx"):
+        (bundle_path.parent / name).write_bytes(b"PK\x03\x04 ddq")
+        payload["files"].append({"file_name": name, "role": "ddq", "source_ref": "email:ddq"})
+    bundle_path.write_text(json.dumps(payload))
+
+    output = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output)]) == 0
+    run = json.loads((output / "run.json").read_text())
+    ids = _ids_by_file_name(run)
+    items = [
+        item
+        for item in load_validation_queue(output / "validation-queue.json")
+        if item.escalation_reason == "unsupported_secondary"
+    ]
+    assert sorted(item.document_id for item in items) == sorted(
+        [ids["ddq_part_1.docx"], ids["ddq_part_2.docx"]]
+    )
+    assert len({item.item_id for item in items}) == 2
+    for item in items:
+        assert item.item_id == queue_replay_key(
+            item.package_id, item.escalation_reason, item.document_id
+        )
+        assert item.item_id != queue_replay_key(item.package_id, item.escalation_reason)
+
+
+def _order_independent_outcome(run: dict, queue: list) -> dict:
+    names = {row["document_id"]: row["file_name"] for row in run["documents"]}
+    return {
+        "fields": {
+            row["key"]: (row["value"], names[row["source_doc_id"]]) for row in run["fields"]
+        },
+        "evidence_sources": sorted(
+            names[pointer["source_doc_id"]] for pointer in run["provenance"]["evidence"].values()
+        ),
+        "dispositions": sorted(
+            (
+                row["file_name"],
+                row["disposition"]["role"],
+                row["disposition"]["status"],
+                row["disposition"]["reason"],
+                row["disposition"]["field_count"],
+            )
+            for row in run["documents"]
+        ),
+        "reconciliation": (
+            run["reconciliation"]["status"],
+            [names[document_id] for document_id in run["reconciliation"]["document_ids"]],
+            [field["key"] for field in run["reconciliation"]["fields"]],
+            [field["escalate"] for field in run["reconciliation"]["fields"]],
+        ),
+        "comparisons": [
+            (
+                names[entry["document_source"]["document_id"]],
+                entry["status"],
+                entry["conflict_count"],
+                entry["escalate"],
+            )
+            for entry in run["performance"]["comparisons"]
+        ],
+        "monthly": run["performance"]["monthly"],
+        "final_score": run["final_score"],
+        "queue": sorted(
+            (item.escalation_reason, names.get(item.document_id or "")) for item in queue
+        ),
+    }
+
+
+def test_ingest_multi_primary_file_order_permutations_equivalent(tmp_path: Path) -> None:
+    """#1125 extension of test_ingest_file_order_permutations_equivalent to multi-primary input.
+
+    Every file leads once and the full reversal is included; the outcomes must not change.
+    """
+    from inv_man_intake.workflow_validation import load_validation_queue
+
+    bundle_path = _write_multi_primary_bundle(tmp_path, extra_files={"ddq.docx": b"PK\x03\x04 ddq"})
+    payload = json.loads(bundle_path.read_text())
+    orders = [(0, 1, 2, 3), (3, 2, 1, 0), (1, 0, 3, 2), (2, 3, 0, 1)]
+    outcomes = []
+    for index, order in enumerate(orders):
+        files = [payload["files"][position] for position in order]
+        bundle_path.write_text(json.dumps({**payload, "files": files}))
+        output = tmp_path / f"out-{index}"
+        assert main([str(bundle_path), "--out", str(output)]) == 0
+        run = json.loads((output / "run.json").read_text())
+        queue = list(load_validation_queue(output / "validation-queue.json"))
+        outcomes.append(_order_independent_outcome(run, queue))
+    assert all(outcome == outcomes[0] for outcome in outcomes[1:])
+    assert ("performance_conflict", _DECK_NAME) in outcomes[0]["queue"]
+
+
+def test_ingest_multi_primary_unreadable_second_primary_disposition(tmp_path: Path) -> None:
+    """#1125: an unreadable second primary is review_required, not reported as analysed."""
+    from inv_man_intake.workflow_validation import load_validation_queue
+
+    bundle_path = _write_external_layout_bundle(tmp_path / "bundle")
+    payload = json.loads(bundle_path.read_text())
+    unreadable_name = "zz_manager_update.pdf"
+    # The historical pseudo-PDF has no font resources: Doc-Lineage reads no page text.
+    shutil.copyfile(
+        _FIXTURE_EXTRACTION / "summit_arc_investment_update.pdf",
+        bundle_path.parent / unreadable_name,
+    )
+    payload["files"].append(
+        {"file_name": unreadable_name, "role": "investment_deck", "source_ref": "email:update"}
+    )
+    bundle_path.write_text(json.dumps(payload))
+
+    output = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output)]) == 0
+    run = json.loads((output / "run.json").read_text())
+    ids = _ids_by_file_name(run)
+    unreadable = next(
+        row["disposition"] for row in run["documents"] if row["file_name"] == unreadable_name
+    )
+    readable = next(
+        row["disposition"]
+        for row in run["documents"]
+        if row["file_name"] == "summit_arc_investment_update.pdf"
+    )
+    assert (unreadable["role"], unreadable["status"], unreadable["reason"]) == (
+        "primary",
+        "review_required",
+        "incomplete-extraction",
+    )
+    assert unreadable["field_count"] is None
+    assert readable["status"] == "analysed"
+    assert {field["source_doc_id"] for field in run["fields"]} == {readable["document_id"]}
+    items = [
+        item
+        for item in load_validation_queue(output / "validation-queue.json")
+        if item.document_id == ids[unreadable_name]
+    ]
+    assert [item.escalation_reason for item in items] == ["incomplete-extraction"]
+    assert items[0].details["escalation_route"] == "ops_review"
+    assert unreadable["queue_item_id"] == items[0].item_id
+
+
+def _durable_args(tmp_path: Path) -> list[str]:
+    return [
+        "--registry-db",
+        str(tmp_path / "registry" / "reg.sqlite"),
+        "--document-store",
+        str(tmp_path / "document-store"),
+    ]
+
+
+def test_ingest_durable_registry_accumulates_document_versions(tmp_path: Path) -> None:
+    """#1127: a later deck for the same fund becomes a second version, not version 1 again."""
+    import sqlite3
+
+    from inv_man_intake.data.repository import CoreRepository
+
+    march = _write_score_bundle(tmp_path, name="march")
+    april = _write_score_bundle(tmp_path, name="april", pdf_replacements=((b"credit", b"quant"),))
+    payload = json.loads(april.read_text(encoding="utf-8"))
+    payload["package_id"] = f"{payload['package_id']}_april"
+    payload["metadata"]["received_at"] = "2026-04-06T09:00:00Z"
+    payload["metadata"]["version_date"] = "2026-04-06"
+    april.write_text(json.dumps(payload), encoding="utf-8")
+
+    for bundle_path, out in ((march, "out-march"), (april, "out-april")):
+        assert main([str(bundle_path), "--out", str(tmp_path / out), *_durable_args(tmp_path)]) == 0
+    fund_ids = {
+        json.loads((tmp_path / out / "metadata.json").read_text(encoding="utf-8"))["fund_id"]
+        for out in ("out-march", "out-april")
+    }
+    assert len(fund_ids) == 1
+
+    durable_run = json.loads((tmp_path / "out-march" / "run.json").read_text(encoding="utf-8"))
+    in_memory_run = _run_score(march, tmp_path / "out-in-memory")
+    assert set(durable_run) == set(in_memory_run)
+
+    connection = sqlite3.connect(tmp_path / "registry" / "reg.sqlite")
+    try:
+        versions = CoreRepository(connection).list_document_versions(
+            fund_ids.pop(), "summit_arc_investment_update.pdf"
+        )
+    finally:
+        connection.close()
+    assert len(versions) == 2
+    assert [version.version_date for version in versions] == ["2026-03-04", "2026-04-06"]
+    assert versions[0].file_hash != versions[1].file_hash
+
+
+def test_ingest_durable_registry_rejects_same_firm_fund_id_collision(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#1193: same-firm occupied fallback fund_id fails closed without mutating durable state."""
+    import sqlite3
+
+    from inv_man_intake import run as run_module
+    from inv_man_intake.data.repository import CoreRepository
+    from inv_man_intake.emit import identity_refs as identity_refs_module
+    from inv_man_intake.storage.document_store import FilesystemDocumentStore
+
+    def _write_delivery(
+        *,
+        name: str,
+        package_id: str,
+        fund_name: str,
+        fund_id: str | None = None,
+        received_at: str = "2026-03-04T08:20:00Z",
+        version_date: str = "2026-03-04",
+        pdf_replacements: tuple[tuple[bytes, bytes], ...] = (),
+    ) -> Path:
+        bundle_path = _write_score_bundle(tmp_path, name=name, pdf_replacements=pdf_replacements)
+        payload = json.loads(bundle_path.read_text(encoding="utf-8"))
+        payload["package_id"] = package_id
+        payload["metadata"]["fund_name"] = fund_name
+        if fund_id is None:
+            payload["metadata"].pop("fund_id", None)
+        else:
+            payload["metadata"]["fund_id"] = fund_id
+        payload["metadata"]["received_at"] = received_at
+        payload["metadata"]["version_date"] = version_date
+        bundle_path.write_text(json.dumps(payload), encoding="utf-8")
+        return bundle_path
+
+    durable_args = _durable_args(tmp_path)
+    registry_db = tmp_path / "registry" / "reg.sqlite"
+    store_root = tmp_path / "document-store"
+
+    income_bundle = _write_delivery(
+        name="income",
+        package_id="pkg_durable_income_001",
+        fund_name="Income",
+        fund_id="fund_global_opportunities",
+    )
+    income_out = tmp_path / "out-income"
+    assert main([str(income_bundle), "--out", str(income_out), *durable_args]) == 0
+    capsys.readouterr()
+
+    income_meta = json.loads((income_out / "metadata.json").read_text(encoding="utf-8"))
+    income_run = json.loads((income_out / "run.json").read_text(encoding="utf-8"))
+    assert income_meta["fund_id"] == "fund_global_opportunities"
+    assert "fund:global_opportunities" in income_run["identity_refs"]
+
+    connection = sqlite3.connect(registry_db)
+    try:
+        repository = CoreRepository(connection)
+        original_fund = repository.get_fund("fund_global_opportunities")
+        assert original_fund is not None
+        assert original_fund.fund_name == "Income"
+        original_rows = repository.count_core_rows()
+        assert original_rows == (1, 1, 2)
+        original_dump = tuple(connection.iterdump())
+        original_docs = repository.list_document_versions(
+            "fund_global_opportunities", "summit_arc_investment_update.pdf"
+        )
+        assert len(original_docs) == 1
+        pdf_doc_key = f"fund_global_opportunities/{original_docs[0].document_id}"
+    finally:
+        connection.close()
+
+    original_store_files = {
+        path.relative_to(store_root): path.read_bytes()
+        for path in store_root.rglob("*")
+        if path.is_file()
+    }
+    original_store_versions = FilesystemDocumentStore(store_root).list_versions(pdf_doc_key)
+    assert len(original_store_versions) == 1
+
+    # Second delivery: same firm, different vehicle whose fallback ID collides.
+    colliding_bundle = _write_delivery(
+        name="global-collision",
+        package_id="pkg_durable_global_collision",
+        fund_name="Global Opportunities",
+        fund_id=None,
+        received_at="2026-03-10T09:00:00Z",
+        version_date="2026-03-10",
+        pdf_replacements=((b"credit", b"quant"),),
+    )
+    minted_refs: list[tuple[str, str]] = []
+    real_entity_identity_refs = identity_refs_module.entity_identity_refs
+
+    def _recording_entity_identity_refs(firm_id: str, fund_id: str) -> tuple[str, str]:
+        minted_refs.append((firm_id, fund_id))
+        return real_entity_identity_refs(firm_id, fund_id)
+
+    monkeypatch.setattr(
+        identity_refs_module, "entity_identity_refs", _recording_entity_identity_refs
+    )
+    monkeypatch.setattr(run_module, "entity_identity_refs", _recording_entity_identity_refs)
+
+    collision_out = tmp_path / "out-collision"
+    assert main([str(colliding_bundle), "--out", str(collision_out), *durable_args]) == 1
+    assert "identity_resolution_error" in capsys.readouterr().err
+    assert minted_refs == []
+    assert not (collision_out / "run.json").exists()
+
+    # Reopen the SQLite registry and filesystem store to confirm zero mutation.
+    reopened_connection = sqlite3.connect(registry_db)
+    try:
+        reopened_repository = CoreRepository(reopened_connection)
+        assert reopened_repository.count_core_rows() == original_rows
+        assert reopened_repository.get_fund("fund_global_opportunities") == original_fund
+        assert tuple(reopened_connection.iterdump()) == original_dump
+    finally:
+        reopened_connection.close()
+
+    reopened_store = FilesystemDocumentStore(store_root)
+    assert reopened_store.list_versions(pdf_doc_key) == original_store_versions
+    assert {
+        path.relative_to(store_root): path.read_bytes()
+        for path in store_root.rglob("*")
+        if path.is_file()
+    } == original_store_files
+
+    monkeypatch.undo()
+
+    # Third delivery: genuine name variant resolves to the original fund.
+    alias_bundle = _write_delivery(
+        name="income-alias",
+        package_id="pkg_durable_income_alias",
+        fund_name="Income LP",
+        fund_id=None,
+        received_at="2026-04-06T09:00:00Z",
+        version_date="2026-04-06",
+        pdf_replacements=((b"credit", b"quant"),),
+    )
+    alias_out = tmp_path / "out-alias"
+    assert main([str(alias_bundle), "--out", str(alias_out), *durable_args]) == 0
+    alias_meta = json.loads((alias_out / "metadata.json").read_text(encoding="utf-8"))
+    assert alias_meta["fund_id"] == "fund_global_opportunities"
+
+    alias_connection = sqlite3.connect(registry_db)
+    try:
+        alias_repository = CoreRepository(alias_connection)
+        assert alias_repository.count_core_rows() == (1, 1, 4)
+        aliased_fund = alias_repository.get_fund("fund_global_opportunities")
+        assert aliased_fund is not None
+        assert aliased_fund.fund_name == "Income"
+        aliases = json.loads(aliased_fund.aliases_json or "[]")
+        assert {"name": "Income", "normalized": "income"} in aliases
+        assert {"name": "Income LP", "normalized": "income"} in aliases
+        pdf_versions = alias_repository.list_document_versions(
+            "fund_global_opportunities", "summit_arc_investment_update.pdf"
+        )
+        assert [version.version_date for version in pdf_versions] == ["2026-03-04", "2026-04-06"]
+    finally:
+        alias_connection.close()
+
+    # Fourth delivery: explicit distinct fund ID registers a separate vehicle.
+    distinct_bundle = _write_delivery(
+        name="global-distinct",
+        package_id="pkg_durable_global_distinct",
+        fund_name="Global Opportunities",
+        fund_id="fund_global_opportunities_distinct",
+        received_at="2026-05-05T09:00:00Z",
+        version_date="2026-05-05",
+    )
+    distinct_out = tmp_path / "out-distinct"
+    assert main([str(distinct_bundle), "--out", str(distinct_out), *durable_args]) == 0
+    distinct_meta = json.loads((distinct_out / "metadata.json").read_text(encoding="utf-8"))
+    distinct_run = json.loads((distinct_out / "run.json").read_text(encoding="utf-8"))
+    assert distinct_meta["fund_id"] == "fund_global_opportunities_distinct"
+    assert "fund:global_opportunities_distinct" in distinct_run["identity_refs"]
+
+    final_connection = sqlite3.connect(registry_db)
+    try:
+        final_repository = CoreRepository(final_connection)
+        assert final_repository.count_core_rows() == (1, 2, 6)
+        distinct_fund = final_repository.get_fund("fund_global_opportunities_distinct")
+        assert distinct_fund is not None
+        assert distinct_fund.fund_name == "Global Opportunities"
+        assert final_repository.get_fund("fund_global_opportunities") == aliased_fund
+    finally:
+        final_connection.close()
+
+
+def test_ingest_durable_registry_writes_field_provenance(tmp_path: Path) -> None:
+    """#1127: every run.json field is persisted and corrections append without overwriting."""
+    import sqlite3
+
+    from inv_man_intake.data.repository import FieldProvenanceRepository
+
+    bundle_path = _write_score_bundle(tmp_path, name="bundle")
+    output_dir = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output_dir), *_durable_args(tmp_path)]) == 0
+    run = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
+    assert run["fields"]
+
+    connection = sqlite3.connect(tmp_path / "registry" / "reg.sqlite")
+    try:
+        rows = {
+            (row[0], row[1]): row[2:]
+            for row in connection.execute(
+                "SELECT document_id, field_key, field_id, value, confidence, source_page "
+                "FROM extracted_fields"
+            )
+        }
+        assert len(rows) == len(run["fields"])
+        for field in run["fields"]:
+            field_id, value, confidence, source_page = rows[(field["source_doc_id"], field["key"])]
+            assert value == field["value"]
+            assert confidence == field["confidence"]
+            assert source_page == field["source_page"]
+
+        field_id, original_value, *_ = rows[
+            (run["fields"][0]["source_doc_id"], run["fields"][0]["key"])
+        ]
+        provenance = FieldProvenanceRepository(connection)
+        provenance.append_correction(
+            field_id,
+            corrected_value="analyst-corrected",
+            corrected_at="2026-04-01T12:00:00Z",
+            reason="analyst review",
+            corrected_by="analyst_001",
+        )
+        assert provenance.get_latest_value(field_id) == "analyst-corrected"
+        stored = connection.execute(
+            "SELECT value FROM extracted_fields WHERE field_id = ?", (field_id,)
+        ).fetchone()
+        assert stored == (original_value,)
+    finally:
+        connection.close()
+
+    # Re-ingesting the same bundle into the same durable pair keeps the original
+    # rows and the correction history instead of overwriting them.
+    assert (
+        main([str(bundle_path), "--out", str(tmp_path / "out-again"), *_durable_args(tmp_path)])
+        == 0
+    )
+    connection = sqlite3.connect(tmp_path / "registry" / "reg.sqlite")
+    try:
+        assert connection.execute("SELECT COUNT(*) FROM extracted_fields").fetchone() == (
+            len(rows),
+        )
+        assert connection.execute(
+            "SELECT value FROM extracted_fields WHERE field_id = ?", (field_id,)
+        ).fetchone() == (original_value,)
+        assert connection.execute(
+            "SELECT corrected_value FROM field_corrections WHERE field_id = ?", (field_id,)
+        ).fetchall() == [("analyst-corrected",)]
+        assert (
+            FieldProvenanceRepository(connection).get_latest_value(field_id) == "analyst-corrected"
+        )
+    finally:
+        connection.close()
+
+
+def test_ingest_durable_registry_persists_every_primary_fields(tmp_path: Path) -> None:
+    """#1127: durable mode writes extracted_fields for every primary, not only the anchor."""
+    import sqlite3
+
+    bundle_path = _write_multi_primary_bundle(tmp_path)
+    output_dir = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output_dir), *_durable_args(tmp_path)]) == 0
+    ids = _ids_by_file_name(json.loads((output_dir / "run.json").read_text(encoding="utf-8")))
+    pdf_id, deck_id = ids["summit_arc_investment_update.pdf"], ids[_DECK_NAME]
+
+    registry_db = tmp_path / "registry" / "reg.sqlite"
+    connection = sqlite3.connect(registry_db)
+    try:
+        document_ids = {
+            row[0]
+            for row in connection.execute("SELECT DISTINCT document_id FROM extracted_fields")
+        }
+        row_count = connection.execute("SELECT COUNT(*) FROM extracted_fields").fetchone()
+    finally:
+        connection.close()
+    assert {pdf_id, deck_id} <= document_ids
+
+    assert (
+        main([str(bundle_path), "--out", str(tmp_path / "out-again"), *_durable_args(tmp_path)])
+        == 0
+    )
+    connection = sqlite3.connect(registry_db)
+    try:
+        assert connection.execute("SELECT COUNT(*) FROM extracted_fields").fetchone() == row_count
+    finally:
+        connection.close()
+
+
+def test_ingest_durable_registry_db_directory_returns_ingest_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#1127: a --registry-db that names a directory is a normal ingest error, not a traceback."""
+
+    bundle_path = _write_score_bundle(tmp_path, name="bundle")
+    (tmp_path / "registry" / "reg.sqlite").mkdir(parents=True)
+
+    assert main([str(bundle_path), "--out", str(tmp_path / "out"), *_durable_args(tmp_path)]) == 1
+    assert "error: intake run failed:" in capsys.readouterr().err
+
+
+def test_ingest_durable_document_store_failure_closes_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1127: a document store root that cannot be created still closes the registry."""
+    import sqlite3
+
+    from inv_man_intake import v1_smoke
+
+    opened: list[sqlite3.Connection] = []
+    real_open = v1_smoke._open_durable_registry
+
+    def _recording_open(registry_db: Path) -> sqlite3.Connection:
+        connection = real_open(registry_db)
+        opened.append(connection)
+        return connection
+
+    monkeypatch.setattr(v1_smoke, "_open_durable_registry", _recording_open)
+    bundle_path = _write_score_bundle(tmp_path, name="bundle")
+    (tmp_path / "document-store").write_text("not a directory", encoding="utf-8")
+
+    assert main([str(bundle_path), "--out", str(tmp_path / "out"), *_durable_args(tmp_path)]) == 1
+    assert len(opened) == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        opened[0].execute("SELECT 1")
+
+
+@pytest.mark.parametrize(
+    ("given", "missing"),
+    [("--registry-db", "--document-store"), ("--document-store", "--registry-db")],
+)
+def test_ingest_durable_options_must_be_given_together(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], given: str, missing: str
+) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        main(["bundle.json", "--out", str(tmp_path / "out"), given, str(tmp_path / "reg")])
+
+    assert excinfo.value.code != 0
+    assert missing in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
+
+
+def _png_with_description(description: str) -> bytes:
+    def chunk(kind: bytes, payload: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(payload))
+            + kind
+            + payload
+            + struct.pack(">I", zlib.crc32(kind + payload))
+        )
+
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", 32, 32, 8, 2, 0, 0, 0))
+        + chunk(b"tEXt", b"Description\x00" + description.encode("latin-1"))
+        + chunk(b"IDAT", zlib.compress(bytes(32 * (1 + 32 * 3))))
+        + chunk(b"IEND", b"")
+    )
+
+
+def test_ingest_pptx_reordered_presentation_aligns_field_image_and_return_citations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1179: headless ingest uses one presentation-order traversal for fields, images, and returns."""
+    from inv_man_intake.extraction.providers.pptx_primary import PptxPrimaryExtractionProvider
+
+    bundle = json.loads(
+        Path("tests/fixtures/intake/pptx_primary_mixed_bundle.json").read_text(encoding="utf-8")
+    )
+    deck_name = "harborline_strategy_review.pptx"
+    workbook_name = "harborline_performance_snapshot.xlsx"
+    bundle["files"] = [
+        entry for entry in bundle["files"] if entry["file_name"] in {deck_name, workbook_name}
+    ]
+    bundle_dir = tmp_path / "bundle"
+    bundle_dir.mkdir()
+    bundle_path = bundle_dir / "bundle.json"
+    bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
+    _write_performance_workbook(bundle_dir / workbook_name, list(_SCORE_ROWS))
+
+    slide_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide"
+    image_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
+    presentation = (
+        '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<p:sldIdLst><p:sldId id="256" r:id="rId7"/><p:sldId id="257" r:id="rId2"/>'
+        "</p:sldIdLst></p:presentation>"
+    )
+    presentation_rels = (
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        f'<Relationship Id="rId2" Type="{slide_type}" Target="slides/slide2.xml"/>'
+        f'<Relationship Id="rId7" Type="{slide_type}" Target="/ppt/slides/slide7.xml"/>'
+        "</Relationships>"
+    )
+
+    def slide_xml(*lines: str) -> str:
+        paragraphs = "".join(f"<a:p><a:r><a:t>{line}</a:t></a:r></a:p>" for line in lines)
+        return (
+            '<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+            'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+            f"<p:cSld><p:spTree><p:sp><p:txBody>{paragraphs}</p:txBody></p:sp></p:spTree></p:cSld>"
+            "</p:sld>"
+        )
+
+    def image_rels(rel_id: str, target: str) -> str:
+        return (
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            f'<Relationship Id="{rel_id}" Type="{image_type}" Target="{target}"/>'
+            "</Relationships>"
+        )
+
+    with ZipFile(bundle_dir / deck_name, "w") as archive:
+        archive.writestr("ppt/presentation.xml", presentation)
+        archive.writestr("ppt/_rels/presentation.xml.rels", presentation_rels)
+        # Unreferenced slide1 sorts first by filename and must not leak fields, returns, or images.
+        archive.writestr(
+            "ppt/slides/slide1.xml",
+            slide_xml(
+                "Strategy asset class: orphan-class",
+                "Key person risk: orphan-risk",
+                "MONTHLY_RETURN as_of=2024-03-31 value=0.99 frequency=monthly",
+            ),
+        )
+        archive.writestr(
+            "ppt/slides/_rels/slide1.xml.rels",
+            image_rels("rIdOrphan", "../media/orphan.png"),
+        )
+        # Displayed slide 2 (lower filename index than slide7).
+        archive.writestr(
+            "ppt/slides/slide2.xml",
+            slide_xml(
+                "Strategy asset class: equity",
+                "AUM: $750M",
+                "Key person risk: founder-dependent",
+                "MONTHLY_RETURN as_of=2024-02-29 value=-0.07 frequency=monthly",
+            ),
+        )
+        archive.writestr(
+            "ppt/slides/_rels/slide2.xml.rels",
+            image_rels("rIdBoiler", "../media/image2.png"),
+        )
+        # Displayed slide 1 (higher filename index than slide2).
+        archive.writestr(
+            "ppt/slides/slide7.xml",
+            slide_xml(
+                "Strategy asset class: credit",
+                "Management fee: 1.25%",
+                "Net return 1y: 8.40%",
+                "MONTHLY_RETURN as_of=2024-01-31 value=0.12 frequency=monthly",
+            ),
+        )
+        archive.writestr(
+            "ppt/slides/_rels/slide7.xml.rels",
+            image_rels("rIdChart", "../media/image7.png"),
+        )
+        image7_png = _png_with_description(
+            "Q2 2026 performance chart: portfolio return 9.1%, benchmark and risk table."
+        )
+        image2_png = _png_with_description(
+            "Confidential. For professional investors. Terms of use. All rights reserved."
+        )
+        archive.writestr(
+            "ppt/media/orphan.png",
+            _png_with_description("Q1 2026 orphan performance chart: return 99%, benchmark."),
+        )
+        archive.writestr("ppt/media/image7.png", image7_png)
+        archive.writestr("ppt/media/image2.png", image2_png)
+
+    traversal_calls = 0
+    real_ordered_slides = PptxPrimaryExtractionProvider.ordered_slides
+
+    def counting_ordered_slides(content: bytes):
+        nonlocal traversal_calls
+        traversal_calls += 1
+        return real_ordered_slides(content)
+
+    monkeypatch.setattr(PptxPrimaryExtractionProvider, "ordered_slides", counting_ordered_slides)
+
+    output_dir = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output_dir)]) == 0
+    assert traversal_calls == 1
+
+    run = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
+    fields = {field["key"]: field for field in run["fields"]}
+    assert {key: (fields[key]["value"], fields[key]["source_page"]) for key in _KEY_FIELDS} == {
+        "strategy.asset_class": ("credit", 1),
+        "terms.management_fee": ("1.25%", 1),
+        "performance.net_return_1y": ("8.40%", 1),
+        "operations.aum": ("$750M", 2),
+        "team.key_person_risk": ("founder-dependent", 2),
+    }
+
+    evidence = run["provenance"]["evidence"]
+    for key in _KEY_FIELDS:
+        expected_slide = fields[key]["source_page"]
+        assert fields[key]["location"]["source_page"] == expected_slide
+        assert evidence[key]["source_page"] == expected_slide
+        assert evidence[key]["location"]["source_page"] == expected_slide
+
+    evidence_objects = [
+        json.loads(path.read_text(encoding="utf-8")) for path in output_dir.glob("evidence-*.json")
+    ]
+    assert evidence_objects
+    assert all("orphan" not in json.dumps(item) for item in evidence_objects)
+
+    visuals = run["visual_artifacts"]
+    assert visuals == json.loads((output_dir / "visual-artifacts.json").read_text(encoding="utf-8"))
+    assert visuals["count"] == 2
+    assert [
+        (row["label"], row["source_slide"], row["source_ref"], row["sha256"])
+        for row in visuals["artifacts"]
+    ] == [
+        ("informative", 1, "rIdChart", hashlib.sha256(image7_png).hexdigest()),
+        ("boilerplate", 2, "rIdBoiler", hashlib.sha256(image2_png).hexdigest()),
+    ]
+
+    comparison = run["performance"]["comparison"]
+    assert comparison["status"] == "comparable"
+    assert comparison["document_row_count"] == 2
+    assert comparison["conflict_count"] == 0
+    assert comparison["escalate"] is False
+    audit_pages = {
+        entry["workbook_as_of"]: entry["document_evidence"]["source_page"]
+        for entry in comparison["audit"]
+        if entry["document_evidence"] is not None
+    }
+    assert audit_pages == {"2024-01-31": 1, "2024-02-29": 2}
+
+
+def _set_member_compression_method(path: Path, member: str, method: int) -> None:
+    """Patch one ZIP member's local and central-directory compression method."""
+    import io
+    import zipfile
+
+    content = path.read_bytes()
+    raw = bytearray(content)
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        info = archive.getinfo(member)
+    method_bytes = method.to_bytes(2, "little")
+    raw[info.header_offset + 8 : info.header_offset + 10] = method_bytes
+    member_bytes = member.encode("utf-8")
+    search_from = 0
+    while True:
+        cd_pos = raw.find(b"PK\x01\x02", search_from)
+        assert cd_pos != -1, f"central directory entry not found for {member}"
+        name_len = int.from_bytes(raw[cd_pos + 28 : cd_pos + 30], "little")
+        extra_len = int.from_bytes(raw[cd_pos + 30 : cd_pos + 32], "little")
+        comment_len = int.from_bytes(raw[cd_pos + 32 : cd_pos + 34], "little")
+        local_offset = int.from_bytes(raw[cd_pos + 42 : cd_pos + 46], "little")
+        entry_name = bytes(raw[cd_pos + 46 : cd_pos + 46 + name_len])
+        if local_offset == info.header_offset and entry_name == member_bytes:
+            raw[cd_pos + 10 : cd_pos + 12] = method_bytes
+            path.write_bytes(bytes(raw))
+            return
+        search_from = cd_pos + 46 + name_len + extra_len + comment_len
+
+
+def test_production_pptx_unsupported_zip_compression_routes_to_review_alongside_valid_primary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unsupported ZIP compression on a PPTX slide routes only that deck to review."""
+    import shutil
+    import zipfile
+
+    from inv_man_intake.extraction.providers.pptx_primary import PptxPrimaryExtractionProvider
+    from inv_man_intake.workflow_validation import load_validation_queue
+
+    bundle = json.loads(
+        Path("tests/fixtures/intake/pptx_primary_mixed_bundle.json").read_text(encoding="utf-8")
+    )
+    valid_deck_name = "harborline_strategy_review.pptx"
+    broken_deck_name = "a_unsupported_compression.pptx"
+    workbook_name = "harborline_performance_snapshot.xlsx"
+    bundle["files"] = [
+        {
+            "file_name": broken_deck_name,
+            "role": "investment_deck",
+            "source_ref": "email:unsupported-zip-deck",
+        },
+        *[
+            entry
+            for entry in bundle["files"]
+            if entry["file_name"] in {valid_deck_name, workbook_name}
+        ],
+    ]
+    bundle_dir = tmp_path / "bundle"
+    bundle_dir.mkdir()
+    bundle_path = bundle_dir / "bundle.json"
+    bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
+
+    shutil.copy2(_FIXTURE_EXTRACTION / valid_deck_name, bundle_dir / valid_deck_name)
+    shutil.copy2(_FIXTURE_EXTRACTION / valid_deck_name, bundle_dir / broken_deck_name)
+    _set_member_compression_method(bundle_dir / broken_deck_name, "ppt/slides/slide1.xml", method=9)
+    _write_performance_workbook(bundle_dir / workbook_name, list(_SCORE_ROWS))
+
+    with (
+        zipfile.ZipFile(bundle_dir / broken_deck_name) as archive,
+        pytest.raises(NotImplementedError),
+    ):
+        archive.read("ppt/slides/slide1.xml")
+
+    valid_bytes = (bundle_dir / valid_deck_name).read_bytes()
+    valid_traversal_calls = 0
+    real_ordered_slides = PptxPrimaryExtractionProvider.ordered_slides
+
+    def counting_ordered_slides(content: bytes):
+        nonlocal valid_traversal_calls
+        if content == valid_bytes:
+            valid_traversal_calls += 1
+        return real_ordered_slides(content)
+
+    monkeypatch.setattr(PptxPrimaryExtractionProvider, "ordered_slides", counting_ordered_slides)
+
+    output_dir = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output_dir)]) == 0
+    assert valid_traversal_calls == 1
+
+    run = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
+    dispositions = {row["file_name"]: row["disposition"] for row in run["documents"]}
+    assert dispositions[broken_deck_name]["status"] == "review_required"
+    assert dispositions[broken_deck_name]["reason"] == "incomplete-extraction"
+    assert dispositions[valid_deck_name]["status"] == "analysed"
+
+    fields = {field["key"]: field for field in run["fields"]}
+    assert fields["strategy.asset_class"]["value"] == "credit"
+    queue = load_validation_queue(output_dir / "validation-queue.json")
+    assert "incomplete-extraction" in {item.escalation_reason for item in queue}
+
+
+def _annual_return_pdf_bytes(return_lines: Sequence[str]) -> bytes:
+    """Build a conforming PDF primary with the five key fields and custom return wording."""
+    from io import BytesIO
+
+    from reportlab.pdfgen import canvas
+
+    stream = BytesIO()
+    pdf = canvas.Canvas(stream, pageCompression=1, invariant=1)
+    pdf.drawString(72, 720, "Strategy Asset Class: credit")
+    pdf.showPage()
+    pdf.drawString(72, 720, "AUM: $1.2bn")
+    pdf.showPage()
+    pdf.drawString(72, 720, "Management Fee: 1.25%")
+    pdf.showPage()
+    y = 720
+    for line in return_lines:
+        pdf.drawString(72, y, line)
+        y -= 20
+    pdf.showPage()
+    pdf.drawString(72, 720, "Key Person Risk: one senior PM departure pending")
+    pdf.showPage()
+    pdf.save()
+    return stream.getvalue()
+
+
+def _write_twelve_month_workbook(
+    path: Path,
+    values: Sequence[float],
+    *,
+    return_basis: str | None = None,
+) -> float:
+    from openpyxl import Workbook
+
+    assert len(values) == 12
+    workbook = Workbook()
+    sheet = workbook.active
+    assert sheet is not None
+    header = ("as_of", "value", "return_basis") if return_basis is not None else ("as_of", "value")
+    sheet.append(header)
+    for month, value in enumerate(values, start=1):
+        as_of = date(2024, month, monthrange(2024, month)[1]).isoformat()
+        row = (as_of, value, return_basis) if return_basis is not None else (as_of, value)
+        sheet.append(row)
+    workbook.save(path)
+    workbook.close()
+    return math.prod(1.0 + value for value in values) - 1.0
+
+
+def test_ingest_pdf_deck_workbook_annual_return_mismatch_queues_review(tmp_path: Path) -> None:
+    """#1198: PDF deck vs workbook annual return divergence or gross/net mismatch queues review
+    and blocks scoring versus the aligned deck.
+    """
+    from inv_man_intake.workflow_validation import load_validation_queue
+
+    # 12 monthly returns compounding to ~7.32% over 2024.
+    monthly_values = (
+        0.012,
+        -0.004,
+        0.009,
+        0.006,
+        -0.003,
+        0.011,
+        0.008,
+        -0.005,
+        0.010,
+        0.007,
+        0.013,
+        0.007,
+    )
+
+    def run_case(
+        name: str,
+        return_lines: Sequence[str],
+        *,
+        workbook_basis: str | None = None,
+    ) -> tuple[dict[str, object], tuple[object, ...], float]:
+        bundle_path = _write_external_layout_bundle(tmp_path / f"bundle-{name}")
+        (bundle_path.parent / "summit_arc_investment_update.pdf").write_bytes(
+            _annual_return_pdf_bytes(return_lines)
+        )
+        compounded = _write_twelve_month_workbook(
+            bundle_path.parent / "summit_arc_track_record.xlsx",
+            monthly_values,
+            return_basis=workbook_basis,
+        )
+        output_dir = tmp_path / f"out-{name}"
+        assert main([str(bundle_path), "--out", str(output_dir)]) == 0
+        run_payload = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
+        queue_items = load_validation_queue(output_dir / "validation-queue.json")
+        return run_payload, queue_items, compounded
+
+    # Aligned deck (7.3% vs ~7.32% compounded): no conflict, empty queue, numeric score.
+    aligned_run, aligned_queue, compounded = run_case("aligned", ("Net Return 1Y: 7.3%",))
+    assert isinstance(aligned_run["final_score"], float)
+    assert aligned_run["status"] == "success"
+    aligned_annual = aligned_run["performance"]["annual_return_comparison"]
+    assert aligned_annual == aligned_run["performance"]["comparison"]["annual_return_comparison"]
+    assert aligned_annual["status"] == "comparable"
+    assert aligned_annual["escalate"] is False
+    assert aligned_annual["reason"] is None
+    assert aligned_annual["deck_return"] == pytest.approx(0.073)
+    assert aligned_annual["workbook_compounded_return"] == pytest.approx(compounded, abs=1e-6)
+    assert aligned_annual["percent_difference"] < 5.0
+    assert aligned_queue == ()
+
+    # Legitimate deck disclosing both Net Return 1Y (matching) and Gross Return 1Y on next line.
+    dual_run, dual_queue, _ = run_case(
+        "aligned-with-separate-gross",
+        ("Net Return 1Y: 7.3%", "Gross Return 1Y: 8.9%"),
+    )
+    assert isinstance(dual_run["final_score"], float)
+    assert dual_run["final_score"] == pytest.approx(aligned_run["final_score"])
+    assert dual_run["performance"]["annual_return_comparison"]["escalate"] is False
+    assert dual_queue == ()
+
+    # Shape 1: Deck inflates Net Return 1Y (18.4%) above workbook-compounded ~7.32%.
+    inflated_run, inflated_queue, _ = run_case("inflated", ("Net Return 1Y: 18.4%",))
+    inflated_annual = inflated_run["performance"]["annual_return_comparison"]
+    assert inflated_annual == inflated_run["performance"]["comparison"]["annual_return_comparison"]
+    assert inflated_annual["status"] == "comparable"
+    assert inflated_annual["escalate"] is True
+    assert inflated_annual["reason"] == "annual_return_mismatch"
+    assert inflated_annual["deck_return"] == pytest.approx(0.184)
+    assert inflated_annual["workbook_compounded_return"] == pytest.approx(compounded, abs=1e-6)
+    assert inflated_annual["percent_difference"] > 5.0
+    assert inflated_run["final_score"] is None
+    assert inflated_run["status"] == "partial"
+    assert inflated_run["explainability"] == {
+        "status": "unavailable",
+        "overall_score": None,
+        "reason": "annual_return_mismatch",
+    }
+    assert any(w["code"] == "scoring:unavailable" for w in inflated_run["warnings"])
+    inflated_conflicts = [
+        item for item in inflated_queue if item.escalation_reason == "annual_return_mismatch"
+    ]
+    assert len(inflated_conflicts) == 1
+    assert inflated_conflicts[0].state == "pending_triage"
+    assert inflated_conflicts[0].document_id == inflated_annual["document_source"]["document_id"]
+    assert inflated_conflicts[0].details == inflated_annual
+
+    # Shape 2: Gross vs net wording on the deck (same numeric 7.3% value, qualified as gross).
+    gross_wording_run, gross_wording_queue, _ = run_case(
+        "gross-wording",
+        ("Net Return 1Y: 7.3% (gross of fees)",),
+    )
+    gross_wording_annual = gross_wording_run["performance"]["annual_return_comparison"]
+    assert gross_wording_annual["status"] == "non_comparable"
+    assert gross_wording_annual["escalate"] is True
+    assert gross_wording_annual["reason"] == "gross_vs_net_mismatch"
+    assert gross_wording_annual["deck_basis"] == "gross_net_ambiguous"
+    assert gross_wording_run["final_score"] is None
+    assert gross_wording_run["explainability"]["reason"] == "annual_return_mismatch"
+    assert [item.escalation_reason for item in gross_wording_queue] == ["annual_return_mismatch"]
+    assert gross_wording_queue[0].details == gross_wording_annual
+
+    # Shape 3: Gross-labelled workbook rows against deck Net Return 1Y (same numeric 7.3% value).
+    gross_wb_run, gross_wb_queue, _ = run_case(
+        "gross-workbook",
+        ("Net Return 1Y: 7.3%",),
+        workbook_basis="gross",
+    )
+    gross_wb_annual = gross_wb_run["performance"]["annual_return_comparison"]
+    assert gross_wb_annual["status"] == "non_comparable"
+    assert gross_wb_annual["escalate"] is True
+    assert gross_wb_annual["reason"] == "gross_vs_net_mismatch"
+    assert gross_wb_annual["deck_basis"] == "net"
+    assert gross_wb_annual["workbook_basis"] == "gross"
+    assert gross_wb_run["final_score"] is None
+    assert [item.escalation_reason for item in gross_wb_queue] == ["annual_return_mismatch"]
+
+    # Shape 4: Deck only discloses labelled Gross Return 1Y (no Net Return 1Y).
+    gross_only_run, gross_only_queue, _ = run_case("gross-only", ("Gross Return 1Y: 18.4%",))
+    gross_only_annual = gross_only_run["performance"]["annual_return_comparison"]
+    assert gross_only_annual["status"] == "non_comparable"
+    assert gross_only_annual["escalate"] is True
+    assert gross_only_annual["reason"] == "gross_vs_net_mismatch"
+    assert gross_only_annual["deck_basis"] == "gross"
+    assert gross_only_annual["deck_return"] == pytest.approx(0.184)
+    assert gross_only_run["final_score"] is None
+    assert any(item.escalation_reason == "annual_return_mismatch" for item in gross_only_queue)

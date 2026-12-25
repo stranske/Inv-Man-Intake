@@ -1,4 +1,5 @@
 const { rateLimitExpired } = require('./rate_limit_receipt');
+const { NON_ROUTING_AGENT_KEYS } = require('./agent_registry');
 
 /**
  * Agent Delegation Policy
@@ -989,8 +990,8 @@ function getExplicitAgentsFromLabels(labels, agents) {
     const normalized = normalizeLabel(label);
     if (normalized.startsWith(agentPrefix)) {
       const agentKey = normalized.slice(agentPrefix.length);
-      // Skip 'auto' and non-routing labels
-      if (agentKey === 'auto' || ['needs-attention', 'rate-limited', 'retry'].includes(agentKey)) {
+      // Skip 'auto' and the control labels (agent_registry.js NON_ROUTING_AGENT_KEYS)
+      if (NON_ROUTING_AGENT_KEYS.has(agentKey)) {
         continue;
       }
       if (agentKeys.includes(agentKey)) {
@@ -1117,29 +1118,33 @@ function hasIntakeRunner(agentConfig = {}) {
   return Boolean(agentConfig.runner_workflow || agentConfig.runner);
 }
 
-function getAgentPoolState(routeWeights, agent, row) {
+function getAgentPoolState(routeWeights, agent, rowOrRows) {
   const key = String(agent || '').trim().toLowerCase();
-  const candidates = [
-    // The published capacity snapshot is authoritative over legacy row hints.
-    routeWeights?.capacity?.[key]?.state,
-    typeof routeWeights?.capacity?.[key] === 'string' ? routeWeights.capacity[key] : undefined,
+  const publishedState = (pools) => {
+    const entry = pools?.[key] ?? Object.entries(pools || {}).find(
+      ([name]) => name.trim().toLowerCase() === key,
+    )?.[1];
+    return typeof entry === 'string' ? entry : entry?.state;
+  };
+  const normalizeState = (state) => typeof state === 'string' ? state.trim().toLowerCase() : '';
+  // The published capacity snapshot is authoritative over legacy row hints.
+  const capacityState = normalizeState(publishedState(routeWeights?.capacity));
+  if (capacityState) return capacityState;
+
+  const rows = Array.isArray(rowOrRows) ? rowOrRows : [rowOrRows];
+  const rowStates = rows.map((row) => [
     row?.pool_state,
     row?.poolState,
     row?.capacity?.state,
     row?.capacity_state,
     row?.state,
-    routeWeights?.pools?.[key]?.state,
-    typeof routeWeights?.pools?.[key] === 'string' ? routeWeights.pools[key] : undefined,
-    routeWeights?.pool_capacity?.[key]?.state,
-    typeof routeWeights?.pool_capacity?.[key] === 'string' ? routeWeights.pool_capacity[key] : undefined,
-  ];
-  for (const candidate of candidates) {
-    if (typeof candidate === 'string' && candidate.trim()) {
-      return candidate.trim().toLowerCase();
-    }
-  }
-  // Older exports and agents without a capacity entry retain the ok assumption.
-  return 'ok';
+  ].map(normalizeState).find(Boolean));
+  // When selecting one worker for related tasks, retain a hold from either task.
+  if (rowStates.includes('shed')) return 'shed';
+  return rowStates.find(Boolean)
+    || normalizeState(publishedState(routeWeights?.pools))
+    || normalizeState(publishedState(routeWeights?.pool_capacity))
+    || 'ok';
 }
 
 function makeIntakeDecision({
@@ -1309,6 +1314,7 @@ module.exports = {
   selectAgentFromRouteWeights,
   pickAgent,
   getRouteWeightReserveAgents,
+  getAgentPoolState,
   decideNextAgent,
   checkPrerequisites,
   calculateEffectiveness,

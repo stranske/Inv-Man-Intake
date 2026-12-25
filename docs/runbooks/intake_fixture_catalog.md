@@ -28,6 +28,16 @@ and `src/inv_man_intake/reference_runs.py`.
 | `tests/fixtures/intake/reference_missing_mandatory_bundle.json` | `missing_mandatory` | `escalate=true`, `escalation_reason=missing_mandatory_field:operations.aum` |
 | `tests/fixtures/intake/reference_confidence_below_threshold_bundle.json` | `confidence_below_threshold` | `escalate=true`, `escalation_reason=confidence_below_threshold:operations.aum` |
 
+## Performance returns reference bundle
+
+`returns_reference_bundle.json` stages PDF + performance-track-record XLSX inputs for
+the deterministic `perf.period_return` facts acceptance run (`tests/emit/test_period_return_facts.py`).
+Regenerate the committed reference output with `scripts/emit_returns_reference_run.sh`.
+
+| Fixture | Role |
+| --- | --- |
+| `tests/fixtures/intake/returns_reference_bundle.json` | PDF primary + `performance_track_record` workbook; emits 24 monthly `perf.period_return` facts |
+
 Regenerate the goldens after an intentional decision-contract change with
 `python -m inv_man_intake.reference_runs --regenerate`.
 

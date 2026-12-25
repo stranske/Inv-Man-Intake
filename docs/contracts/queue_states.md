@@ -120,8 +120,13 @@ or the integrated transition path therefore fails CI before merge.
 `inv-man-ingest` writes `validation-queue.json` with `schema_version: validation-queue/v1`
 and an `items` list. The run's artifact references and SHA-256 manifest include it,
 including an empty list when the actual extraction outcomes require no review.
-Items start unowned in `pending_triage`; their stable identity hashes the JSON pair
-`[package_id, escalation_reason]`, independent of trace/run IDs. Creation and workflow
+Items start unowned in `pending_triage`; their stable identity is independent of
+trace/run IDs. Package-scoped reasons (threshold escalations, `primary_field_conflict`)
+hash the JSON pair `[package_id, escalation_reason]`. Document-scoped reasons
+(`performance_conflict`, `incomplete-extraction`, `unsupported_secondary`,
+`extra_workbook`) hash `[package_id, escalation_reason, document_id]` and carry an
+optional `document_id` field, so two documents with the same reason are two items and
+each item names the document to review. Files without `document_id` still reload. Creation and workflow
 events use timezone-aware UTC timestamps rather than the smoke fixture's fixed date.
 
 Use `workflow_validation.load_validation_queue(path)` for typed items and full events,
@@ -138,3 +143,15 @@ equal timestamps are allowed because workflow timestamps have second precision.
 Reusing a CLI output directory containing saved review progress (ownership, events,
 or a state beyond pending triage) is rejected before writing any artifacts. Use a new
 `--out` directory for another ingest to retain the saved review and its audit history.
+
+When the production scoring gate blocks a non-standard return series (such as
+missing months or pro-forma/blended markers), `inv-man-ingest` emits an unowned
+`pending_triage` item with `escalation_reason: "operator_confirmation_required"`
+and stable replay key `[package_id, "operator_confirmation_required"]`. Its
+`details` object carries the characterization `tag`, `rationale`, `confidence`,
+`evidence`, `workbook_source`, and deterministic series `evidence_hash`
+(`sha256:...`). Re-running into a new `--out` directory with a matching
+`operator-confirmation/v1` decision file via `--operator-confirmation PATH`
+satisfies the gate and clears the item (see
+`docs/runbooks/headless_ingest.md`); mismatched, invalid, or stale confirmations
+keep the gate closed and emit the pending item with the current `evidence_hash`.

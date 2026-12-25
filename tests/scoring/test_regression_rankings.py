@@ -111,8 +111,7 @@ def test_regression_rejects_unmapped_asset_class_labels() -> None:
     with pytest.raises(
         ValueError,
         match=(
-            "unknown asset class: real_assets; expected canonical one of: .*; "
-            "accepted aliases: .*"
+            "unknown asset class: real_assets; expected canonical one of: .*; accepted aliases: .*"
         ),
     ):
         rank_by_asset_class(entries)

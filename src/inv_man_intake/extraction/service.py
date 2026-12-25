@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 
 from inv_man_intake.extraction.providers.base import (
     ExtractedDocumentResult,
     ExtractionProvider,
 )
+
+if TYPE_CHECKING:
+    from inv_man_intake.extraction.providers.pptx_primary import (
+        MonthlyReturnRows,
+    )
+    from inv_man_intake.extraction.providers.pptx_primary import (
+        OrderedPptxSlide as OrderedPptxSlide,
+    )
 
 
 @runtime_checkable
@@ -101,8 +109,34 @@ def ensure_extraction_service(candidate: object) -> ExtractionService:
     raise TypeError("expected an ExtractionService or legacy ExtractionProvider")
 
 
-def build_pyodide_light_service(file_name: str) -> ExtractionService:
-    """Create the default no-egress extraction service for current app paths."""
+class MissingExtractionDependencyError(RuntimeError):
+    """A required optional extraction package is not installed.
+
+    Raised only for the top-level package being absent. A ``ModuleNotFoundError``
+    for any other module (a transitive import inside an installed package) is a
+    broken install and propagates unchanged.
+    """
+
+    def __init__(self, *, package: str, extra: str, file_name: str) -> None:
+        self.package = package
+        self.extra = extra
+        self.file_name = file_name
+        super().__init__(
+            f"{package} is required to extract {file_name!r}; "
+            f"install the {extra!r} extra (pip install 'inv-man-intake[{extra}]')"
+        )
+
+
+def build_pyodide_light_service(
+    file_name: str, *, require_doc_lineage: bool = False
+) -> ExtractionService:
+    """Create the default no-egress extraction service for current app paths.
+
+    With ``require_doc_lineage=False`` (default callers), a missing Doc-Lineage
+    package falls back to the ``pdf-primary`` compatibility parser. Production
+    callers pass ``require_doc_lineage=True`` so a missing extra raises
+    :class:`MissingExtractionDependencyError` instead of silently downgrading.
+    """
 
     from inv_man_intake.extraction.providers.pptx_primary import PptxPrimaryExtractionProvider
 
@@ -119,11 +153,49 @@ def build_pyodide_light_service(file_name: str) -> ExtractionService:
         except ModuleNotFoundError as exc:
             if exc.name != "doc_lineage":
                 raise
+            if require_doc_lineage:
+                raise MissingExtractionDependencyError(
+                    package="doc_lineage",
+                    extra="extraction-doc-lineage",
+                    file_name=file_name,
+                ) from exc
             # Temporary compatibility path for deployments without the optional extra.
             from inv_man_intake.extraction.providers.pdf_primary import PdfPrimaryExtractionProvider
 
             provider = PdfPrimaryExtractionProvider()
     return DefaultExtractionService(backend=PyodideLightTransportBackend(provider))
+
+
+def read_pptx_ordered_slides(content: bytes) -> tuple[OrderedPptxSlide, ...] | None:
+    """Read presentation-ordered PPTX slide records; ``None`` when the deck is unreadable."""
+
+    from inv_man_intake.extraction.providers.pdf_primary import UnsupportedDocumentFormatError
+    from inv_man_intake.extraction.providers.pptx_primary import PptxPrimaryExtractionProvider
+
+    try:
+        return PptxPrimaryExtractionProvider.ordered_slides(content)
+    except UnsupportedDocumentFormatError:
+        return None
+
+
+def read_pptx_monthly_return_rows(
+    source_doc_id: str,
+    content: bytes,
+    *,
+    ordered_slides: Sequence[OrderedPptxSlide] | None = None,
+) -> MonthlyReturnRows | None:
+    """Read explicit ``MONTHLY_RETURN`` slide rows; ``None`` when the deck is unreadable."""
+
+    from inv_man_intake.extraction.providers.pdf_primary import UnsupportedDocumentFormatError
+    from inv_man_intake.extraction.providers.pptx_primary import PptxPrimaryExtractionProvider
+
+    provider = PptxPrimaryExtractionProvider()
+    if ordered_slides is not None:
+        return provider.monthly_return_rows_from_slides(source_doc_id, ordered_slides)
+    try:
+        return provider.monthly_return_rows(source_doc_id, content)
+    except UnsupportedDocumentFormatError:
+        return None
 
 
 def build_legacy_pdf_fixture_service() -> ExtractionService:
@@ -171,6 +243,21 @@ def extraction_service_extractor(
         content = payload["content"]
         if not isinstance(content, (bytes, bytearray)):
             raise TypeError("document content must be bytes")
+        ordered_slides = payload.get("ordered_slides")
+        if ordered_slides is not None and isinstance(service, DefaultExtractionService):
+            backend = service.backend
+            if isinstance(backend, ProviderTransportBackend):
+                extract_from_slides = getattr(backend.provider, "extract_from_slides", None)
+                if callable(extract_from_slides):
+                    return {
+                        "result": cast(
+                            ExtractedDocumentResult,
+                            extract_from_slides(
+                                source_doc_id=str(payload["document_id"]),
+                                slides=ordered_slides,
+                            ),
+                        )
+                    }
         return {
             "result": service.extract(
                 source_doc_id=str(payload["document_id"]),
@@ -184,6 +271,7 @@ def extraction_service_extractor(
 __all__ = [
     "DefaultExtractionService",
     "ExtractionService",
+    "MissingExtractionDependencyError",
     "ProviderTransportBackend",
     "PyodideLightTransportBackend",
     "StubServiceTransportBackend",
@@ -195,4 +283,6 @@ __all__ = [
     "build_pyodide_light_service",
     "ensure_extraction_service",
     "extraction_service_extractor",
+    "read_pptx_monthly_return_rows",
+    "read_pptx_ordered_slides",
 ]

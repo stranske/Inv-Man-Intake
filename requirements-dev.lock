@@ -12,7 +12,7 @@ antlr4-python3-runtime==4.9.3
     # via omegaconf
 anyio==4.14.1
     # via httpx
-ast-serialize==0.12.1
+ast-serialize==0.13.1
     # via mypy
 attrs==26.1.0
     # via
@@ -21,7 +21,7 @@ attrs==26.1.0
     #   referencing
 beautifulsoup4==4.15.0
     # via docling-slim
-black==26.10.1
+black==26.12.0
     # via inv-man-intake (pyproject.toml)
 certifi==2026.6.17
     # via
@@ -46,7 +46,7 @@ colorama==0.4.6 ; sys_platform == 'win32'
     #   tqdm
 colorlog==6.10.1
     # via rapidocr
-coverage==7.17.3
+coverage==7.18.0
     # via pytest-cov
 cuda-bindings==13.3.1 ; sys_platform == 'linux'
     # via torch
@@ -132,7 +132,7 @@ langsmith==0.4.59
     # via inv-man-intake (pyproject.toml)
 latex2mathml==3.81.0
     # via docling-core
-librt==0.16.0 ; platform_python_implementation != 'PyPy'
+librt==0.17.0 ; platform_python_implementation != 'PyPy'
     # via mypy
 lxml==6.1.1
     # via
@@ -156,11 +156,12 @@ mpmath==1.3.0
     # via sympy
 multiprocess==0.70.19
     # via mpire
-mypy==2.4.1
+mypy==2.5.0
     # via inv-man-intake (pyproject.toml)
-mypy-extensions==1.1.0
+mypy-extensions==1.2.0
     # via
     #   black
+    #   librt
     #   mypy
 networkx==3.6.1
     # via torch
@@ -291,6 +292,8 @@ pygments==2.20.0
     #   rich
 pylatexenc==2.10
     # via docling-slim
+pypdf==7.3.1
+    # via inv-man-intake (pyproject.toml)
 pypdfium2==5.11.0
     # via docling-slim
 pytest==9.2.0
@@ -361,7 +364,7 @@ rtree==1.4.1
     # via
     #   docling-ibm-models
     #   docling-slim
-ruff==0.17.5
+ruff==0.17.8
     # via inv-man-intake (pyproject.toml)
 safetensors==0.8.0
     # via
@@ -392,7 +395,7 @@ tabulate==0.10.0
     # via docling-core
 tokenizers==0.22.2
     # via transformers
-tomlkit==0.15.1
+tomlkit==0.15.3
     # via inv-man-intake (pyproject.toml)
 torch==2.12.1
     # via

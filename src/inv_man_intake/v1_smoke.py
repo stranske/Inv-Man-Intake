@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import io
 import json
 import math
@@ -9,15 +11,23 @@ import os
 import re
 import sqlite3
 import zipfile
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from xml.etree.ElementTree import ParseError
 
 from inv_man_intake.contracts.intake_contract import PRIMARY_EXTENSIONS
+from inv_man_intake.data.migrations.core_schema import apply_core_schema
+from inv_man_intake.data.migrations.provenance_history import apply_provenance_history_schema
 from inv_man_intake.data.models import Document
-from inv_man_intake.data.repository import CoreRepository
+from inv_man_intake.data.provenance import ExtractedFieldRecord, VisualArtifactRecord
+from inv_man_intake.data.repository import (
+    CoreRepository,
+    FieldProvenanceRepository,
+    VisualArtifactRepository,
+)
 from inv_man_intake.extraction.confidence import (
     ThresholdConfig,
     attach_threshold_summary,
@@ -25,6 +35,7 @@ from inv_man_intake.extraction.confidence import (
     load_threshold_config,
     select_threshold_profile,
 )
+from inv_man_intake.extraction.cross_check import CrossCheckReport, cross_check_extraction_results
 from inv_man_intake.extraction.doc_type import classify_doc_type
 from inv_man_intake.extraction.orchestrator import ExtractionOrchestrator
 from inv_man_intake.extraction.providers.base import ExtractedDocumentResult
@@ -32,7 +43,16 @@ from inv_man_intake.extraction.service import (
     build_legacy_pdf_fixture_service,
     build_pyodide_light_service,
     extraction_service_extractor,
+    read_pptx_monthly_return_rows,
+    read_pptx_ordered_slides,
 )
+from inv_man_intake.images.service import (
+    ClassifiedVisualArtifact,
+    extract_and_classify_visual_artifacts,
+)
+
+if TYPE_CHECKING:
+    from inv_man_intake.extraction.service import OrderedPptxSlide
 from inv_man_intake.intake.integration import (
     filesystem_content_resolver,
     register_intake_bundle_file,
@@ -57,16 +77,32 @@ from inv_man_intake.observability import (
 )
 from inv_man_intake.observability.langsmith_fleet import DEFAULT_PROJECT
 from inv_man_intake.observability.tracing import tracing_enabled_from_env
-from inv_man_intake.performance.characterize import characterize_series, gate_scoring_submission
-from inv_man_intake.performance.conflict_resolver import resolve_source_conflicts
+from inv_man_intake.performance.characterize import (
+    SeriesCharacterization,
+    characterize_series,
+    gate_scoring_submission,
+    require_operator_confirmation,
+)
+from inv_man_intake.performance.conflict_resolver import (
+    DEFAULT_ESCALATION_THRESHOLD_PERCENT,
+    ConflictResolutionResult,
+    resolve_source_conflicts,
+    values_exceed_tolerance,
+)
 from inv_man_intake.performance.contracts import (
     PerformancePayload,
     PerformancePoint,
     PerformanceSeries,
 )
-from inv_man_intake.performance.ingest import load_xlsx_timeseries
+from inv_man_intake.performance.ingest import load_document_timeseries, load_xlsx_timeseries
 from inv_man_intake.performance.metrics import compute_metrics
-from inv_man_intake.performance.normalize import normalize_payload
+from inv_man_intake.performance.normalize import (
+    NormalizedPerformancePayload,
+    detect_missing_months,
+    normalize_monthly_workbook_metadata,
+    normalize_payload,
+    normalize_series,
+)
 from inv_man_intake.queue.assignment import QueueAssignmentRecord, create_analyst_first_assignment
 from inv_man_intake.scoring.contracts import ScoreComponent, ScoreSubmission
 from inv_man_intake.scoring.engine import compute_score
@@ -81,7 +117,11 @@ from inv_man_intake.scoring.weights import (
     normalize_asset_class,
     weights_for_registry,
 )
-from inv_man_intake.storage.document_store import InMemoryDocumentStore
+from inv_man_intake.storage.document_store import (
+    DocumentStore,
+    FilesystemDocumentStore,
+    InMemoryDocumentStore,
+)
 from inv_man_intake.workflow_validation import (
     ValidationQueueItem,
     create_queue_item,
@@ -123,11 +163,37 @@ class _FanoutTraceSink:
                     continue
 
 
+OPERATOR_CONFIRMATION_SCHEMA = "operator-confirmation/v1"
+_OPERATOR_CONFIRMATION_REASON = "operator_confirmation_required"
+_EVIDENCE_BACKED_SCORING_BLOCKED_REASON = "evidence_backed_scoring_blocked"
+_EVIDENCE_HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+@dataclass(frozen=True)
+class OperatorConfirmationRecord:
+    """Validated operator confirmation applied to unlock non-standard scoring."""
+
+    schema_version: str
+    package_id: str
+    decision: str
+    reviewer: str
+    decided_at: str
+    evidence_hash: str
+    source_path: str
+    note: str | None = None
+
+
+@dataclass(frozen=True)
+class _OperatorConfirmationCheck:
+    record: OperatorConfirmationRecord | None
+    rejection_reason: str | None = None
+
+
 @dataclass(frozen=True)
 class V1SmokeArtifacts:
     service: IngestionService
     core_repository: CoreRepository
-    document_store: InMemoryDocumentStore
+    document_store: DocumentStore
     registration: object
     record: object
     sink: InMemoryTraceSink
@@ -140,7 +206,7 @@ class V1SmokeArtifacts:
     threshold_decision: object
     extraction_with_thresholds: ExtractedDocumentResult
     conflict_result: object
-    normalized: object
+    normalized: NormalizedPerformancePayload | None
     metrics: object
     queue_assignment: object
     score: object
@@ -148,6 +214,61 @@ class V1SmokeArtifacts:
     langsmith_fleet_records: list[dict[str, Any]]
     performance: dict[str, Any]
     queue_items: tuple[ValidationQueueItem, ...] = ()
+    document_dispositions: tuple[DocumentDisposition, ...] = ()
+    primary_extractions: tuple[ExtractedDocumentResult, ...] = ()
+    reconciliation: dict[str, Any] | None = None
+    operator_confirmation: OperatorConfirmationRecord | None = None
+    operator_confirmation_rejection: str | None = None
+    registry_connection: sqlite3.Connection | None = None
+    performance_workbook: Document | None = None
+    performance_workbook_monthly_metadata: dict[str, dict[str, Any]] | None = None
+    visual_artifacts: tuple[ClassifiedVisualArtifact, ...] = ()
+    visual_warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class DocumentPlan:
+    """One registered document with its processing role and why it has that role."""
+
+    document: Document
+    role: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class DocumentDisposition:
+    """What the run did with one registered document (see ``docs/runbooks/headless_ingest.md``)."""
+
+    document_id: str
+    file_name: str
+    role: str
+    status: str
+    reason: str
+    field_count: int | None = None
+    queue_item_id: str | None = None
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "document_id": self.document_id,
+            "file_name": self.file_name,
+            "role": self.role,
+            "status": self.status,
+            "reason": self.reason,
+            "field_count": self.field_count,
+            "queue_item_id": self.queue_item_id,
+        }
+
+
+ROLE_PRIMARY = "primary"
+ROLE_PERFORMANCE_WORKBOOK = "performance_workbook"
+ROLE_SECONDARY = "secondary"
+STATUS_ANALYSED = "analysed"
+STATUS_REVIEW_REQUIRED = "review_required"
+STATUS_UNAVAILABLE = "unavailable"
+STATUS_NOT_PROCESSED = "not_processed"
+UNSUPPORTED_SECONDARY_REASON = "unsupported_secondary"
+EXTRA_WORKBOOK_REASON = "extra_workbook"
+PRIMARY_FIELD_CONFLICT_REASON = "primary_field_conflict"
 
 
 def run_v1_smoke_pipeline(
@@ -179,6 +300,9 @@ def run_v1_smoke_pipeline(
     )
 
 
+INCOMPLETE_EXTRACTION_DISPOSITION = "incomplete-extraction"
+
+
 def _run_pipeline_core(
     *,
     fixture_root: Path,
@@ -188,8 +312,157 @@ def _run_pipeline_core(
     threshold_config: ThresholdConfig | None = None,
     content_root: Path | None = None,
     allow_remote_tracing: bool = False,
+    operator_confirmation_path: Path | None = None,
+    registry_db: Path | None = None,
+    document_store_root: Path | None = None,
 ) -> V1SmokeArtifacts:
     """Execute the deterministic intake-to-scoring pipeline once.
+
+    Without ``registry_db``/``document_store_root`` the run uses a throwaway
+    in-memory registry and document store. When both are supplied (durable
+    mode) the run opens the on-disk SQLite registry, applies the core and
+    provenance migrations, and stores document bytes under ``document_store_root``.
+    It writes extracted field and visual artifact records to the registry. The durable
+    connection is returned as ``registry_connection``; the caller closes it
+    once it has finished reading the registry. It is closed here if the run
+    fails.
+    """
+
+    if (registry_db is None) != (document_store_root is None):
+        raise ValueError("registry_db and document_store_root must be supplied together")
+    registry_connection: sqlite3.Connection | None = None
+    document_store: DocumentStore
+    field_provenance: FieldProvenanceRepository | None = None
+    if registry_db is None or document_store_root is None:
+        core_repository = CoreRepository(sqlite3.connect(":memory:"))
+        document_store = InMemoryDocumentStore()
+    else:
+        registry_connection = _open_durable_registry(registry_db)
+        core_repository = CoreRepository(registry_connection)
+        field_provenance = FieldProvenanceRepository(registry_connection)
+        try:
+            document_store = FilesystemDocumentStore(document_store_root)
+        except BaseException:
+            registry_connection.close()
+            raise
+    try:
+        artifacts = _run_pipeline_stages(
+            fixture_root=fixture_root,
+            intake_bundle_file=intake_bundle_file,
+            package_id=package_id,
+            expected_document_ids=expected_document_ids,
+            threshold_config=threshold_config,
+            content_root=content_root,
+            allow_remote_tracing=allow_remote_tracing,
+            operator_confirmation_path=operator_confirmation_path,
+            core_repository=core_repository,
+            document_store=document_store,
+            field_provenance=field_provenance,
+        )
+        if registry_connection is not None:
+            _persist_visual_artifacts(registry_connection, artifacts.visual_artifacts)
+    except BaseException:
+        if registry_connection is not None:
+            registry_connection.close()
+        raise
+    return replace(artifacts, registry_connection=registry_connection)
+
+
+def _persist_visual_artifacts(
+    connection: sqlite3.Connection, visuals: tuple[ClassifiedVisualArtifact, ...]
+) -> None:
+    repository = VisualArtifactRepository(connection)
+    repository.ensure_schema()
+    repository.ensure_feedback_schema()
+    extracted_at = datetime.now(UTC).isoformat()
+    records = []
+    for item in visuals:
+        artifact = item.artifact
+        source = artifact.source
+        records.append(
+            VisualArtifactRecord(
+                artifact_id=artifact.artifact_id,
+                document_id=source.source_doc_id,
+                source_type="pptx" if source.slide_number is not None else "pdf",
+                source_page=source.page_number,
+                source_slide=source.slide_number,
+                source_ref=source.source_ref,
+                storage_path=artifact.storage_path,
+                sha256=artifact.sha256,
+                mime_type=artifact.mime_type,
+                byte_size=artifact.byte_size,
+                extracted_at=extracted_at,
+            )
+        )
+    repository.insert_artifacts(records)
+
+
+def _open_durable_registry(registry_db: Path) -> sqlite3.Connection:
+    """Open an on-disk registry and apply the core and provenance migrations idempotently."""
+
+    registry_db.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(registry_db)
+    try:
+        apply_core_schema(connection)
+        apply_provenance_history_schema(connection)
+    except BaseException:
+        connection.close()
+        raise
+    return connection
+
+
+def _persist_extracted_fields(
+    *,
+    field_provenance: FieldProvenanceRepository,
+    core_repository: CoreRepository,
+    extraction: ExtractedDocumentResult,
+) -> None:
+    """Write one ``extracted_fields`` row per extracted field, keyed by registered document.
+
+    Rows are append-only: re-ingesting an identical document keeps the original
+    rows (and their correction history) instead of overwriting them.
+    """
+
+    extracted_at = datetime.now(UTC).isoformat()
+    existing_keys: dict[str, set[str]] = {}
+    for field in extraction.fields:
+        document_id = field.source_doc_id
+        if document_id not in existing_keys:
+            existing_keys[document_id] = {
+                row[0] for row in core_repository.list_provenance_rows(document_id)
+            }
+        if field.key in existing_keys[document_id]:
+            continue
+        field_provenance.insert_extracted_field(
+            ExtractedFieldRecord(
+                field_id=f"{document_id}:{field.key}",
+                document_id=document_id,
+                field_key=field.key,
+                value=field.value if isinstance(field.value, str) else json.dumps(field.value),
+                confidence=field.confidence,
+                source_page=field.source_page,
+                source_snippet=field.snippet,
+                extracted_at=extracted_at,
+            )
+        )
+        existing_keys[document_id].add(field.key)
+
+
+def _run_pipeline_stages(
+    *,
+    fixture_root: Path,
+    intake_bundle_file: str,
+    package_id: str,
+    expected_document_ids: tuple[str, ...] | None,
+    threshold_config: ThresholdConfig | None,
+    content_root: Path | None,
+    allow_remote_tracing: bool,
+    operator_confirmation_path: Path | None,
+    core_repository: CoreRepository,
+    document_store: DocumentStore,
+    field_provenance: FieldProvenanceRepository | None,
+) -> V1SmokeArtifacts:
+    """Run every pipeline stage against the supplied registry and document store.
 
     When ``expected_document_ids`` is provided (the smoke path), the registered
     package state is asserted exactly. When it is ``None`` (the headless
@@ -199,6 +472,8 @@ def _run_pipeline_core(
     """
 
     smoke_mode = expected_document_ids is not None
+    if operator_confirmation_path is not None and not operator_confirmation_path.is_file():
+        raise FileNotFoundError(f"operator confirmation not found: {operator_confirmation_path}")
     bundle_path = fixture_root / intake_bundle_file
     parsed_bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
     raw_files = parsed_bundle.get("files")
@@ -219,8 +494,6 @@ def _run_pipeline_core(
     trace_context = new_trace_context(tags=trace_tags)
 
     service = IngestionService()
-    core_repository = CoreRepository(sqlite3.connect(":memory:"))
-    document_store = InMemoryDocumentStore()
     with tracer.start_span(
         name="v1_acceptance.intake_register",
         context=trace_context,
@@ -254,28 +527,95 @@ def _run_pipeline_core(
         tags={"stage": "extract"},
     )
 
-    primary_document, secondary_document = _select_extraction_documents(
+    document_plans = _select_extraction_documents(
         repository=core_repository, document_ids=record.document_ids, file_entries=file_entries
     )
-    primary_file_name = primary_document.file_name
-    primary_content = _pipeline_document_bytes(
-        document_id=primary_document.document_id,
-        fund_id=record.fund_id,
-        file_name=primary_file_name,
-        smoke_mode=smoke_mode,
-        fixture_root=fixture_root,
-        document_store=document_store,
-    )
-    extraction_result = _run_extraction_smoke(
-        tracer=tracer,
-        trace_context=extraction_context,
-        source_doc_id=primary_document.document_id,
-        primary_file_name=primary_file_name,
-        content=primary_content,
-        correlation_id=correlation_id,
+    # Every supported primary is extracted in deterministic file-name order. The first one
+    # that extracts anchors thresholds and scoring; the others are reconciled against it
+    # (key numeric fields and MONTHLY_RETURN rows) rather than ranked by role.
+    primary_runs: list[tuple[DocumentPlan, bytes, ExtractedDocumentResult]] = []
+    primary_failures: list[tuple[DocumentPlan, ExtractionReviewRequiredError]] = []
+    pptx_slides_by_doc: dict[str, tuple[OrderedPptxSlide, ...]] = {}
+    visual_artifacts: list[ClassifiedVisualArtifact] = []
+    visual_warnings: list[str] = []
+    for plan in document_plans:
+        if plan.role != ROLE_PRIMARY:
+            continue
+        plan_content = _pipeline_document_bytes(
+            document_id=plan.document.document_id,
+            fund_id=record.fund_id,
+            file_name=plan.document.file_name,
+            smoke_mode=smoke_mode,
+            fixture_root=fixture_root,
+            document_store=document_store,
+        )
+        document_id = plan.document.document_id
+        extension = Path(plan.document.file_name).suffix.lower().lstrip(".")
+        pptx_slides: tuple[OrderedPptxSlide, ...] | None = None
+        if extension == "pptx":
+            try:
+                pptx_slides = read_pptx_ordered_slides(plan_content)
+            except Exception:
+                # Defer any preliminary read failure to document-level extraction recovery
+                # so sibling primaries in the bundle continue uninterrupted.
+                pptx_slides = None
+        if pptx_slides is not None:
+            pptx_slides_by_doc[document_id] = pptx_slides
+        try:
+            plan_result = _run_extraction_smoke(
+                tracer=tracer,
+                trace_context=extraction_context,
+                source_doc_id=document_id,
+                primary_file_name=plan.document.file_name,
+                content=plan_content,
+                correlation_id=correlation_id,
+                smoke_mode=smoke_mode,
+                ordered_slides=pptx_slides,
+            )
+        except ExtractionReviewRequiredError as failure:
+            primary_failures.append((plan, failure))
+        else:
+            primary_runs.append((plan, plan_content, plan_result))
+
+        # Visual extraction applies only to PDF/PPTX primaries and can still succeed
+        # when the same document needs manual review for field extraction.
+        if extension in PRIMARY_EXTENSIONS:
+            try:
+                visuals = extract_and_classify_visual_artifacts(
+                    source_doc_id=document_id,
+                    file_name=plan.document.file_name,
+                    content=plan_content,
+                    ordered_slides=pptx_slides,
+                )
+            except Exception as error:
+                visual_warnings.append(
+                    f"visual_artifacts:extraction_failed:{document_id}:{type(error).__name__}"
+                )
+                continue
+            visual_artifacts.extend(visuals)
+            for item in visuals:
+                if item.artifact.unsupported_reason is not None:
+                    visual_warnings.append(
+                        f"visual_artifacts:{item.artifact.unsupported_reason}:"
+                        f"{item.artifact.artifact_id}"
+                    )
+    if not primary_runs:
+        raise primary_failures[0][1]
+    primary_content = primary_runs[0][1]
+    extraction_result = primary_runs[0][2]
+    reconciliation = _primary_reconciliation(primary_runs)
+
+    # Smoke bundles name synthetic DOCX/EML secondaries that are not checked in, so only
+    # the workbook reaches the boundary there; production routes every non-primary.
+    boundary_plans = (
+        tuple(plan for plan in document_plans if plan.role == ROLE_PERFORMANCE_WORKBOOK)
+        if smoke_mode
+        else tuple(plan for plan in document_plans if plan.role != ROLE_PRIMARY)
     )
     secondary_extraction_result = None
-    if secondary_document is not None:
+    boundary_results: dict[str, Any] = {}
+    for plan in boundary_plans:
+        secondary_document = plan.document
         if smoke_mode:
             # Smoke bundles may name synthetic secondary files that are not checked in;
             # the boundary exercise only needs representative xlsx bytes.
@@ -292,13 +632,16 @@ def _run_pipeline_core(
                 fixture_root=fixture_root,
                 document_store=document_store,
             )
-        secondary_extraction_result = _run_secondary_extraction_boundary_smoke(
+        boundary_result = _run_secondary_extraction_boundary_smoke(
             tracer=tracer,
             trace_context=extraction_context,
             source_doc_id=secondary_document.document_id,
             content=secondary_content,
             correlation_id=correlation_id,
         )
+        boundary_results[secondary_document.document_id] = boundary_result
+        if plan.role == ROLE_PERFORMANCE_WORKBOOK:
+            secondary_extraction_result = boundary_result
     with tracer.start_span(
         name="v1_acceptance.threshold_handling",
         context=extraction_context,
@@ -327,6 +670,18 @@ def _run_pipeline_core(
             result=extraction_result,
             decision=threshold_decision,
         )
+    if field_provenance is not None:
+        _persist_extracted_fields(
+            field_provenance=field_provenance,
+            core_repository=core_repository,
+            extraction=extraction_with_thresholds,
+        )
+        for _, _, additional_result in primary_runs[1:]:
+            _persist_extracted_fields(
+                field_provenance=field_provenance,
+                core_repository=core_repository,
+                extraction=additional_result,
+            )
 
     extraction_start = _start_event(sink, "extraction_orchestrator.run")
     performance_context = child_trace_context(
@@ -339,7 +694,12 @@ def _run_pipeline_core(
         context=performance_context,
         metadata={"package_id": record.package_id},
     ):
-        xlsx_series, deck_series, benchmark_series = _resolve_performance_series(
+        (
+            xlsx_payload,
+            deck_series,
+            benchmark_series,
+            performance_workbook_monthly_metadata,
+        ) = _resolve_performance_series(
             smoke_mode=smoke_mode,
             file_entries=file_entries,
             record=record,
@@ -348,30 +708,88 @@ def _run_pipeline_core(
             document_store=document_store,
             core_repository=core_repository,
         )
+        xlsx_series = xlsx_payload.monthly if xlsx_payload is not None else None
         conflict_result = normalized = metrics = characterization = None
-        if xlsx_series is not None:
-            conflict_result = resolve_source_conflicts(
-                xlsx_series=xlsx_series,
-                other_series=deck_series,
+        series_evidence_hash: str | None = None
+        applied_operator_confirmation: OperatorConfirmationRecord | None = None
+        operator_confirmation_rejection: str | None = None
+        workbook_document = _performance_track_record_document(
+            repository=core_repository,
+            record=record,
+            file_entries=file_entries,
+        )
+        # One comparison per extracted primary; each is reported and escalated separately.
+        primary_comparisons: list[
+            tuple[Document, PerformanceSeries | None, dict[str, Any], Any]
+        ] = []
+        for plan, plan_content, plan_extraction in primary_runs:
+            plan_series, plan_comparison = _document_comparison_series(
+                workbook_series=xlsx_series,
+                supplied_series=deck_series,
+                primary_document=plan.document,
+                primary_content=plan_content,
+                workbook_document=workbook_document,
+                ordered_slides=pptx_slides_by_doc.get(plan.document.document_id),
+                primary_extraction=plan_extraction,
+                workbook_monthly_metadata=performance_workbook_monthly_metadata,
             )
+            plan_conflict = None
+            if xlsx_series is not None:
+                plan_conflict = resolve_source_conflicts(
+                    xlsx_series=xlsx_series,
+                    other_series=plan_series,
+                )
+                plan_comparison = _comparison_details(plan_comparison, plan_conflict)
+            primary_comparisons.append((plan.document, plan_series, plan_comparison, plan_conflict))
+        # ``comparison`` keeps its single-primary shape: the first comparable primary, else the
+        # anchor. Workbook precedence makes the resolved series identical for every primary.
+        _, comparison_series, comparison, conflict_result = next(
+            (entry for entry in primary_comparisons if entry[1] is not None),
+            primary_comparisons[0],
+        )
+        anchor_annual_comparison = primary_comparisons[0][2].get("annual_return_comparison")
+        if xlsx_payload is not None:
+            assert conflict_result is not None
             normalized = normalize_payload(
-                PerformancePayload(monthly=conflict_result.resolved_series)
+                replace(xlsx_payload, monthly=conflict_result.resolved_series)
             )
             metrics = compute_metrics(
-                PerformancePayload(monthly=normalized.monthly),
+                PerformancePayload(
+                    monthly=normalized.monthly,
+                    quarterly=normalized.quarterly,
+                    annual=normalized.annual,
+                ),
                 benchmark_monthly=benchmark_series,
             )
+            source_names = _document_source_names(
+                repository=core_repository,
+                document_ids=record.document_ids,
+            )
+            series_evidence_hash = _series_evidence_hash(
+                normalized.monthly,
+                source_names=source_names,
+            )
+            confirmation_check: _OperatorConfirmationCheck | None = None
+            if operator_confirmation_path is not None:
+                confirmation_check = _validate_operator_confirmation(
+                    operator_confirmation_path,
+                    package_id=record.package_id,
+                    evidence_hash=series_evidence_hash,
+                )
             characterization = characterize_series(
                 normalized.monthly,
                 metrics,
-                source_names=_document_source_names(
-                    repository=core_repository,
-                    document_ids=record.document_ids,
-                ),
+                source_names=source_names,
                 standard_library=load_standard_element_library(
                     DEFAULT_STANDARD_ELEMENT_LIBRARY_PATH
                 ),
             )
+            if characterization.requires_operator_confirmation and confirmation_check is not None:
+                if confirmation_check.record is not None:
+                    characterization = require_operator_confirmation(characterization)
+                    applied_operator_confirmation = confirmation_check.record
+                else:
+                    operator_confirmation_rejection = confirmation_check.rejection_reason
         performance = {
             "status": "available" if xlsx_series is not None else "unavailable",
             "source": "smoke_fixture" if smoke_mode else "submitted_workbook",
@@ -384,7 +802,10 @@ def _run_pipeline_core(
                 else None
             ),
             "metrics": metrics.to_canonical_dict() if metrics is not None else None,
-            "comparison_available": deck_series is not None,
+            "comparison_available": comparison_series is not None,
+            "comparison": comparison,
+            "comparisons": [entry[2] for entry in primary_comparisons],
+            "annual_return_comparison": anchor_annual_comparison,
             "benchmark_available": benchmark_series is not None,
         }
 
@@ -408,16 +829,14 @@ def _run_pipeline_core(
                 created_at=datetime(2026, 3, 4, 10, 0, tzinfo=UTC),
             )
         else:
-            reasons = []
-            if threshold_decision.escalate:
-                reasons.append(threshold_decision.escalation_reason or "extraction_escalation")
-            queue_items = tuple(
-                create_queue_item(
-                    item_id=queue_replay_key(record.package_id, reason),
-                    package_id=record.package_id,
-                    escalation_reason=reason,
-                )
-                for reason in sorted(set(reasons))
+            queue_items = _production_queue_items(
+                package_id=record.package_id,
+                threshold_decision=threshold_decision,
+                primary_comparisons=primary_comparisons,
+                primary_failures=primary_failures,
+                boundary_plans=boundary_plans,
+                boundary_results=boundary_results,
+                reconciliation=reconciliation,
             )
             queue_assignment = queue_items[0] if queue_items else None
 
@@ -444,6 +863,9 @@ def _run_pipeline_core(
             "evidence_backed_score_components_unavailable"
         )
         if not smoke_mode:
+            annual_return_conflict = isinstance(anchor_annual_comparison, dict) and bool(
+                anchor_annual_comparison.get("escalate")
+            )
             derived = _evidence_backed_score_components(
                 extraction=extraction_with_thresholds,
                 metrics=metrics,
@@ -452,7 +874,39 @@ def _run_pipeline_core(
                     record=record,
                     file_entries=file_entries,
                 ),
+                annual_return_conflict=annual_return_conflict,
             )
+            if derived is None and annual_return_conflict:
+                formatted_explainability = _unavailable_explainability(
+                    _ANNUAL_RETURN_CONFLICT_REASON
+                )
+            if (
+                derived is None
+                and not threshold_decision.escalate
+                and (
+                    blocking_field_keys := _evidence_backed_scoring_blocking_field_keys(
+                        extraction=extraction_with_thresholds,
+                        metrics=metrics,
+                    )
+                )
+            ):
+                queue_items = tuple(
+                    sorted(
+                        (
+                            *queue_items,
+                            create_queue_item(
+                                item_id=queue_replay_key(
+                                    record.package_id, _EVIDENCE_BACKED_SCORING_BLOCKED_REASON
+                                ),
+                                package_id=record.package_id,
+                                escalation_reason=_EVIDENCE_BACKED_SCORING_BLOCKED_REASON,
+                                details={"blocking_field_keys": list(blocking_field_keys)},
+                            ),
+                        ),
+                        key=lambda item: (item.escalation_reason, item.document_id or ""),
+                    )
+                )
+                queue_assignment = queue_items[0] if queue_items else None
             if derived is not None and characterization is not None:
                 try:
                     production_submission = gate_scoring_submission(
@@ -466,8 +920,31 @@ def _run_pipeline_core(
                 except PermissionError:
                     production_submission = None
                     formatted_explainability = _unavailable_explainability(
-                        "operator_confirmation_required"
+                        _OPERATOR_CONFIRMATION_REASON
                     )
+                    assert series_evidence_hash is not None
+                    # Package-scoped item added alongside the document-scoped ones.
+                    queue_items = tuple(
+                        sorted(
+                            (
+                                *queue_items,
+                                create_queue_item(
+                                    item_id=queue_replay_key(
+                                        record.package_id, _OPERATOR_CONFIRMATION_REASON
+                                    ),
+                                    package_id=record.package_id,
+                                    escalation_reason=_OPERATOR_CONFIRMATION_REASON,
+                                    details=_operator_confirmation_queue_details(
+                                        characterization=characterization,
+                                        evidence_hash=series_evidence_hash,
+                                        workbook_document=workbook_document,
+                                    ),
+                                ),
+                            ),
+                            key=lambda item: (item.escalation_reason, item.document_id or ""),
+                        )
+                    )
+                    queue_assignment = queue_items[0] if queue_items else None
                 if production_submission is not None:
                     score = compute_score(
                         production_submission,
@@ -574,7 +1051,150 @@ def _run_pipeline_core(
         langsmith_fleet_records=langsmith_fleet_records,
         performance=performance,
         queue_items=queue_items,
+        document_dispositions=_document_dispositions(
+            document_plans=document_plans,
+            primary_runs=primary_runs,
+            primary_failures=primary_failures,
+            boundary_results=boundary_results,
+            performance_available=performance["monthly"] is not None,
+            queue_items=queue_items,
+        ),
+        primary_extractions=tuple(result for _, _, result in primary_runs),
+        reconciliation=reconciliation,
+        operator_confirmation=applied_operator_confirmation if score is not None else None,
+        operator_confirmation_rejection=operator_confirmation_rejection,
+        performance_workbook=workbook_document,
+        performance_workbook_monthly_metadata=performance_workbook_monthly_metadata,
+        visual_artifacts=tuple(visual_artifacts),
+        visual_warnings=tuple(visual_warnings),
     )
+
+
+def _series_evidence_hash(
+    series: PerformanceSeries,
+    *,
+    source_names: Sequence[str],
+) -> str:
+    """Compute a deterministic SHA-256 hash over the normalized series and source names."""
+    payload = {
+        "frequency": series.frequency,
+        "points": [
+            {
+                "as_of": point.as_of.isoformat(),
+                "value": 0.0 if point.value == 0 else point.value,
+            }
+            for point in series.points
+        ],
+        "source_names": sorted(source_names),
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _operator_confirmation_queue_details(
+    *,
+    characterization: SeriesCharacterization,
+    evidence_hash: str,
+    workbook_document: Document | None,
+) -> dict[str, Any]:
+    return {
+        "tag": characterization.tag,
+        "rationale": characterization.rationale,
+        "confidence": characterization.confidence,
+        "evidence": list(characterization.evidence),
+        "evidence_hash": evidence_hash,
+        "workbook_source": _document_source_ref(workbook_document),
+    }
+
+
+def _validate_operator_confirmation(
+    path: Path,
+    *,
+    package_id: str,
+    evidence_hash: str,
+) -> _OperatorConfirmationCheck:
+    """Validate an operator confirmation file against the current package and series hash.
+
+    Returns a populated record only on an exact match. Malformed, mismatched, or
+    stale confirmations are rejected so the scoring gate remains closed.
+    """
+    raw_text = path.read_text(encoding="utf-8")
+    try:
+        payload = json.loads(raw_text)
+    except json.JSONDecodeError:
+        return _OperatorConfirmationCheck(record=None, rejection_reason="invalid_json")
+    if not isinstance(payload, dict):
+        return _OperatorConfirmationCheck(record=None, rejection_reason="invalid_payload")
+
+    required_fields = {
+        "schema_version",
+        "package_id",
+        "decision",
+        "reviewer",
+        "decided_at",
+        "evidence_hash",
+    }
+    allowed_fields = required_fields | {"note"}
+    if set(payload) - allowed_fields:
+        return _OperatorConfirmationCheck(record=None, rejection_reason="unexpected_fields")
+
+    schema_version = payload.get("schema_version")
+    if schema_version != OPERATOR_CONFIRMATION_SCHEMA:
+        return _OperatorConfirmationCheck(
+            record=None, rejection_reason="unsupported_schema_version"
+        )
+
+    reviewer = payload.get("reviewer")
+    if not isinstance(reviewer, str) or not reviewer.strip():
+        return _OperatorConfirmationCheck(record=None, rejection_reason="missing_reviewer")
+
+    decision = payload.get("decision")
+    if decision != "confirm":
+        return _OperatorConfirmationCheck(record=None, rejection_reason="invalid_decision")
+
+    decided_at = payload.get("decided_at")
+    if not isinstance(decided_at, str) or not _is_timezone_aware_iso_timestamp(decided_at):
+        return _OperatorConfirmationCheck(record=None, rejection_reason="invalid_decided_at")
+
+    confirmed_package_id = payload.get("package_id")
+    if not isinstance(confirmed_package_id, str) or confirmed_package_id != package_id:
+        return _OperatorConfirmationCheck(record=None, rejection_reason="package_id_mismatch")
+
+    confirmed_hash = payload.get("evidence_hash")
+    if (
+        not isinstance(confirmed_hash, str)
+        or _EVIDENCE_HASH_RE.fullmatch(confirmed_hash) is None
+        or not hmac.compare_digest(confirmed_hash, evidence_hash)
+    ):
+        return _OperatorConfirmationCheck(record=None, rejection_reason="evidence_hash_mismatch")
+
+    note = payload.get("note")
+    if note is not None and not isinstance(note, str):
+        return _OperatorConfirmationCheck(record=None, rejection_reason="invalid_note")
+
+    return _OperatorConfirmationCheck(
+        record=OperatorConfirmationRecord(
+            schema_version=schema_version,
+            package_id=confirmed_package_id,
+            decision=decision,
+            reviewer=reviewer.strip(),
+            decided_at=decided_at,
+            evidence_hash=confirmed_hash,
+            source_path=str(path),
+            note=note,
+        ),
+        rejection_reason=None,
+    )
+
+
+def _is_timezone_aware_iso_timestamp(value: str) -> bool:
+    if not value.strip():
+        return False
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return parsed.tzinfo is not None and parsed.utcoffset() is not None
 
 
 def _entrypoint_tracer(*, sink: InMemoryTraceSink, allow_remote_tracing: bool = False) -> Tracer:
@@ -609,8 +1229,13 @@ def _langsmith_context_tags() -> dict[str, str]:
 
 def _select_extraction_documents(
     *, repository: CoreRepository, document_ids: tuple[str, ...], file_entries: list[dict[str, Any]]
-) -> tuple[Document, Document | None]:
-    """Select registered document metadata, independently of submission order."""
+) -> tuple[DocumentPlan, ...]:
+    """Plan every registered document, independently of submission order.
+
+    Documents are ordered by file name (then ID). Supported PDF/PPTX files are primaries.
+    The declared ``performance_track_record`` workbook (else the first XLSX) is the
+    performance workbook. Every other document is a secondary for the review boundary.
+    """
     documents = []
     for document_id in document_ids:
         document = repository.get_document(document_id)
@@ -618,12 +1243,7 @@ def _select_extraction_documents(
             raise ValueError(f"submitted document {document_id!r} is not registered")
         documents.append(document)
     documents.sort(key=lambda document: (document.file_name.casefold(), document.document_id))
-    primaries = [
-        document
-        for document in documents
-        if Path(document.file_name).suffix.lower().lstrip(".") in PRIMARY_EXTENSIONS
-    ]
-    if not primaries:
+    if not any(_is_primary_document(document) for document in documents):
         raise ValueError("intake bundle has no registered primary PDF or PPTX")
     workbooks = [
         document for document in documents if Path(document.file_name).suffix.lower() == ".xlsx"
@@ -633,7 +1253,202 @@ def _select_extraction_documents(
         (document for document in workbooks if document.file_name == workbook_name),
         workbooks[0] if workbooks else None,
     )
-    return primaries[0], preferred
+    plans = []
+    for document in documents:
+        if _is_primary_document(document):
+            plans.append(DocumentPlan(document, ROLE_PRIMARY, "supported_primary_format"))
+        elif document is preferred:
+            reason = (
+                "performance_track_record"
+                if document.file_name == workbook_name
+                else "first_workbook_without_track_record_role"
+            )
+            plans.append(DocumentPlan(document, ROLE_PERFORMANCE_WORKBOOK, reason))
+        elif document in workbooks:
+            plans.append(DocumentPlan(document, ROLE_SECONDARY, EXTRA_WORKBOOK_REASON))
+        else:
+            plans.append(DocumentPlan(document, ROLE_SECONDARY, UNSUPPORTED_SECONDARY_REASON))
+    return tuple(plans)
+
+
+def _is_primary_document(document: Document) -> bool:
+    return Path(document.file_name).suffix.lower().lstrip(".") in PRIMARY_EXTENSIONS
+
+
+def _primary_reconciliation(
+    primary_runs: list[tuple[DocumentPlan, bytes, ExtractedDocumentResult]],
+) -> dict[str, Any]:
+    """Cross-check key numeric fields across extracted primaries without ranking them."""
+    document_ids = [plan.document.document_id for plan, _, _ in primary_runs]
+    if len(primary_runs) < 2:
+        return {
+            "status": "not_applicable",
+            "document_ids": document_ids,
+            "escalate": False,
+            "reasons": [],
+            "fields": [],
+        }
+    report: CrossCheckReport = cross_check_extraction_results(
+        [result for _, _, result in primary_runs]
+    )
+    return {
+        "status": "conflict" if report.escalate else "consistent",
+        "document_ids": document_ids,
+        "escalate": report.escalate,
+        "reasons": list(report.escalation_reasons),
+        "fields": [
+            {
+                "key": decision.key,
+                "escalate": decision.escalate,
+                "reason": decision.reason,
+                "observations": [
+                    {"value": observation.value, "source": observation.source}
+                    for observation in decision.observations
+                ],
+            }
+            for decision in report.fields
+        ],
+    }
+
+
+def _production_queue_items(
+    *,
+    package_id: str,
+    threshold_decision: Any,
+    primary_comparisons: list[tuple[Document, PerformanceSeries | None, dict[str, Any], Any]],
+    primary_failures: list[tuple[DocumentPlan, ExtractionReviewRequiredError]],
+    boundary_plans: tuple[DocumentPlan, ...],
+    boundary_results: dict[str, Any],
+    reconciliation: dict[str, Any],
+) -> tuple[ValidationQueueItem, ...]:
+    """Build one queue item per package-scoped reason and per document needing review."""
+    specs: list[tuple[str, str | None, dict[str, Any] | None]] = []
+    if threshold_decision.escalate:
+        specs.append((threshold_decision.escalation_reason or "extraction_escalation", None, None))
+    if reconciliation["escalate"]:
+        specs.append((PRIMARY_FIELD_CONFLICT_REASON, None, reconciliation))
+    for document, _, comparison, conflict in primary_comparisons:
+        if conflict is not None and conflict.escalate:
+            specs.append((_PERFORMANCE_CONFLICT_REASON, document.document_id, comparison))
+        annual_comparison = comparison.get("annual_return_comparison")
+        if isinstance(annual_comparison, dict) and annual_comparison.get("escalate"):
+            specs.append((_ANNUAL_RETURN_CONFLICT_REASON, document.document_id, annual_comparison))
+    for plan, failure in primary_failures:
+        specs.append(
+            (
+                INCOMPLETE_EXTRACTION_DISPOSITION,
+                plan.document.document_id,
+                {
+                    "file_name": plan.document.file_name,
+                    "role": plan.role,
+                    "escalation_route": failure.escalation_route,
+                    "escalation_reason": failure.escalation_reason,
+                    "errors": list(failure.errors),
+                },
+            )
+        )
+    for plan in boundary_plans:
+        if plan.role != ROLE_SECONDARY:
+            continue
+        boundary = boundary_results[plan.document.document_id]
+        specs.append(
+            (
+                plan.reason,
+                plan.document.document_id,
+                {
+                    "file_name": plan.document.file_name,
+                    "role": plan.role,
+                    "escalation_route": boundary.escalation_route,
+                    "boundary_reason": boundary.escalation_reason,
+                },
+            )
+        )
+    specs.sort(key=lambda spec: (spec[0], spec[1] or ""))
+    return tuple(
+        create_queue_item(
+            item_id=queue_replay_key(package_id, reason, document_id),
+            package_id=package_id,
+            escalation_reason=reason,
+            details=details,
+            document_id=document_id,
+        )
+        for reason, document_id, details in specs
+    )
+
+
+def _document_dispositions(
+    *,
+    document_plans: tuple[DocumentPlan, ...],
+    primary_runs: list[tuple[DocumentPlan, bytes, ExtractedDocumentResult]],
+    primary_failures: list[tuple[DocumentPlan, ExtractionReviewRequiredError]],
+    boundary_results: dict[str, Any],
+    performance_available: bool,
+    queue_items: tuple[ValidationQueueItem, ...],
+) -> tuple[DocumentDisposition, ...]:
+    """Give every registered document exactly one explicit disposition."""
+    extracted = {plan.document.document_id: result for plan, _, result in primary_runs}
+    failed = {plan.document.document_id for plan, _ in primary_failures}
+    queue_ids: dict[str, str] = {}
+    for item in queue_items:
+        if item.document_id is not None:
+            queue_ids.setdefault(item.document_id, item.item_id)
+    dispositions = []
+    for plan in document_plans:
+        document_id = plan.document.document_id
+        field_count = None
+        if plan.role == ROLE_PRIMARY and document_id in extracted:
+            status, reason = STATUS_ANALYSED, "primary_extracted"
+            field_count = len(extracted[document_id].fields)
+        elif plan.role == ROLE_PRIMARY and document_id in failed:
+            status, reason = STATUS_REVIEW_REQUIRED, INCOMPLETE_EXTRACTION_DISPOSITION
+        elif plan.role == ROLE_PERFORMANCE_WORKBOOK and performance_available:
+            status, reason = STATUS_ANALYSED, plan.reason
+        elif plan.role == ROLE_PERFORMANCE_WORKBOOK:
+            status, reason = STATUS_UNAVAILABLE, "performance_unavailable"
+        elif document_id in boundary_results:
+            status, reason = STATUS_REVIEW_REQUIRED, plan.reason
+        else:
+            status, reason = STATUS_NOT_PROCESSED, "synthetic_fixture_secondary"
+        dispositions.append(
+            DocumentDisposition(
+                document_id=document_id,
+                file_name=plan.document.file_name,
+                role=plan.role,
+                status=status,
+                reason=reason,
+                field_count=field_count,
+                queue_item_id=queue_ids.get(document_id),
+            )
+        )
+    return tuple(dispositions)
+
+
+class ExtractionReviewRequiredError(ValueError):
+    """Production primary extraction did not resolve; route the document to review.
+
+    Carries the orchestrator's escalation disposition so the failure stays
+    attributable to the provider that failed instead of collapsing into an
+    id-only stand-in result.
+    """
+
+    def __init__(
+        self,
+        *,
+        file_name: str,
+        escalation_route: str | None,
+        escalation_reason: str | None,
+        errors: tuple[str, ...],
+    ) -> None:
+        self.file_name = file_name
+        self.disposition = INCOMPLETE_EXTRACTION_DISPOSITION
+        self.escalation_route = escalation_route
+        self.escalation_reason = escalation_reason
+        self.errors = errors
+        detail = "; ".join(errors) or escalation_reason or "extraction-unresolved"
+        super().__init__(
+            f"{INCOMPLETE_EXTRACTION_DISPOSITION}: primary document extraction for "
+            f"{file_name!r} routed to {escalation_route or 'review'}: {detail}"
+        )
 
 
 def _run_extraction_smoke(
@@ -644,32 +1459,52 @@ def _run_extraction_smoke(
     primary_file_name: str,
     content: bytes,
     correlation_id: str,
+    smoke_mode: bool = True,
+    ordered_slides: Sequence[OrderedPptxSlide] | None = None,
 ) -> ExtractedDocumentResult:
-    # This historical smoke corpus contains a deliberately minimal pseudo-PDF
-    # understood by pdf-primary, not a conforming PDF for the shared extractor.
-    # Keep its golden baseline explicit; the default service selects Doc-Lineage.
-    service = (
-        build_legacy_pdf_fixture_service()
-        if primary_file_name.lower().endswith(".pdf")
-        else build_pyodide_light_service(primary_file_name)
+    if smoke_mode:
+        # This historical smoke corpus contains a deliberately minimal pseudo-PDF
+        # understood by pdf-primary, not a conforming PDF for the shared extractor.
+        # Keep its golden baseline explicit; production PDFs require Doc-Lineage.
+        service = (
+            build_legacy_pdf_fixture_service()
+            if primary_file_name.lower().endswith(".pdf")
+            else build_pyodide_light_service(primary_file_name)
+        )
+    else:
+        # Missing extra -> MissingExtractionDependencyError; a transitive
+        # ModuleNotFoundError (broken install) propagates unchanged.
+        service = build_pyodide_light_service(primary_file_name, require_doc_lineage=True)
+    fallback_name, fallback_extractor = (
+        ("fixture-fallback", _fixture_id_only_extractor)
+        if smoke_mode
+        else (INCOMPLETE_EXTRACTION_DISPOSITION, _incomplete_extraction_extractor)
     )
     orchestrator = ExtractionOrchestrator(
         primary_name=service.backend_name,
-        fallback_name="fixture-fallback",
-        fallback_extractor=lambda payload: {"document_id": payload["document_id"]},
+        fallback_name=fallback_name,
+        fallback_extractor=fallback_extractor,
         primary_extractor=extraction_service_extractor(service),
         tracer=tracer,
     )
-    result = orchestrator.run(
-        {
-            "id": f"{source_doc_id}:extract",
-            "document_id": source_doc_id,
-            "content": content,
-            "correlation_id": correlation_id,
-        },
-        trace_context=trace_context,
-    )
-    if not result.resolved or result.provider_used != service.backend_name or result.data is None:
+    payload: dict[str, Any] = {
+        "id": f"{source_doc_id}:extract",
+        "document_id": source_doc_id,
+        "content": content,
+        "correlation_id": correlation_id,
+    }
+    if ordered_slides is not None:
+        payload["ordered_slides"] = ordered_slides
+    result = orchestrator.run(payload, trace_context=trace_context)
+    if not result.resolved:
+        payload = result.escalation_payload or {}
+        raise ExtractionReviewRequiredError(
+            file_name=primary_file_name,
+            escalation_route=result.escalation_route,
+            escalation_reason=result.escalation_reason,
+            errors=tuple(str(error) for error in payload.get("errors", ())),
+        )
+    if result.provider_used != service.backend_name or result.data is None:
         raise ValueError(f"primary document extraction unavailable for {primary_file_name!r}")
     extracted = result.data.get("result")
     if not isinstance(extracted, ExtractedDocumentResult):
@@ -677,6 +1512,18 @@ def _run_extraction_smoke(
             f"primary document extraction returned no result for {primary_file_name!r}"
         )
     return extracted
+
+
+def _fixture_id_only_extractor(payload: dict[str, Any]) -> dict[str, object]:
+    # Smoke-only stand-in; _run_extraction_smoke rejects it via the provider_used check.
+    return {"document_id": payload["document_id"]}
+
+
+def _incomplete_extraction_extractor(payload: dict[str, Any]) -> dict[str, object]:
+    raise ValueError(
+        f"no production fallback extractor for {payload['document_id']!r}; "
+        "route to extraction review"
+    )
 
 
 def _run_secondary_extraction_boundary_smoke(
@@ -736,7 +1583,7 @@ def _pipeline_document_bytes(
     file_name: str,
     smoke_mode: bool,
     fixture_root: Path,
-    document_store: InMemoryDocumentStore,
+    document_store: DocumentStore,
 ) -> bytes:
     if smoke_mode:
         return _fixture_bytes(fixture_root=fixture_root, file_name=file_name)
@@ -787,6 +1634,10 @@ def _require_valid_performance_track_record_bytes(content: bytes, *, file_name: 
         raise ValueError(f"performance track record {file_name} must be xlsx bytes, got {kind}")
 
 
+def _is_duplicate_period_normalization_error(exc: ValueError) -> bool:
+    return "normalizes to duplicate period " in str(exc)
+
+
 def _resolve_performance_series(
     *,
     smoke_mode: bool,
@@ -794,11 +1645,17 @@ def _resolve_performance_series(
     record: IngestRecord | None = None,
     fund_id: str | None = None,
     content_root: Path | None = None,
-    document_store: InMemoryDocumentStore | None = None,
+    document_store: DocumentStore | None = None,
     core_repository: CoreRepository | None = None,
-) -> tuple[PerformanceSeries | None, PerformanceSeries | None, PerformanceSeries | None]:
+) -> tuple[
+    PerformancePayload | None,
+    PerformanceSeries | None,
+    PerformanceSeries | None,
+    dict[str, dict[str, Any]] | None,
+]:
     if smoke_mode:
-        return _fixture_performance_series()
+        fixture_payload, deck, benchmark = _fixture_performance_series()
+        return fixture_payload, deck, benchmark, None
     if _bundle_has_performance_track_record(file_entries):
         track_record_name = _performance_track_record_file_name(file_entries)
         if track_record_name is None:
@@ -836,11 +1693,486 @@ def _resolve_performance_series(
             track_record_bytes,
             file_name=track_record_name,
         )
-        return _workbook_performance_series(track_record_bytes), None, None
-    return None, None, None
+        workbook_read = _workbook_performance_series(track_record_bytes)
+        if workbook_read is None:
+            return None, None, None, None
+        payload, monthly_metadata = workbook_read
+        try:
+            normalized_metadata = normalize_monthly_workbook_metadata(monthly_metadata)
+            normalize_payload(payload)
+        except ValueError as exc:
+            if not _is_duplicate_period_normalization_error(exc):
+                raise
+            return None, None, None, None
+        return payload, None, None, normalized_metadata
+    return None, None, None, None
 
 
-def _workbook_performance_series(content: bytes) -> PerformanceSeries | None:
+_PERFORMANCE_CONFLICT_REASON = "performance_conflict"
+_ANNUAL_RETURN_CONFLICT_REASON = "annual_return_mismatch"
+_ANNUAL_WINDOW_MONTHS = 12
+
+_NET_RETURN_GROSS_QUALIFIER_RE = re.compile(
+    r"net\s+return\s+1y[ \t]*(?:"
+    r"\([ \t]*[^)\r\n]*\bgross\b[^)\r\n]*\)[ \t]*[:\-]?[ \t]*[+-]?(?:\d+(?:\.\d+)?|\.\d+)[ \t]*%"
+    r"|[:\-]?[ \t]*[+-]?(?:\d+(?:\.\d+)?|\.\d+)[ \t]*%[ \t]*"
+    r"(?:\([ \t]*[^)\r\n]*(?:\bgross\b|\bbefore\s+fees\b)[^)\r\n]*\)"
+    r"|[,;\-\u2013\u2014]?[ \t]*(?:gross[ \t]+of[ \t]+fees|before[ \t]+fees"
+    r"|gross[ \t]*/[ \t]*net|gross[ \t]+vs\.?[ \t]+net"
+    r"|gross(?![ \t]+(?:annual[ \t]+)?return\b))\b)"
+    r")",
+    re.IGNORECASE,
+)
+_PAGE_GROSS_RETURN_STATEMENT_RE = re.compile(
+    r"\breturns?\s+(?:are\s+)?(?:shown|reported|stated|presented)\s+gross(?:\s+of\s+fees)?\b"
+    r"|\bnet\s*/\s*gross\s+return\s+1y\b",
+    re.IGNORECASE,
+)
+_PDF_ANNUAL_RETURN_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
+    (
+        "net",
+        "performance.net_return_1y",
+        re.compile(
+            r"(?:annual\s+net\s+return|net\s+annual\s+return"
+            r"|(?:1y|1[\-\s]?year|annual)\s+return\s*\(\s*net(?:\s+of\s+fees)?\s*\))"
+            r"\s*[:\-]?\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+)%)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "gross",
+        "performance.gross_return_1y",
+        re.compile(
+            r"(?:gross\s+(?:annual\s+)?return(?:\s+1y|\s*\(\s*1y\s*\)|\s+1[\-\s]?year)?"
+            r"|(?:1y|1[\-\s]?year|annual)\s+gross\s+return"
+            r"|(?:1y|1[\-\s]?year|annual)\s+return\s*\(\s*gross(?:\s+of\s+fees)?\s*\))"
+            r"\s*[:\-]?\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+)%)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "unspecified",
+        "performance.annual_return",
+        re.compile(
+            r"(?:annual\s+return|1y\s+return|1[\-\s]?year\s+return|return\s+1y)"
+            r"\s*[:\-]?\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+)%)",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+
+@dataclass(frozen=True)
+class _PdfAnnualReturnObservation:
+    raw_value: str
+    value: float | None
+    basis: str
+    field_key: str
+    source_page: int | None
+    snippet: str | None
+
+
+def _extract_pdf_text_pages(content: bytes) -> list[str]:
+    """Return 1-indexed page texts from PDF bytes, falling back cleanly if unreadable."""
+    try:
+        from pypdf import PdfReader
+
+        reader = PdfReader(io.BytesIO(content))
+        pages = [page.extract_text() or "" for page in reader.pages]
+        if any(text.strip() for text in pages):
+            return pages
+    except Exception:
+        pass
+    decoded = content.decode("utf-8", errors="ignore")
+    return [decoded] if decoded.strip() else []
+
+
+def _extract_pdf_annual_return(
+    *,
+    primary_content: bytes,
+    primary_extraction: ExtractedDocumentResult | None,
+) -> _PdfAnnualReturnObservation | None:
+    """Read the deck-stated 1Y or annual return and basis from a PDF primary."""
+    page_texts = _extract_pdf_text_pages(primary_content)
+    extracted_field = (
+        next(
+            (
+                field
+                for field in primary_extraction.fields
+                if field.key == "performance.net_return_1y" and field.value.strip()
+            ),
+            None,
+        )
+        if primary_extraction is not None
+        else None
+    )
+    if extracted_field is not None:
+        raw_value = extracted_field.value.strip()
+        basis = "net"
+        snippet = extracted_field.snippet
+        candidate_pages: list[str] = []
+        if extracted_field.source_page is not None and 1 <= extracted_field.source_page <= len(
+            page_texts
+        ):
+            candidate_pages.append(page_texts[extracted_field.source_page - 1])
+        candidate_pages.extend(page_texts)
+        for text in candidate_pages:
+            gross_qualifier = _NET_RETURN_GROSS_QUALIFIER_RE.search(text)
+            if gross_qualifier is not None:
+                basis = "gross_net_ambiguous"
+                snippet = " ".join(gross_qualifier.group(0).split())
+                break
+            page_gross = _PAGE_GROSS_RETURN_STATEMENT_RE.search(text)
+            if page_gross is not None:
+                basis = "gross_net_ambiguous"
+                snippet = " ".join(page_gross.group(0).split())
+                break
+        return _PdfAnnualReturnObservation(
+            raw_value=raw_value,
+            value=_parse_percent(raw_value),
+            basis=basis,
+            field_key=extracted_field.key,
+            source_page=extracted_field.source_page,
+            snippet=snippet,
+        )
+
+    for basis, field_key, pattern in _PDF_ANNUAL_RETURN_PATTERNS:
+        for page_index, text in enumerate(page_texts, start=1):
+            match = pattern.search(text)
+            if match is None:
+                continue
+            raw_value = match.group(1).strip()
+            return _PdfAnnualReturnObservation(
+                raw_value=raw_value,
+                value=_parse_percent(raw_value),
+                basis=basis,
+                field_key=field_key,
+                source_page=page_index,
+                snippet=" ".join(match.group(0).split()),
+            )
+    return None
+
+
+def _workbook_window_basis(
+    window: Sequence[PerformancePoint],
+    workbook_monthly_metadata: dict[str, dict[str, Any]] | None,
+) -> str | None:
+    if not workbook_monthly_metadata:
+        return None
+    bases: set[str] = set()
+    for point in window:
+        meta = workbook_monthly_metadata.get(point.as_of.isoformat())
+        if not meta:
+            continue
+        basis = meta.get("return_basis")
+        if isinstance(basis, str) and basis.strip():
+            bases.add(basis.strip().lower())
+    if not bases:
+        return None
+    if len(bases) == 1:
+        return next(iter(bases))
+    return "mixed"
+
+
+def _compare_pdf_annual_return(
+    *,
+    workbook_series: PerformanceSeries | None,
+    workbook_monthly_metadata: dict[str, dict[str, Any]] | None,
+    primary_document: Document,
+    primary_content: bytes,
+    primary_extraction: ExtractedDocumentResult | None,
+    workbook_document: Document | None,
+    threshold_percent: float = DEFAULT_ESCALATION_THRESHOLD_PERCENT,
+) -> dict[str, Any]:
+    """Compare a PDF deck's stated 1Y/annual return against workbook-compounded 1Y return."""
+    details: dict[str, Any] = {
+        "status": "unavailable",
+        "reason": None,
+        "threshold_percent": threshold_percent,
+        "workbook_source": _document_source_ref(workbook_document),
+        "document_source": _document_source_ref(primary_document),
+        "workbook_compounded_return": None,
+        "workbook_window": None,
+        "workbook_basis": None,
+        "deck_return": None,
+        "deck_return_raw": None,
+        "deck_basis": None,
+        "deck_evidence": None,
+        "absolute_difference": None,
+        "percent_difference": None,
+        "escalate": False,
+    }
+    if workbook_series is None:
+        details["reason"] = "workbook_unavailable"
+        return details
+
+    normalized_workbook = normalize_series(workbook_series)
+    if len(normalized_workbook.points) < _ANNUAL_WINDOW_MONTHS:
+        details["reason"] = "insufficient_workbook_history"
+        return details
+
+    deck_observation = _extract_pdf_annual_return(
+        primary_content=primary_content,
+        primary_extraction=primary_extraction,
+    )
+    if deck_observation is None:
+        details["reason"] = "no_deck_annual_return"
+        return details
+
+    details["deck_return_raw"] = deck_observation.raw_value
+    details["deck_return"] = deck_observation.value
+    details["deck_basis"] = deck_observation.basis
+    details["deck_evidence"] = {
+        "field_key": deck_observation.field_key,
+        "source_doc_id": primary_document.document_id,
+        "source_page": deck_observation.source_page,
+        "snippet": deck_observation.snippet,
+    }
+
+    window = normalized_workbook.points[-_ANNUAL_WINDOW_MONTHS:]
+    workbook_basis = _workbook_window_basis(window, workbook_monthly_metadata)
+    details["workbook_basis"] = workbook_basis
+    details["workbook_window"] = {
+        "start": window[0].as_of.isoformat(),
+        "end": window[-1].as_of.isoformat(),
+        "months": len(window),
+    }
+
+    if detect_missing_months(PerformanceSeries("monthly", window)):
+        details.update(
+            status="non_comparable",
+            reason="non_contiguous_workbook_window",
+            escalate=True,
+        )
+        return details
+
+    workbook_compounded = math.prod(1.0 + point.value for point in window) - 1.0
+    details["workbook_compounded_return"] = round(workbook_compounded, 8)
+
+    if deck_observation.value is None:
+        details.update(
+            status="non_comparable",
+            reason="unparseable_deck_annual_return",
+            escalate=True,
+        )
+        return details
+
+    absolute_difference = abs(deck_observation.value - workbook_compounded)
+    exceeds_tolerance, percent_difference = values_exceed_tolerance(
+        deck_observation.value,
+        workbook_compounded,
+        tolerance_percent=threshold_percent,
+    )
+    details["absolute_difference"] = round(absolute_difference, 8)
+    details["percent_difference"] = round(percent_difference, 6)
+
+    basis_mismatch = (
+        deck_observation.basis == "gross_net_ambiguous"
+        or workbook_basis == "mixed"
+        or (deck_observation.basis == "gross" and workbook_basis != "gross")
+        or (deck_observation.basis == "net" and workbook_basis == "gross")
+    )
+    if basis_mismatch:
+        details.update(
+            status="non_comparable",
+            reason="gross_vs_net_mismatch",
+            escalate=True,
+        )
+        return details
+
+    if exceeds_tolerance:
+        details.update(
+            status="comparable",
+            reason=_ANNUAL_RETURN_CONFLICT_REASON,
+            escalate=True,
+        )
+        return details
+
+    details.update(status="comparable", reason=None, escalate=False)
+    return details
+
+
+def _performance_track_record_document(
+    *, repository: CoreRepository, record: IngestRecord, file_entries: list[dict[str, Any]]
+) -> Document | None:
+    file_name = _performance_track_record_file_name(file_entries)
+    if file_name is None:
+        return None
+    document_id = _document_id_for_file_name(
+        repository=repository, document_ids=record.document_ids, file_name=file_name
+    )
+    return repository.get_document(document_id) if document_id is not None else None
+
+
+def _document_source_ref(document: Document | None) -> dict[str, str] | None:
+    if document is None:
+        return None
+    return {"document_id": document.document_id, "file_name": document.file_name}
+
+
+def _document_comparison_series(
+    *,
+    workbook_series: PerformanceSeries | None,
+    supplied_series: PerformanceSeries | None,
+    primary_document: Document,
+    primary_content: bytes,
+    workbook_document: Document | None,
+    ordered_slides: Sequence[OrderedPptxSlide] | None = None,
+    primary_extraction: ExtractedDocumentResult | None = None,
+    workbook_monthly_metadata: dict[str, dict[str, Any]] | None = None,
+) -> tuple[PerformanceSeries | None, dict[str, Any]]:
+    """Return the document series to compare with the workbook, plus why it is (un)available.
+
+    A supplied series (the smoke fixture deck) is used as-is. Otherwise only
+    explicit ``MONTHLY_RETURN`` rows on a submitted PPTX primary are read, and
+    only months present once in both sources are compared; the document points
+    take the workbook's ``as_of`` so the resolver keeps workbook precedence and
+    never adds document-only months to the resolved series. For PDF primaries,
+    an annual / 1Y return comparison against the workbook's compounded trailing
+    12-month return is attached as ``annual_return_comparison``.
+    """
+    details: dict[str, Any] = {
+        "status": "unavailable",
+        "reason": None,
+        "threshold_percent": DEFAULT_ESCALATION_THRESHOLD_PERCENT,
+        "workbook_source": _document_source_ref(workbook_document),
+        "document_source": _document_source_ref(primary_document),
+        "document_row_count": 0,
+        "unsupported_rows": [],
+        "unmatched_document_periods": [],
+        "overlap_count": 0,
+        "conflict_count": 0,
+        "conflict_percentage": None,
+        "escalate": False,
+        "audit": [],
+    }
+
+    def unavailable(reason: str, status: str = "unavailable") -> tuple[None, dict[str, Any]]:
+        details.update(status=status, reason=reason)
+        return None, details
+
+    if supplied_series is not None:
+        details.update(status="comparable", document_source={"source": "smoke_fixture"})
+        details["document_row_count"] = len(supplied_series.points)
+        return supplied_series, details
+    if workbook_series is None:
+        return unavailable("workbook_unavailable")
+    suffix = Path(primary_document.file_name).suffix.lower()
+    if suffix != ".pptx":
+        if suffix == ".pdf":
+            annual_comparison = _compare_pdf_annual_return(
+                workbook_series=workbook_series,
+                workbook_monthly_metadata=workbook_monthly_metadata,
+                primary_document=primary_document,
+                primary_content=primary_content,
+                primary_extraction=primary_extraction,
+                workbook_document=workbook_document,
+            )
+            if annual_comparison is not None:
+                details["annual_return_comparison"] = annual_comparison
+        return unavailable("unsupported_document_format")
+    extracted = read_pptx_monthly_return_rows(
+        primary_document.document_id,
+        primary_content,
+        ordered_slides=ordered_slides,
+    )
+    if extracted is None:
+        return unavailable("unsupported_document_format")
+    details["document_row_count"] = len(extracted.rows)
+    details["unsupported_rows"] = list(extracted.unsupported_lines)
+    if extracted.unsupported_lines:
+        return unavailable("unsupported_document_rows")
+    if not extracted.rows:
+        return unavailable("no_document_monthly_rows")
+
+    document_rows = sorted(extracted.rows, key=lambda row: row.as_of)
+    try:
+        document_series = load_document_timeseries(
+            [row.as_timeseries_row() for row in document_rows]
+        ).monthly
+    except ValueError:
+        return unavailable("ambiguous_document_rows", "non_comparable")
+    document_by_period = _points_by_month(document_series)
+    workbook_by_period = _points_by_month(workbook_series)
+    if document_by_period is None:
+        return unavailable("ambiguous_document_rows", "non_comparable")
+    if workbook_by_period is None:
+        return unavailable("ambiguous_workbook_periods", "non_comparable")
+
+    evidence_by_as_of = {row.as_of: row for row in document_rows}
+    overlap = sorted(set(document_by_period) & set(workbook_by_period))
+    details["unmatched_document_periods"] = sorted(
+        set(document_by_period) - set(workbook_by_period)
+    )
+    if not overlap:
+        return unavailable("no_overlapping_periods", "non_comparable")
+    details["document_evidence"] = {}
+    for period in overlap:
+        row = evidence_by_as_of[document_by_period[period].as_of.isoformat()]
+        details["document_evidence"][workbook_by_period[period].as_of.isoformat()] = {
+            "period": period,
+            "document_as_of": row.as_of,
+            "source_doc_id": row.source_doc_id,
+            "source_page": row.source_page,
+            "snippet": row.snippet,
+        }
+    details["status"] = "comparable"
+    return (
+        PerformanceSeries(
+            "monthly",
+            tuple(
+                PerformancePoint(
+                    as_of=workbook_by_period[period].as_of,
+                    value=document_by_period[period].value,
+                )
+                for period in overlap
+            ),
+        ),
+        details,
+    )
+
+
+def _points_by_month(series: PerformanceSeries) -> dict[str, PerformancePoint] | None:
+    """Key points by ``YYYY-MM``; ``None`` when a month appears more than once."""
+    by_period: dict[str, PerformancePoint] = {}
+    for point in series.points:
+        period = point.as_of.strftime("%Y-%m")
+        if period in by_period:
+            return None
+        by_period[period] = point
+    return by_period
+
+
+def _comparison_details(
+    details: dict[str, Any], conflict_result: ConflictResolutionResult
+) -> dict[str, Any]:
+    if details["status"] != "comparable":
+        return details
+    evidence = details.pop("document_evidence", {})
+    return {
+        **details,
+        "overlap_count": conflict_result.overlap_count,
+        "conflict_count": conflict_result.conflict_count,
+        "conflict_percentage": conflict_result.conflict_percentage,
+        "escalate": conflict_result.escalate,
+        "audit": [
+            {
+                "workbook_as_of": entry.as_of.isoformat(),
+                "workbook_value": entry.xlsx_value,
+                "document_value": entry.other_value,
+                "absolute_difference": entry.absolute_difference,
+                "percent_difference": entry.percent_difference,
+                "is_conflict": entry.is_conflict,
+                "document_evidence": evidence.get(entry.as_of.isoformat()),
+            }
+            for entry in conflict_result.audit_entries
+        ],
+    }
+
+
+def _workbook_performance_series(
+    content: bytes,
+) -> tuple[PerformancePayload, dict[str, dict[str, Any]]] | None:
     """Read canonical XLSX rows without guessing units or selecting ambiguous tables.
 
     One sheet must have `as_of` and `value` headers, with optional `frequency`
@@ -863,7 +2195,8 @@ def _workbook_performance_series(content: bytes) -> PerformanceSeries | None:
                 if any(names.count(key) > 1 for key in ("as_of", "value", "frequency")):
                     return None
                 parsed = []
-                for values in rows:
+                monthly_metadata: dict[str, dict[str, Any]] = {}
+                for row_number, values in enumerate(rows, start=2):
                     if all(value is None for value in values):
                         continue
                     row = dict(zip(names, values, strict=True))
@@ -872,15 +2205,33 @@ def _workbook_performance_series(content: bytes) -> PerformanceSeries | None:
                         as_of = as_of.date()
                     if isinstance(as_of, date):
                         as_of = as_of.isoformat()
+                    frequency = row.get("frequency", "monthly")
                     parsed.append(
                         {
-                            "frequency": row.get("frequency", "monthly"),
+                            "frequency": frequency,
                             "as_of": as_of,
                             "value": row.get("value"),
                         }
                     )
-                candidates.append(load_xlsx_timeseries(parsed).monthly)
-            return candidates[0] if len(candidates) == 1 else None
+                    if str(frequency).strip().lower() == "monthly" and isinstance(as_of, str):
+                        return_basis = row.get("return_basis")
+                        currency = row.get("currency")
+                        monthly_metadata[as_of] = {
+                            "sheet": sheet.title,
+                            "row": row_number,
+                            "return_basis": (
+                                str(return_basis).strip().lower()
+                                if return_basis is not None
+                                else None
+                            ),
+                            "currency": (
+                                str(currency).strip().upper() if currency is not None else None
+                            ),
+                        }
+                candidates.append((load_xlsx_timeseries(parsed), monthly_metadata))
+            if len(candidates) != 1:
+                return None
+            return candidates[0]
         finally:
             workbook.close()
     except (
@@ -920,7 +2271,9 @@ def _ooxml_zip_kind(content: bytes) -> str:
     return "zip"
 
 
-def _fixture_performance_series() -> tuple[PerformanceSeries, PerformanceSeries, PerformanceSeries]:
+def _fixture_performance_series() -> (
+    tuple[PerformancePayload, PerformanceSeries, PerformanceSeries]
+):
     xlsx = PerformanceSeries(
         "monthly",
         (
@@ -954,7 +2307,7 @@ def _fixture_performance_series() -> tuple[PerformanceSeries, PerformanceSeries,
             PerformancePoint(as_of=date(2025, 6, 30), value=0.009),
         ),
     )
-    return xlsx, deck, benchmark
+    return PerformancePayload(monthly=xlsx), deck, benchmark
 
 
 #: Minimum-evidence thresholds for production (evidence-backed) scoring.
@@ -1040,7 +2393,7 @@ def _workbook_component_provenance(workbook_ref: str) -> ComponentProvenance:
 
 
 def _parse_percent(value: str) -> float | None:
-    match = re.search(r"(-?[0-9]+(?:\.[0-9]+)?)\s*%", value)
+    match = re.fullmatch(r"([+-]?[0-9]*\.?[0-9]+)\s*%", value.strip())
     return float(match.group(1)) / 100.0 if match else None
 
 
@@ -1084,16 +2437,57 @@ def _unavailable_explainability(reason: str) -> dict[str, object]:
     return {"status": "unavailable", "overall_score": None, "reason": reason}
 
 
+def _evidence_backed_scoring_blocking_field_keys(
+    *,
+    extraction: ExtractedDocumentResult,
+    metrics: Any,
+) -> tuple[str, ...]:
+    """Field keys that block scoring when minimum workbook evidence is otherwise satisfied."""
+
+    fields = {field.key: field for field in extraction.fields}
+    for key in _KEY_FIELD_KEYS:
+        field = fields.get(key)
+        if field is None or field.confidence < _MIN_FIELD_CONFIDENCE:
+            return ()
+        if not field.source_doc_id or field.source_page is None or not field.value.strip():
+            return ()
+    if metrics is None or metrics.observation_count < _MIN_WORKBOOK_OBSERVATIONS:
+        return ()
+    if (
+        metrics.annualized_volatility is None
+        or metrics.max_drawdown is None
+        or metrics.sharpe_ratio is None
+    ):
+        return ()
+
+    blockers: list[str] = []
+    try:
+        normalize_asset_class(fields["strategy.asset_class"].value)
+    except ValueError:
+        blockers.append("strategy.asset_class")
+    if _parse_percent(fields["performance.net_return_1y"].value) is None:
+        blockers.append("performance.net_return_1y")
+    if _parse_percent(fields["terms.management_fee"].value) is None:
+        blockers.append("terms.management_fee")
+    aum = _parse_aum(fields["operations.aum"].value)
+    if aum is None or aum <= 0:
+        blockers.append("operations.aum")
+    return tuple(blockers)
+
+
 def _evidence_backed_score_components(
     *,
     extraction: ExtractedDocumentResult,
     metrics: Any,
     workbook_ref: str,
+    annual_return_conflict: bool = False,
 ) -> _DerivedScoring | None:
     """Map extracted fields and workbook metrics to the five score components.
 
     Returns ``None`` when evidence is below the minimum thresholds documented
-    at ``_MIN_FIELD_CONFIDENCE`` / ``_MIN_WORKBOOK_OBSERVATIONS``.
+    at ``_MIN_FIELD_CONFIDENCE`` / ``_MIN_WORKBOOK_OBSERVATIONS`` or when the
+    deck-stated annual return conflicts with the workbook-compounded return and
+    requires analyst review.
 
     Component mapping (each in [0, 1], deterministic):
     - ``performance_consistency``: workbook volatility and max drawdown.
@@ -1103,6 +2497,9 @@ def _evidence_backed_score_components(
     - ``transparency``: mean confidence of the five provenance-backed fields.
     - ``team_experience``: rule-based reading of the key-person-risk field.
     """
+
+    if annual_return_conflict:
+        return None
 
     fields = {field.key: field for field in extraction.fields}
     key_fields = []

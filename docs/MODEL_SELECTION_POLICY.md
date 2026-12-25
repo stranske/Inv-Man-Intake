@@ -4,9 +4,10 @@
 > `config/llm_slots.json`
 > **Policy version:** `auxiliary-verifier-model-selection-v1`
 > **Policy text reviewed:** 2026-10-02. This does not refresh registry decisions.
-> **Registry deadlines:** use `config/model_registry.json` `review_by` fields;
-> the global, OpenAI, and GitHub Models dates are overdue. No replacement
-> deadline has been approved for those decisions.
+> **Registry deadlines:** use `config/model_registry.json` `review_by` fields.
+> The global date is the catalog review and is renewed by maint-77's recorded
+> baseline (see [Catalog Discovery](#catalog-discovery)); each selection's date
+> is an owner decision.
 
 ## Decision Principle
 
@@ -19,9 +20,9 @@ adjudicated verifier corpus and all approval-stage gates.
 a model: zero-error Wilson bounds on a corpus this size approve only a perfect judge
 (`docs/ops/VERIFIER_STANDARDS_ANALYSIS.md`). `approval_stage.status` is `retired`, so MAINT-78
 reports the approval path as `owner_trial` and lists the corpus shortfalls as information, not
-blockers, and `tools/prepare_model_promotion.py` prepares rollbacks on a gate breach but no
+blockers, and `scripts/model_eval/prepare_model_promotion.py` prepares rollbacks on a gate breach but no
 promotions. A verifier selection changes when the owner decides after a corpus trial
-(`docs/ops/VERIFIER_SHADOW.md`, "Trialling a new candidate"), as gpt-6.1-sol did on 2026-10-30.
+(`docs/ops/VERIFIER_SHADOW.md`, "Trialling a new candidate"), as gpt-6.1-sol did on 2026-10-30 and gpt-6.2-sol on 2026-12-13.
 The `approval_stage` fields still drive corpus generation (controlled mutations, stable-merge PASS
 cases). Set `status` to `active` to restore automatic approval.
 
@@ -61,7 +62,7 @@ the runtime model. Other current bundled pins and an explicitly supplied
 Run MAINT-78 `capture`, `screen`, and `confirm` from the matching
 `stranske/Workflows` checkout and its `maint-78-model-evaluation-pilot.yml`
 workflow. This policy is copied to consumers for guidance, but its
-`tools.create_model_eval_snapshot` helper, candidate inputs, and dispatch
+`scripts.model_eval.create_model_eval_snapshot` helper, candidate inputs, and dispatch
 workflow are Workflows-owned and are not installed in consumer checkouts.
 
 The `verifier-balanced` policy is defined in
@@ -104,7 +105,7 @@ kind in screen and confirmation reports. A provisional change based mainly
 on retrospective or controlled cases needs closer live monitoring.
 
 Download a completed comparison artifact and use
-`python -m tools.create_model_eval_snapshot ARTIFACT_DIR --case-id ID
+`python -m scripts.model_eval.create_model_eval_snapshot ARTIFACT_DIR --case-id ID
 --expected-verdict PASS --category clean-pass --adjudication-evidence URL
 --adjudicated-by REVIEWER --adjudication-rationale TEXT --output case.json`
 to verify the captured hashes and prepare a case for review. For a controlled
@@ -193,7 +194,7 @@ records. Do not hand-enter aggregate rates or recommendation rankings.
   from realized downstream outcomes — `stale-verifier-claim`,
   `review-thread-debt`, `missing-acceptance-criterion` — are exempted from the
   10-case floor via `approval_stage.minimum_cases_per_category_overrides` and
-  need only be *represented* (≥1 adjudicated case). `tools/harvest_verifier_corpus.py`
+  need only be *represented* (≥1 adjudicated case). `scripts/verifier/harvest_verifier_corpus.py`
   can never produce them, so holding them to the machine-harvestable floor made
   approval unreachable without hand-labelling roughly 22 cases. The 75-case total
   and every statistical gate still apply to the whole corpus; raise these floors
@@ -216,7 +217,7 @@ records. Do not hand-enter aggregate rates or recommendation rankings.
   reports `real_non_pass_cases` and `controlled_mutation_non_pass_cases` separately. Human approval
   of any promotion is unchanged.
 
-  **Generated cases (issue #4113).** `tools/generate_mutation_cases.py` builds them from captured
+  **Generated cases (issue #4113).** `scripts/verifier/generate_mutation_cases.py` builds them from captured
   verifier inputs with two mutations: `drop-named-file` removes the diff of a file the plan requires
   (a newly added file named anywhere in Tasks or Acceptance Criteria, or a modified source file a
   Tasks line names with a change verb; a modified file merely named in a run command is never
@@ -299,7 +300,7 @@ quality gate and an explicit approval update.
 
 ### Prepared promotions and rollbacks
 
-`tools/prepare_model_promotion.py` (run by `maint-86`) can *prepare* a selection
+`scripts/model_eval/prepare_model_promotion.py` (run by `maint-86`) can *prepare* a selection
 change from a passing benchmark, but never applies one on its own. Candidates
 must pass every benchmark quality gate and have known, finite, nonnegative costs.
 Same-family candidates (e.g. openai `gpt-5.x`, anthropic `claude-<line>`) costing
@@ -322,9 +323,57 @@ Run:
 python tools/discover_model_catalog.py --output model-catalog-discovery.json
 ```
 
-GitHub Models discovery is public. OpenAI and Anthropic discovery is enabled
-when their API keys are available. The weekly maint-77 workflow attaches the
-diff to its tracking issue.
+OpenAI, Anthropic and Google (Gemini API) discovery is enabled when their API
+keys are available (GitHub Models discovery was retired with that provider on
+2026-10-31). Google reads `VERIFIER_GEMINI_API_KEY`, else `GEMINI_API_KEY`; a
+provider read for the first time is recorded as its baseline
+(`first_observation`), not reported as a list of new models. The
+weekly maint-77 workflow rewrites its tracking issue's body with the diff and
+comments only when a provider added a model since the recorded baseline (or on
+a structural finding).
+
+Scheduled and manual maint-77 runs then record what they observed into
+`catalog_baselines` (`--record-baselines`) through an auto-merging PR on the
+`model-catalog-baselines/auto` branch, the same merge path as maint-79. Each
+addition is therefore reported once. When the OpenAI and Anthropic catalogs
+were read (the selections' providers, `REVIEW_PROVIDERS`), the
+same PR renews the registry-wide `review_by` by 30 days, once fewer than 14
+remain: that date covers the catalog review, which the run has just done. A
+catalog that could not be read is not renewed, so the date lapses and the
+finding appears. An unread Gemini catalog does not hold the selection review;
+the pin check names it instead (below). Selection `review_by` dates are owner decisions and are never
+renewed automatically.
+
+Maint 77 then runs `tools/check_model_pins.py` on every pinned model, on both
+pathways: `cli` pins (the model table and agent registry, run by the Codex and
+Claude CLIs) and `api` pins (verifier selections, verifier shadow candidates,
+LLM slots and their backup chain, the paired-verify policy, LangChain scripts),
+plus model defaults in workflows and evaluation tools. A pin is stale when its
+model is retiring, when its provider lists a newer version of the same family,
+or, for an `api` pin only, when the provider's API catalog read in that run no
+longer lists it. Stale pins become the "Move pinned models to current catalog
+versions" issue (owner decision 2026-12-06 on #5356: every model moves to its
+current version, repo-wide). agy (Gemini CLI) ids are reported as unchecked:
+the Orchestrator checks them against agy's advertised models. Paired-screen
+model lists (`SELECTION_FOLLOWER_SOURCES`) must name the registry incumbent, so
+there the incumbent follows its selection: only the evidence-gated selection
+pin reports it stale, and the other ids on those lines are still checked. A file that names
+a model must be declared in the tool's `JSON_PIN_SOURCES`, `TEXT_PIN_SOURCES`
+or `NOT_PIN_SOURCES`, or `tests/tools/test_check_model_pins.py` fails.
+
+The same run checks the fleet repositories' own code. Maint 77 shallow-clones
+each repository named in `config/fleet_model_pins.json` and reads the pin
+sources declared there (all `api`: the apps call provider APIs). Stale pins in a
+repository go on a "Move pinned models to current catalog versions" issue in
+that repository, opened, rewritten or closed each week with `OWNER_PR_PAT`.
+Files Workflows overwrites on every sync are checked here at their source;
+`create_only` files such as `config/llm_slots.json` belong to the consumer
+after the first sync and are declared per repository. A fleet file that names a
+model without being declared, a declared file that is gone, and a repository
+that could not be cloned go on this repository's issue as declaration tasks:
+unknown is reported, never counted as current. OpenAI ids with no named family
+(`gpt-5.2`, `gpt-4o-mini`) move within their own family (`gpt-5.5`,
+`gpt-5.4-mini`).
 
 A newly observed model becomes a candidate. It never changes a selection until
 the benchmark and human-approval rules are satisfied. This is the mechanism

@@ -33,7 +33,6 @@ permissions:
   contents: read
   issues: read
   pull-requests: read
-  actions: write   # workflow_dispatch of the keepalive loop
 
 concurrency:
   group: keepalive-sweep-${{ github.repository }}
@@ -46,6 +45,8 @@ jobs:
   name_mode:
     name: Name keepalive sweep mode
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Write named mode / skip reason to run summary
         env:
@@ -68,6 +69,11 @@ jobs:
     name: Re-evaluate stalled agent PRs (consolidated)
     runs-on: ubuntu-latest
     if: vars.USE_CONSOLIDATED_WORKFLOWS == 'true'
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      actions: write
     steps:
       - name: Checkout API client helpers
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -75,6 +81,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             .github/actions/setup-api-client
+            .github/scripts/agent_registry.js
             .github/scripts/error_classifier.js
             .github/scripts/github-api-with-retry.js
             .github/scripts/keepalive_challenge_due.js
@@ -100,6 +107,8 @@ jobs:
           script: |
             const crypto = require('node:crypto');
             const { createTokenAwareRetry } = require('./.github/scripts/github-api-with-retry.js');
+            // `agent:auto` PRs are keepalive work; only control labels are not (docs/LABELS.md).
+            const { CONTROL_AGENT_KEYS } = require('./.github/scripts/agent_registry.js');
             const {
               selectDueAuthorityChallenge,
               signAuthorityChallengeClaim,
@@ -127,7 +136,7 @@ jobs:
               const labelNames = (pr.labels || []).map((label) => (label.name || '').toLowerCase());
               const routingLabels = labelNames.filter((name) =>
                 name.startsWith('agent:') &&
-                !['agent:needs-attention', 'agent:rate-limited', 'agent:retry'].includes(name),
+                !CONTROL_AGENT_KEYS.includes(name.slice('agent:'.length)),
               );
               return !pr.draft &&
                 routingLabels.length > 0 &&
@@ -268,6 +277,11 @@ jobs:
     name: Re-evaluate stalled agent PRs (non-consolidated)
     runs-on: ubuntu-latest
     if: vars.USE_CONSOLIDATED_WORKFLOWS != 'true'
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      actions: write
     steps:
       - name: Checkout API client helpers
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -275,6 +289,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             .github/actions/setup-api-client
+            .github/scripts/agent_registry.js
             .github/scripts/error_classifier.js
             .github/scripts/github-api-with-retry.js
             .github/scripts/keepalive_challenge_due.js
@@ -297,6 +312,8 @@ jobs:
           script: |
             const crypto = require('node:crypto');
             const { createTokenAwareRetry } = require('./.github/scripts/github-api-with-retry.js');
+            // `agent:auto` PRs are keepalive work; only control labels are not (docs/LABELS.md).
+            const { CONTROL_AGENT_KEYS } = require('./.github/scripts/agent_registry.js');
             const {
               selectDueAuthorityChallenge,
               signAuthorityChallengeClaim,
@@ -324,7 +341,7 @@ jobs:
               const labelNames = (pr.labels || []).map((label) => (label.name || '').toLowerCase());
               const routingLabels = labelNames.filter((name) =>
                 name.startsWith('agent:') &&
-                !['agent:needs-attention', 'agent:rate-limited', 'agent:retry'].includes(name),
+                !CONTROL_AGENT_KEYS.includes(name.slice('agent:'.length)),
               );
               return !pr.draft &&
                 routingLabels.length > 0 &&

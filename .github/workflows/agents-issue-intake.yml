@@ -99,8 +99,6 @@ jobs:
           fi
 
   # Gate for agent_bridge mode: only proceed if issue has agent:* or agents:* label
-  # Skip when agents:auto-pilot is present - auto-pilot handles the full pipeline
-  # Use exact array match (not substring) to avoid matching agents:auto-pilot-failed/pause
   check_labels:
     needs: route
     if: |
@@ -108,9 +106,7 @@ jobs:
       (github.event_name != 'issues' ||
        (github.event.issue.state != 'closed' &&
         (contains(toJson(github.event.issue.labels.*.name), 'agent:') ||
-         contains(toJson(github.event.issue.labels.*.name), 'agents:')))) &&
-      (github.event_name != 'issues' ||
-      !contains(github.event.issue.labels.*.name, 'agents:auto-pilot'))
+         contains(toJson(github.event.issue.labels.*.name), 'agents:'))))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -135,11 +131,14 @@ jobs:
         id: check
         env:
           DEFAULT_AGENT: ${{ inputs.bridge_agent }}
+          INPUT_ISSUE_NUMBER: ${{ inputs.issue_number }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
           script: |
             const eventName = context.eventName;
-            let issueNumber = '${{ inputs.issue_number }}' || '';
+            const rawIssueInput = (process.env.INPUT_ISSUE_NUMBER || '').trim();
+            const parsedIssueInput = /^\d+$/.test(rawIssueInput) ? Number.parseInt(rawIssueInput, 10) : Number.NaN;
+            let issueNumber = !Number.isNaN(parsedIssueInput) && parsedIssueInput > 0 ? String(parsedIssueInput) : '';
             const fs = require('fs');
             const registryPath = './.github/scripts/agent_registry.js';
             const policyPath = './.github/scripts/agent_delegation_policy.js';
@@ -199,46 +198,32 @@ jobs:
               .write();
             let agent = defaultAgent;
 
-            // Control suffixes match bridge_preflight controlLabelSuffixes and the root
-            // normalize_inputs jq filter (def control: [...]). Labels such as agents:formatted
-            // must not be treated as the assigned agent key or override agent:cursor/codex.
-            // Metadata labels that aren't actual agent assignments
-            const metadataLabels = new Set([
-              'keepalive', 'formatted', 'optimize', 'allow-change',
-              'apply-suggestions', 'debug', 'format', 'sync-failed', 'sync-required',
-              'auto-pilot', 'auto-pilot-pause', 'auto-pilot-failed',
-              'activated', 'decompose', 'paused',
-              'needs-attention', 'rate-limited', 'retry',
-            ]);
-
             if (eventName === 'issues') {
+              // One list of non-agent labels (agents:formatted, agent:auto, ...) and one list of
+              // intake holds, both in agent_registry.js and shared with the root intake and the
+              // reusable bridge. A control label must not become the agent or override agent:codex.
+              const { agentKeyFromLabel, findIntakeHoldLabels } = require(registryPath);
               const issue = context.payload.issue;
               issueNumber = String(issue.number);
-
-              // Extract agent from labels (agent:codex, agents:codex, etc.)
-              // Skip metadata labels that aren't actual agent assignments
               const labels = issue.labels.map(l => l.name);
-              const agentLabel = labels.find(l => {
-                const match = l.match(/^agents?:([a-z0-9-]+)$/i);
-                if (!match) return false;
-                const suffix = match[1].toLowerCase();
-                return !metadataLabels.has(suffix);
-              });
-              if (agentLabel) {
-                agent = agentLabel.replace(/^agents?:/, '').toLowerCase();
-              }
 
-              // Check if any actual agent assignment label exists (not metadata)
-              const hasAgentLabel = labels.some(l => {
-                const match = l.match(/^agents?:([a-z0-9-]+)$/i);
-                if (!match) return false;
-                const suffix = match[1].toLowerCase();
-                return !metadataLabels.has(suffix);
-              });
-              if (!hasAgentLabel) {
+              // A held issue never starts the bridge. Removing the hold fires `unlabeled`,
+              // which runs this check again.
+              const holds = findIntakeHoldLabels(labels);
+              if (holds.length > 0) {
+                core.info(`Issue #${issueNumber} is held by ${holds.join(', ')}; bridge not started.`);
                 core.setOutput('should_run', 'false');
                 return;
               }
+
+              const agentKey = labels.map(agentKeyFromLabel).find(Boolean);
+              if (agentKey) {
+                agent = agentKey;
+              } else if (!labels.some(l => String(l).toLowerCase() === 'agent:auto')) {
+                core.setOutput('should_run', 'false');
+                return;
+              }
+              // agent:auto alone: the route-weights chooser's agent (defaultAgent) takes it.
             }
 
             core.setOutput('should_run', 'true');

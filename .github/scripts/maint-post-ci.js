@@ -4,6 +4,27 @@ const fs = require('fs');
 const path = require('path');
 const { ensureRateLimitWrapped } = require('./github-rate-limited-wrapper.js');
 
+async function resolveRecoveryHead(github, { owner, repo }, run, pr, core) {
+  const evaluated = run.head_sha?.trim();
+  if (!evaluated || !run.id || !run.run_attempt) return '';
+  const authored = pr?.head?.sha?.trim();
+  if (!authored || authored === evaluated) return evaluated;
+
+  // A workflow_run PR association can advance after Gate starts. The exact
+  // evaluated merge may identify its authored head through its two parents.
+  const base = pr.base?.sha;
+  if (!base) return '';
+  try {
+    const { data } = await github.rest.repos.getCommit({ owner, repo, ref: evaluated });
+    const parents = data?.parents || [];
+    if (data?.sha === evaluated && parents.length === 2
+      && parents[0].sha === base && parents[1].sha === authored) return authored;
+  } catch (error) {
+    core.warning(`Unable to verify the originating Gate commit: ${error.message}`);
+  }
+  return '';
+}
+
 async function discoverWorkflowRuns({ github: rawGithub, context, core }) {
   // Wrap github client with rate-limit-aware retry
   let github;
@@ -18,7 +39,25 @@ async function discoverWorkflowRuns({ github: rawGithub, context, core }) {
   const prFromPayload = Array.isArray(workflowRun.pull_requests)
     ? workflowRun.pull_requests.find(item => item && item.head && item.head.sha)
     : null;
-  const headSha = (prFromPayload?.head?.sha || workflowRun.head_sha || context.sha || '').trim();
+  const recoveringGate = context.eventName === 'workflow_run';
+  const dispatchedGate = context.eventName === 'workflow_dispatch';
+  const dispatchInput = context.payload.inputs?.pr_number;
+  const dispatchPr = Number(dispatchInput);
+  const boundDispatch = dispatchedGate && Number.isSafeInteger(dispatchPr) &&
+    dispatchPr > 0 && String(dispatchPr) === dispatchInput;
+  const inlineHead = (context.eventName === 'pull_request' || boundDispatch)
+    ? context.payload.pull_request?.head?.sha || (boundDispatch ? context.sha : '') : '';
+  const headSha = recoveringGate
+    ? await resolveRecoveryHead(github, context.repo, workflowRun, prFromPayload, core)
+    : (inlineHead || context.sha || '').trim();
+  if (recoveringGate && !headSha) {
+    core.notice('Skipping Maint 46 recovery: originating Gate does not match the associated PR head.');
+    core.setOutput('runs', '[]');
+    core.setOutput('ci_run_id', '');
+    core.setOutput('gate_run_id', '');
+    core.setOutput('head_sha', '');
+    return;
+  }
 
   const parseJsonInput = (raw, fallback) => {
     if (!raw) {
@@ -90,20 +129,42 @@ async function discoverWorkflowRuns({ github: rawGithub, context, core }) {
     }
   }
 
-  async function loadJobs(runId) {
+  async function loadInlineGate() {
+    if (dispatchedGate && context.sha !== headSha) {
+      core.warning('Gate dispatch ref does not match the resolved PR head.');
+      return null;
+    }
+    const runId = context.runId;
+    const attempt = Number(process.env.GITHUB_RUN_ATTEMPT || 1);
+    try {
+      const { data: run } = await github.rest.actions.getWorkflowRunAttempt({
+        owner,
+        repo,
+        run_id: runId,
+        attempt_number: attempt,
+      });
+      if (run?.id === runId && run.run_attempt === attempt &&
+          (run.head_sha === headSha || run.head_sha === context.sha)) {
+        return run;
+      }
+      core.warning('Gate attempt identity does not match the current workflow.');
+    } catch (error) {
+      core.warning(`Failed to query the current Gate attempt: ${error.message}`);
+    }
+    return null;
+  }
+
+  async function loadJobs(runId, runAttempt) {
     if (!runId) {
       return [];
     }
     try {
-      const jobs = await github.paginate(
-        github.rest.actions.listJobsForWorkflowRun,
-        {
-          owner,
-          repo,
-          run_id: runId,
-          per_page: 100,
-        },
-      );
+      const args = { owner, repo, run_id: runId, per_page: 100 };
+      const jobs = runAttempt
+        ? await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt, {
+          ...args, attempt_number: runAttempt,
+        })
+        : await github.paginate(github.rest.actions.listJobsForWorkflowRun, args);
       return jobs
         .filter(job => job)
         .map(job => ({
@@ -151,9 +212,18 @@ async function discoverWorkflowRuns({ github: rawGithub, context, core }) {
 
   const collected = [];
   for (const target of workflowTargets) {
-    const run = await resolveRun(target);
+    const originatingGate = recoveringGate && target.key === 'gate';
+    const currentGate = inlineHead && target.key === 'gate';
+    let run;
+    if (originatingGate) {
+      run = workflowRun;
+    } else if (currentGate) {
+      run = await loadInlineGate();
+    } else {
+      run = await resolveRun(target);
+    }
     if (run) {
-      const jobs = await loadJobs(run.id);
+      const jobs = await loadJobs(run.id, originatingGate || currentGate ? run.run_attempt : undefined);
       collected.push({
         key: target.key,
         displayName: target.displayName,
@@ -694,12 +764,12 @@ async function updateFailureTracker({ github: rawGithub, context, core, jobs: su
   if (STACK_TOKENS_ENABLED) {
     const zlib = require('zlib');
     const STACK_TOKEN_RAW = /^true$/i.test(process.env.STACK_TOKEN_RAW || 'false');
+    const timestampPrefix = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s*/;
     function normalizeToken(raw, maxLen) {
       if (STACK_TOKEN_RAW) return (raw || 'no-stack').slice(0, maxLen);
       if (!raw) return 'no-stack';
       let t = raw;
-      const ISO_TIMESTAMP_START_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s*/;
-      t = t.replace(ISO_TIMESTAMP_START_REGEX, '');
+      t = t.replace(timestampPrefix, '');
       t = t.replace(/\s+\[[0-9]{1,3}%\]\s*/g, ' ');
       t = t.replace(/\s+/g, ' ').trim();
       const m = t.match(/^[^:]+: [^:]+/);
@@ -715,11 +785,19 @@ async function updateFailureTracker({ github: rawGithub, context, core, jobs: su
           ? zlib.gunzipSync(buffer).toString('utf8')
           : buffer.toString('utf8');
         const lines = text.split(/\r?\n/);
+        let runnerError = null;
         for (const line of lines) {
+          const content = line.replace(timestampPrefix, '');
+          // The runner echoes step scripts and PR metadata, which can quote an error or traceback.
+          if (content.startsWith('\u001b[36;1m') || content.trimStart().startsWith('GATE_PR_JSON:')) continue;
           if (line.includes('Traceback') || line.includes('Error:')) {
             return normalizeToken(line, STACK_TOKEN_MAX_LEN);
           }
+          if (!runnerError && content.startsWith('##[error]') && !content.startsWith('##[error]Process completed')) {
+            runnerError = content.slice('##[error]'.length);
+          }
         }
+        if (runnerError) return normalizeToken(runnerError, STACK_TOKEN_MAX_LEN);
       } catch (error) {
         core.info(`Failed to extract stack token for job ${job.id}: ${error.message}`);
       }
@@ -811,6 +889,41 @@ async function updateFailureTracker({ github: rawGithub, context, core, jobs: su
 
 }
 
+// Gate recovery can clear an alert. Closing a source issue while its repair PR
+// is open removes the PR from closer discovery, before the repair reaches main.
+async function canAutoCloseFailureIssue(github, { owner, repo, issue_number }, core) {
+  try {
+    const result = await github.graphql(
+      `query($owner: String!, $repo: String!, $number: Int!) {
+        repository(owner: $owner, name: $repo) {
+          issue(number: $number) {
+            closedByPullRequestsReferences(first: 20, includeClosedPrs: false) {
+              nodes { state repository { nameWithOwner } }
+              pageInfo { hasNextPage }
+            }
+          }
+        }
+      }`,
+      { owner, repo, number: issue_number },
+    );
+    const links = result.repository.issue.closedByPullRequestsReferences;
+    if (!Array.isArray(links.nodes) || links.pageInfo?.hasNextPage !== false
+      || links.nodes.some(pr => !pr?.repository?.nameWithOwner
+        || !['OPEN', 'CLOSED', 'MERGED'].includes(pr.state))) {
+      throw new Error('incomplete closing PR inventory');
+    }
+    if (links.nodes.some(pr => pr.state === 'OPEN'
+      && pr.repository.nameWithOwner.toLowerCase() !== 'stranske/collab-admin')) {
+      core.info(`Keeping issue #${issue_number} open for its linked repair PR.`);
+      return false;
+    }
+    return true;
+  } catch {
+    core.warning(`Keeping issue #${issue_number} open because closing PRs could not be verified.`);
+    return false;
+  }
+}
+
 async function resolveFailureIssuesForRecoveredPR({ github: rawGithub, context, core }) {
   // Wrap github client with rate-limit-aware retry
   let github;
@@ -840,12 +953,16 @@ async function resolveFailureIssuesForRecoveredPR({ github: rawGithub, context, 
   const nowIso = new Date().toISOString();
   for (const item of items) {
     const issue_number = item.number;
-    const issue = await github.rest.issues.get({ owner, repo, issue_number });
-    let body = issue.data.body || '';
-    const remainingTags = (body.match(/<!-- tracked-pr: \d+ -->/g) || []).filter(value => value !== tag);
-    if (remainingTags.length) {
-      await github.rest.issues.update({ owner, repo, issue_number, body: body.replaceAll(tag, '') });
-      core.info(`PR #${pr} recovered; issue #${issue_number} still tracks other PRs.`);
+    const { data: issue } = await github.rest.issues.get({ owner, repo, issue_number });
+    const currentBody = issue.body || '';
+    // Search can still report an issue after recovery removes its tag.
+    if (issue.state !== 'open' || !currentBody.includes(tag)) continue;
+
+    let body = currentBody.replaceAll(tag, '');
+    const tracksOtherPRs = /<!-- tracked-pr: \d+ -->/.test(body);
+    if (tracksOtherPRs || !await canAutoCloseFailureIssue(github, { owner, repo, issue_number }, core)) {
+      await github.rest.issues.update({ owner, repo, issue_number, body });
+      if (tracksOtherPRs) core.info(`PR #${pr} recovered; issue #${issue_number} still tracks other PRs.`);
       continue;
     }
     body = body
@@ -919,6 +1036,7 @@ async function autoHealFailureIssues({ github: rawGithub, context, core }) {
     if (Number.isNaN(lastSeenTs)) continue;
     const hours = (now - lastSeenTs) / 3_600_000;
     if (hours >= INACTIVITY_HOURS) {
+      if (!await canAutoCloseFailureIssue(github, { owner, repo, issue_number }, core)) continue;
       const comment = `Auto-heal: no reoccurrence for ${hours.toFixed(1)}h (>= ${INACTIVITY_HOURS}h). Closing.`;
       await github.rest.issues.createComment({ owner, repo, issue_number, body: comment });
       await github.rest.issues.update({ owner, repo, issue_number, state: 'closed' });
@@ -1141,7 +1259,19 @@ async function ensureAutofixComment({ github: rawGithub, context, core }) {
   core.info(`Posted autofix comment for PR #${prNumber} (${shortSha}).`);
 }
 
+// The tracker runs on a Gate workflow_run that it re-resolved, so it needs the context with that run as
+// payload.workflow_run. github-script's `context` exposes `repo` and `issue` as getters on its class
+// prototype, and an object spread copies own properties only: `{ ...context }` had no `repo`, and every
+// helper below that destructures `context.repo` threw "Cannot destructure property 'owner' of 'context.repo'
+// as it is undefined" (Maint 46 Post CI failed 30 of 40 runs on main, 2026-11-16..17). Keep the prototype.
+function trackedGateContext(context, run) {
+  const tracked = Object.assign(Object.create(Object.getPrototypeOf(context)), context);
+  tracked.payload = { ...context.payload, workflow_run: run };
+  return tracked;
+}
+
 module.exports = {
+  trackedGateContext,
   discoverWorkflowRuns,
   propagateGateCommitStatus,
   resolveAutofixContext,

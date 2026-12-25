@@ -3,12 +3,17 @@
 name: Agents PR Event Hub
 
 on:
+  # zizmor: ignore[dangerous-triggers] trusted base/default-branch eligibility checkout only; delegates PR comment handling to reusable-20-pr-meta
   issue_comment:
     types: [created]
   pull_request:
-    types: [opened, synchronize, reopened, edited, labeled]
+    # unlabeled: only the agents:local-loop removal (the local loop's hand-off) passes the
+    # eligibility predicate below; every other label removal stops in `resolve`.
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
+  # zizmor: ignore[dangerous-triggers] gated to verify:create-issue label on merged PRs; checks out trusted stranske/Workflows default branch only
   pull_request_target:
     types: [labeled]
+  # zizmor: ignore[dangerous-triggers] trusted base/default-branch checkout only; no PR head checkout on workflow_run
   workflow_run:
     workflows: ["Gate"]
     types: [completed]
@@ -35,16 +40,18 @@ on:
         default: false
 
 permissions:
-  actions: write
-  checks: read
   contents: read
-  issues: write
-  pull-requests: write
-  models: read
 
 concurrency:
+  # Label removals stay out of the PR's group. The local-loop hand-off gets its own group,
+  # because the local loop comments right after it and that comment's hub run would
+  # replace a pending hand-off run; any other removal gets a throwaway group.
   group: >-
-    pr-event-hub-${{ github.event.pull_request.number ||
+    pr-event-hub-${{ github.event.action == 'unlabeled' &&
+      (github.event.label.name == 'agents:local-loop' &&
+        format('handoff-{0}', github.event.pull_request.number) ||
+        format('unlabeled-{0}', github.run_id)) ||
+      github.event.pull_request.number ||
       github.event.issue.number ||
       github.event.workflow_run.pull_requests[0].number ||
       inputs.pr_number ||
@@ -66,6 +73,7 @@ jobs:
       run_pr_meta: ${{ steps.resolve.outputs.run_pr_meta }}
       run_bot_comments: ${{ steps.resolve.outputs.run_bot_comments }}
       run_verify_to_issue: ${{ steps.resolve.outputs.run_verify_to_issue }}
+      run_keepalive_handoff: ${{ steps.resolve.outputs.run_keepalive_handoff }}
       gate_conclusion: ${{ steps.resolve.outputs.gate_conclusion }}
       dry_run: ${{ steps.resolve.outputs.dry_run }}
       debug: ${{ steps.resolve.outputs.debug }}
@@ -89,14 +97,15 @@ jobs:
         with:
           expected-actions: >-
             workflow_dispatch,created,opened,synchronize,reopened,edited,
-            labeled,completed
+            labeled,unlabeled,completed
           custom-predicate: >-
             event_name == 'workflow_dispatch' ||
             (event_name == 'issue_comment' && issue.pull_request.url && comment) ||
             (event_name == 'pull_request' && (
               action == 'opened' || action == 'synchronize' ||
               action == 'reopened' || action == 'edited' ||
-              (action == 'labeled' && label.name == 'autofix:bot-comments')
+              (action == 'labeled' && label.name == 'autofix:bot-comments') ||
+              (action == 'unlabeled' && label.name == 'agents:local-loop')
             )) ||
             (event_name == 'pull_request_target' && action == 'labeled' &&
              label.name == 'verify:create-issue') ||
@@ -120,6 +129,7 @@ jobs:
               run_pr_meta: 'false',
               run_bot_comments: 'false',
               run_verify_to_issue: 'false',
+              run_keepalive_handoff: 'false',
               gate_conclusion: '',
               dry_run: 'false',
               debug: 'false',
@@ -144,6 +154,17 @@ jobs:
               }
               if (action === 'labeled' && outputs.label_name === 'autofix:bot-comments') {
                 outputs.run_bot_comments = 'true';
+              }
+              // Only the agents:local-loop removal reaches here (eligibility predicate). It is a
+              // hand-off to hosted keepalive when the PR is open and carries agents:keepalive.
+              // The local loop pushes same-repository branches; a fork PR's pull_request token
+              // is read-only and cannot dispatch, so a fork removal is not a hand-off.
+              const labels = (payload.pull_request?.labels || []).map((label) => label?.name);
+              const sameRepo = Boolean(payload.repository?.full_name) &&
+                payload.pull_request?.head?.repo?.full_name === payload.repository.full_name;
+              if (action === 'unlabeled' && payload.pull_request?.state === 'open' && sameRepo &&
+                  labels.includes('agents:keepalive')) {
+                outputs.run_keepalive_handoff = 'true';
               }
             }
 
@@ -194,6 +215,9 @@ jobs:
       needs.resolve.outputs.pr_number != '' &&
       (needs.resolve.outputs.run_pr_meta == 'true' ||
        needs.resolve.outputs.run_bot_comments == 'true')
+    permissions:
+      contents: read
+      pull-requests: read
     uses: stranske/Workflows/.github/workflows/reusable-pr-context.yml@main
     with:
       pr_number: ${{ fromJSON(needs.resolve.outputs.pr_number) }}
@@ -206,6 +230,12 @@ jobs:
       needs.resolve.outputs.should_run == 'true' &&
       needs.resolve.outputs.pr_number != '' &&
       needs.resolve.outputs.run_pr_meta == 'true'
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+      actions: write
+      checks: read
     uses: stranske/Workflows/.github/workflows/reusable-20-pr-meta.yml@main
     with:
       pr_number: ${{ fromJSON(needs.resolve.outputs.pr_number) }}
@@ -230,6 +260,10 @@ jobs:
         (needs.resolve.outputs.gate_conclusion == 'success' &&
          needs.pr_context.outputs.has_agent_label == 'true')
       )
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
     uses: stranske/Workflows/.github/workflows/reusable-bot-comment-handler.yml@main
     with:
       pr_number: ${{ fromJSON(needs.resolve.outputs.pr_number) }}
@@ -253,6 +287,10 @@ jobs:
       (needs.bot_comments.outputs.comments_found != 'true' ||
        needs.bot_comments.outputs.agent_triggered == 'true')
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
     steps:
       - name: Checkout scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -312,6 +350,58 @@ jobs:
               console.log(`Could not remove label: ${error.message}`);
             }
 
+  keepalive_handoff:
+    name: Start hosted keepalive after local-loop hand-off
+    needs: resolve
+    if: |
+      needs.resolve.outputs.should_run == 'true' &&
+      needs.resolve.outputs.pr_number != '' &&
+      needs.resolve.outputs.run_keepalive_handoff == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Checkout scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts/error_classifier.js
+            .github/scripts/github-api-with-retry.js
+          sparse-checkout-cone-mode: false
+
+      - name: Dispatch a Gate Followups keepalive evaluation
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
+        with:
+          script: |
+            const fs = require('fs');
+            const retryHelperPath = './.github/scripts/github-api-with-retry.js';
+            const { withRetry } = fs.existsSync(retryHelperPath)
+              ? require(retryHelperPath)
+              : { withRetry: (fn) => fn() };
+
+            // The Orchestrator local loop hands a PR to hosted keepalive by adding
+            // agents:keepalive and autofix, then removing agents:local-loop (docs/LABELS.md).
+            // Gate Followups wakes on labels being added; a run that read the labels before
+            // the removal skipped the PR as local-loop owned, and nothing else wakes it until
+            // the next Gate result or the hourly sweep. Evaluate it now. force_retry=false
+            // and no sweep flag keep the ordinary state-fingerprint debounce, so this run
+            // stops early when a label-event run already evaluated the same state.
+            await withRetry(() => github.rest.actions.createWorkflowDispatch({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'agents-81-gate-followups.yml',
+              ref: context.payload.repository.default_branch,
+              inputs: {
+                pr_number: String(process.env.PR_NUMBER),
+                force_retry: 'false',
+              },
+            }));
+            core.info(`Dispatched Gate Followups for PR #${process.env.PR_NUMBER} after the local-loop hand-off.`);
+
   verify_to_issue:
     name: Create issue from verification (enhanced)
     needs: resolve
@@ -319,6 +409,11 @@ jobs:
       needs.resolve.outputs.should_run == 'true' &&
       needs.resolve.outputs.run_verify_to_issue == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      models: read
     env:
       PYTHON_VERSION: "3.14"
     steps:
@@ -346,8 +441,11 @@ jobs:
             config
             scripts/langchain
             tools
+            .github/agents/registry.yml
+            .github/scripts/agent_registry.js
             .github/scripts/error_classifier.js
             .github/scripts/github-api-with-retry.js
+            .github/scripts/verification_followup_labels.js
           sparse-checkout-cone-mode: false
 
       - name: Set up Python
@@ -369,25 +467,37 @@ jobs:
           script: |
             const fs = require('fs');
             const retryHelperPath = './.github/scripts/github-api-with-retry.js';
-            const { withRetry } = fs.existsSync(retryHelperPath)
+            const retryHelpers = fs.existsSync(retryHelperPath)
               ? require(retryHelperPath)
-              : { withRetry: (fn) => fn() };
+              : {
+                  withRetry: (fn) => fn(),
+                  paginateWithRetry: (githubInstance, method, params) =>
+                    githubInstance.paginate(method, params),
+                };
+            const { withRetry, paginateWithRetry } = retryHelpers;
 
             const prNumber = context.payload.pull_request.number;
 
-            const { data: comments } = await withRetry(() => github.rest.issues.listComments({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: prNumber,
-              per_page: 100
-            }));
+            const comments = await paginateWithRetry(
+              github, github.rest.issues.listComments,
+              {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: prNumber,
+                per_page: 100
+              }
+            );
 
             const verifyComments = comments.filter(c =>
-              c.body.includes('## PR Verification Report') ||
+              c.user?.id === 41898282 &&
+              c.user?.login === 'github-actions[bot]' &&
+              c.user?.type === 'Bot' && (
+              /^##[ \t]+(?:PR Verification(?: Report| Comparison)?|LLM Evaluation Report|Provider Comparison Report)\b/im.test(c.body) ||
               c.body.includes('## PR Verification Comparison') ||
               c.body.includes('### Concerns') ||
               c.body.includes('Verdict:') ||
               c.body.includes('### ⚠️ Issues Detected')
+              )
             );
 
             if (verifyComments.length === 0) {
@@ -398,8 +508,11 @@ jobs:
               return;
             }
 
-            const verificationText = verifyComments.map(c => c.body).join('\n\n---\n\n');
-            fs.writeFileSync('verification_data.txt', verificationText);
+            const verificationText = JSON.stringify({
+              schema: 'verifier-comment-history/v1',
+              comments: verifyComments.map(c => c.body),
+            });
+            fs.writeFileSync('verification_history.txt', verificationText);
             core.info(`Found ${verifyComments.length} verification comment(s)`);
 
             const prBody = context.payload.pull_request.body || '';
@@ -446,9 +559,70 @@ jobs:
 
             core.setOutput('has_original_issue', linkedIssueNumber ? 'true' : 'false');
 
+      - name: Validate terminal verifier artifact
+        id: terminal-artifact
+        if: steps.check-merged.outputs.merged == 'true'
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import os
+
+          from scripts.langchain.verdict_policy import (
+              actionable_followup_eligible,
+              evaluate_summary_for_followup,
+          )
+          from scripts.langchain.verifier_config import (
+              artifact_from_verification_text,
+              is_terminal_artifact,
+              latest_verifier_report,
+          )
+
+          verification_path = Path("verification_history.txt")
+          raw = (
+              verification_path.read_text(encoding="utf-8")
+              if verification_path.exists()
+              else ""
+          )
+          selected = latest_verifier_report(raw)
+          Path("verification_data.txt").write_text(selected, encoding="utf-8")
+          artifact = artifact_from_verification_text(raw)
+          terminal = is_terminal_artifact(artifact)
+          verdict = str(artifact.get("verdict") or "")
+          policy = evaluate_summary_for_followup(selected)
+          followup_eligible = actionable_followup_eligible(policy)
+          reason = (
+              "terminal verifier output"
+              if terminal
+              else "verifier output is partial or missing a terminal verdict"
+          )
+          if terminal and not followup_eligible:
+              reason = (
+                  "terminal verifier pass or policy hold; no actionable follow-up"
+              )
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write(f"terminal={str(terminal).lower()}\n")
+              handle.write(f"verdict={verdict}\n")
+              handle.write(f"reason={reason}\n")
+              handle.write(f"followup_eligible={str(followup_eligible).lower()}\n")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as handle:
+              handle.write("## Terminal verifier artifact gate\n\n")
+              handle.write(f"- Terminal: `{str(terminal).lower()}`\n")
+              handle.write(f"- Follow-up eligible: `{str(followup_eligible).lower()}`\n")
+              if verdict:
+                  handle.write(f"- Verdict: `{verdict}`\n")
+              handle.write(f"- Reason: {reason}\n")
+          PY
+
       - name: Generate follow-up issue
         id: generate
-        if: steps.check-merged.outputs.merged == 'true'
+        if: >-
+          steps.check-merged.outputs.merged == 'true' &&
+          steps.terminal-artifact.outputs.terminal == 'true' &&
+          steps.terminal-artifact.outputs.followup_eligible == 'true'
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           CLAUDE_API_STRANSKE: ${{ secrets.CLAUDE_API_STRANSKE }}
@@ -476,7 +650,11 @@ jobs:
 
       - name: Fallback to simple extraction
         id: fallback
-        if: steps.generate.outcome == 'failure' && steps.check-merged.outputs.merged == 'true'
+        if: >-
+          steps.generate.outcome == 'failure' &&
+          steps.check-merged.outputs.merged == 'true' &&
+          steps.terminal-artifact.outputs.terminal == 'true' &&
+          steps.terminal-artifact.outputs.followup_eligible == 'true'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
           script: |
@@ -507,7 +685,10 @@ jobs:
             core.setOutput('issue_body', issueBody);
 
       - name: Create issue
-        if: steps.check-merged.outputs.merged == 'true'
+        if: >-
+          steps.check-merged.outputs.merged == 'true' &&
+          steps.terminal-artifact.outputs.terminal == 'true' &&
+          steps.terminal-artifact.outputs.followup_eligible == 'true'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         # Security: pass agent/LLM-generated title and body via the environment, never
         # interpolated into the script body. A value containing a quote or newline could
@@ -534,12 +715,19 @@ jobs:
               return;
             }
 
+            // Labels come from the shared helper so the hub and v2 stay identical.
+            const { buildVerificationFollowupLabels } = require('./.github/scripts/verification_followup_labels.js');
+            const issueLabels = buildVerificationFollowupLabels(
+              context.payload.pull_request?.labels || [],
+              { registryPath: './.github/agents/registry.yml', warn: (m) => core.warning(m) },
+            );
+
             const { data: issue } = await withRetry(() => github.rest.issues.create({
               owner: context.repo.owner,
               repo: context.repo.repo,
               title: issueTitle,
               body: issueBody,
-              labels: ['agents:auto-pilot', 'from:verification']
+              labels: issueLabels
             }));
 
             core.info(`Created follow-up issue #${issue.number}`);

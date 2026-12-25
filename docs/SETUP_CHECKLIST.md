@@ -35,8 +35,8 @@ Before starting, ensure you have:
 > you're adding workflow system to an existing repository.
 
 - [ ] Create the consumer repo from your chosen template source:
-  - [ ] Preferred: start from the consumer repo template under `stranske/Workflows/templates/consumer-repo/` (copied into a new repo)
-  - [ ] Alternative: use a dedicated template repo (for example [stranske/Template](https://github.com/stranske/Template)) if your org maintains one
+  - [ ] Preferred: use the GitHub template repo [stranske/Template](https://github.com/stranske/Template). The sync manifest keeps it current, including `scripts/` and `tools/` copied from the Workflows root
+  - [ ] Do not copy `stranske/Workflows/templates/consumer-repo/` on its own. It holds the workflow, docs and `.github/scripts` sources but no `scripts/` or `tools/`: those are delivered from the Workflows root by Maint 68 once the repo is registered
 - [ ] Create via GitHub CLI (the UI "Use this template" path still works too):
   ```bash
   gh repo create stranske/<your-repo> --public --template stranske/Template \
@@ -173,9 +173,7 @@ Create these labels in **Settings** → **Labels** (exact names required):
 | `agent:retry` | `#D93F0B` | Optional recovery-request marker; does not trigger a retry by itself | Operator visibility |
 | `agent:needs-attention` | `#D93F0B` | Agent needs human help | Error recovery |
 | `agents:keepalive` | `#0E8A16` | Enables keepalive automation | PR keepalive loops |
-| `agents:auto-pilot` | `#0052CC` | Triggers end-to-end auto-pilot pipeline | Issue automation |
-| `runner:<agent>` | `#6f42c1` | Optional auto-pilot override (`runner:claude`, etc.) without triggering the issue intake workflow | Issue automation |
-| `agents:decompose` | `#5319E7` | Triggers issue decomposition workflow | Issue planning |
+| `runner:<agent>` | `#6f42c1` | Retired with Auto-Pilot; no live workflow reads it (kept so existing issues keep their label) | Issue automation |
 | `agents:format` | `#5319E7` | Triggers direct issue formatting | Issue formatting |
 | `agents:optimize` | `#5319E7` | Triggers issue analysis/suggestions | Issue optimization |
 | `agents:apply-suggestions` | `#5319E7` | Applies optimizer suggestions | Issue optimization |
@@ -192,9 +190,7 @@ Create each label:
 - [ ] `agent:retry`
 - [ ] `agent:needs-attention`
 - [ ] `agents:keepalive`
-- [ ] `agents:auto-pilot`
 - [ ] `runner:codex` (optional override, repeat per agent)
-- [ ] `agents:decompose`
 - [ ] `agents:format`
 - [ ] `agents:optimize`
 - [ ] `agents:apply-suggestions`
@@ -215,9 +211,7 @@ gh label create "agent:codex" --color "0052CC" --description "Assigns Codex agen
 gh label create "agent:retry" --color "D93F0B" --description "Marks a requested keepalive recovery" --repo "$REPO" 2>/dev/null || echo "agent:retry exists"
 gh label create "agent:needs-attention" --color "D93F0B" --description "Agent needs human help" --repo "$REPO" 2>/dev/null || echo "agent:needs-attention exists"
 gh label create "agents:keepalive" --color "0E8A16" --description "Enables keepalive automation" --repo "$REPO" 2>/dev/null || echo "agents:keepalive exists"
-gh label create "agents:auto-pilot" --color "0052CC" --description "Runs full auto-pilot issue pipeline" --repo "$REPO" 2>/dev/null || echo "agents:auto-pilot exists"
-gh label create "runner:codex" --color "6f42c1" --description "Auto-pilot runner override: codex" --repo "$REPO" 2>/dev/null || echo "runner:codex exists"
-gh label create "agents:decompose" --color "5319E7" --description "Triggers issue decomposition workflow" --repo "$REPO" 2>/dev/null || echo "agents:decompose exists"
+gh label create "runner:codex" --color "6f42c1" --description "Retired runner override: codex" --repo "$REPO" 2>/dev/null || echo "runner:codex exists"
 gh label create "agents:format" --color "5319E7" --description "Formats issue into template" --repo "$REPO" 2>/dev/null || echo "agents:format exists"
 gh label create "agents:optimize" --color "5319E7" --description "Analyzes issue and posts suggestions" --repo "$REPO" 2>/dev/null || echo "agents:optimize exists"
 gh label create "agents:apply-suggestions" --color "5319E7" --description "Applies optimizer suggestions" --repo "$REPO" 2>/dev/null || echo "agents:apply-suggestions exists"
@@ -312,8 +306,8 @@ Add each secret:
 - [ ] `KEEPALIVE_APP_PRIVATE_KEY` — **Required for keepalive parity** - Explicit keepalive app key
 - [ ] `KEEPALIVE_AUTHORITY_SIGNING_KEY` — **Required for terminal authority confirmation** - Dedicated random HMAC key; missing key fails closed to ordinary rechecks
 - [ ] `OPENAI_API_KEY` — Required for verify/decompose/optimizer workflows
-- [ ] `CURSOR_API_KEY` — Optional: required only for `agent:cursor` keepalive, belt and autofix
-- [ ] `META_API_KEY` — Optional: required only for `agent:muse` keepalive, belt and autofix (subscription key; see 3.2.4)
+- [ ] `CURSOR_API_KEY` — Optional: required only for `agent:cursor` keepalive and autofix
+- [ ] `META_API_KEY` — Optional: required only for `agent:muse` keepalive and autofix (subscription key; see 3.2.4)
 - [ ] `CLAUDE_API_STRANSKE` — Required for verify/decompose/optimizer workflows
 - [ ] `CLAUDE_CODE_OAUTH_TOKEN` (or `CLAUDE_AUTH_JSON`) — Required for Claude CLI workflow runs
 
@@ -341,7 +335,8 @@ and neither visible from the value itself:
 ### 3.2.1 Bulk PAT Sync (No Organization Required)
 
 If you manage multiple repositories without GitHub organization secrets, use the
-shared script to fan out PATs from one local source of truth:
+shared script in your local `stranske/Workflows` checkout. From the root of
+that checkout, run the following commands for the receiving repositories.
 
 ```bash
 # 1) Export PAT values once in your local shell
@@ -359,7 +354,7 @@ scripts/sync_pat_secrets.sh \
 Notes:
 - `--verify` validates each token against GitHub API before writing secrets.
 - This avoids per-repo copy/paste while keeping repository-level secrets.
-- Script path: `scripts/sync_pat_secrets.sh`.
+- To preview the target repositories and secret names, use `--dry-run` in place of `--verify`.
 
 ### 3.2.2 Codex CLI Secret (`CODEX_AUTH_JSON`) — Explicit Setup
 
@@ -547,9 +542,6 @@ entry points used by this repository:
 |----------|---------|------------------------|
 | `pr-00-gate.yml` | Required CI and exact-head enforcement | **YES** |
 | `agents-issue-intake.yml` | Assignment-label and manual agent intake | No |
-| `agents-auto-pilot.yml` | End-to-end issue automation | No |
-| `agents-71-codex-belt-dispatcher.yml` | Selects queued Codex work | No |
-| `agents-72-codex-belt-worker-dispatch.yml` | Dispatches the callable worker | No |
 | `agents-80-pr-event-hub.yml` | Routes PR events | **YES** |
 | `agents-81-gate-followups.yml` | Routes Gate events and guarded delivery | **YES** |
 | `agents-keepalive-sweep.yml` | Re-evaluates stalled agent PRs | **YES** |
@@ -573,8 +565,8 @@ entry points used by this repository:
 **Validation checklist:**
 
 - [ ] `agents-issue-intake.yml` exists as the local front door
-- [ ] Auto-Pilot, the Agents 71/72 dispatch path, and 80-81 event routers match the template
-- [ ] The 72 worker and 73 conveyor are recorded as callable-only, not operator entry points
+- [ ] Agents 80 and 81 event routers match the template
+- [ ] The retired Agents 71–73 belt workflows and Auto-Pilot workflow are absent from `.github/workflows/` after managed delivery
 - [ ] The retired consumer orchestrator wrapper is absent
 - [ ] No local bootstrap simulator or draft-PR control is present
 
@@ -1005,7 +997,7 @@ active Agents 81 follow-up route when recovery is due.
 ```text
 ┌─────────────────────┐
 │ Issue Intake /       │  Creates or refreshes a ready PR
-│ Agents Auto-Pilot   │
+│ Shared opener       │
 └──────────┬──────────┘
            │
            ▼
@@ -1132,11 +1124,6 @@ inputs:
 │   └── keepalive-instruction.md
 └── workflows/
     ├── agents-issue-intake.yml
-    ├── agents-auto-pilot.yml
-    ├── agents-71-codex-belt-dispatcher.yml
-    ├── agents-72-codex-belt-worker-dispatch.yml
-    ├── agents-72-codex-belt-worker.yml
-    ├── agents-73-codex-belt-conveyor.yml
     ├── agents-80-pr-event-hub.yml
     ├── agents-81-gate-followups.yml
     ├── agents-keepalive-sweep.yml
@@ -1163,11 +1150,12 @@ inputs:
 
 ## Phase 10: Register for Automatic Sync (Recommended)
 
-> **Critical**: Your repo needs to be registered in **THREE** sync workflows to
-> receive all updates. Missing any of these means missing important updates.
+> **Critical**: Your repo needs to be in the **one** registered-consumer list
+> (§10.1) to receive all updates. Maint 68 (workflows, scripts, docs including
+> `docs/LABELS.md`) and Maint 52 (dev-tool versions) both read that list.
 
 To receive automatic updates when workflow templates, documentation, and tool
-versions change, add your repo to these three workflows:
+versions change, register your repo once (§10.1); the rest of this phase confirms it:
 
 ### 10.1 Workflow & Script Sync
 
@@ -1185,9 +1173,9 @@ versions change, add your repo to these three workflows:
 
 ### 10.2 Label Documentation Sync
 
-2. No separate label-doc repository list is required. `maint-65-sync-label-docs.yml`
-   uses the shared registered-repository helper and copies the consumer-specific
-   `templates/consumer-repo/docs/LABELS.md` source to consumer `docs/LABELS.md`.
+2. No separate label-doc repository list is required. The consumer-specific
+   `templates/consumer-repo/docs/LABELS.md` is a Maint 68 manifest entry, so it
+   reaches consumer `docs/LABELS.md` through the regular Maint 68 sync PR.
 
 - [ ] Confirmed the repo appears in the shared registered-repository output
 - [ ] Confirmed `templates/consumer-repo/docs/LABELS.md` is the label-doc source
@@ -1196,13 +1184,13 @@ versions change, add your repo to these three workflows:
 
 `maint-52-sync-dev-versions.yml` no longer keeps its own repo list. It checks out
 `maint-68-sync-consumer-repos.yml` plus `scripts/list_registered_consumer_repos.py`
-and derives the set from §10.1 (see maint-52 lines ~85-86). The same is true of
-`maint-65-sync-label-docs.yml` (§10.2).
+and derives the set from §10.1 (see maint-52 lines ~85-86). The label guide
+(§10.2) travels with the Maint 68 sync itself.
 
-**So the "THREE workflows" framing above is out of date: there is ONE list
-(§10.1) and two derived consumers.** Corrected 2026-08-21 while onboarding
-`stranske/Orchestrator`, where following the old instruction would have meant
-editing a `REGISTERED_CONSUMER_REPOS` block that no longer exists in maint-52.
+**There is ONE list (§10.1) and one derived consumer.** An earlier
+"THREE workflows" framing was corrected on 2026-08-21 while onboarding
+`stranske/Orchestrator`, where following it would have meant editing a
+`REGISTERED_CONSUMER_REPOS` block that no longer exists in maint-52.
 
 - [ ] Confirmed `maint-52` derives from §10.1 (no separate edit required)
 
@@ -1217,12 +1205,6 @@ gh workflow run "Maint 68 Sync Consumer Repos" \
   -f repos="stranske/<your-repo>" \
   -f dry_run=true
 
-# Test label doc sync
-gh workflow run "Maint 65 Sync Label Docs" \
-  --repo stranske/Workflows \
-  -f repos="stranske/<your-repo>" \
-  -f dry_run=true
-
 # Test version sync
 gh workflow run "Maint 52 Sync Dev Versions" \
   --repo stranske/Workflows \
@@ -1230,7 +1212,7 @@ gh workflow run "Maint 52 Sync Dev Versions" \
   -f dry_run=true
 ```
 
-- [ ] All three sync workflows tested successfully
+- [ ] Both sync workflows (Maint 68 and Maint 52) tested successfully
 
 **Note**: Repos with custom Gate workflows should still be registered—only
 the thin caller workflows are synced, not custom implementations.
@@ -1309,8 +1291,8 @@ kind it is — the distinction matters and both appear in this repo:
 
 Both were got wrong during the Orchestrator onboarding and caught in review:
 
-* **Routing labels go in `.github/labels-core.yml`**, which Maint 69 syncs — not
-  `.github/labels.yml`. Labels added to the latter never reach consumers. This is
+* **Routing labels go in `.github/labels-core.yml`**, which Maint 69 syncs. (The
+  old `.github/labels.yml` never reached consumers and was retired on 2026-11-28.) This is
   also why `refactor`, `cross-repo`, `epic`, `runtime-ac`, `testgen` and
   `tracker:durable` existed on 12 repos by hand but on no newly-onboarded one:
   applying `labels.yml` gave a fresh consumer 41 labels and **none** that

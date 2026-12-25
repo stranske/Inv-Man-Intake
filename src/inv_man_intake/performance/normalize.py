@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from typing import Literal
+from typing import Any, Literal
 
 from inv_man_intake.performance.contracts import (
     PerformancePayload,
@@ -107,6 +107,22 @@ def canonical_date_string(raw_date: DateInput, *, frequency: str | None = None) 
     """Return canonical YYYY-MM-DD representation for a date-like input."""
 
     return normalize_date_input(raw_date, frequency=frequency).isoformat()
+
+
+def normalize_monthly_workbook_metadata(
+    metadata: Mapping[str, Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Re-key workbook row metadata from submitted as_of dates to canonical month-end keys."""
+
+    normalized: dict[str, dict[str, Any]] = {}
+    for raw_as_of, row_meta in metadata.items():
+        period_end = canonical_date_string(raw_as_of, frequency="monthly")
+        if period_end in normalized:
+            raise ValueError(
+                f"monthly workbook metadata normalizes to duplicate period {period_end}"
+            )
+        normalized[period_end] = dict(row_meta)
+    return normalized
 
 
 def normalize_series(series: PerformanceSeries) -> PerformanceSeries:

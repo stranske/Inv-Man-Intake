@@ -15,22 +15,11 @@ const SPECS=Object.freeze({
   admitted:{workflow:'.github/workflows/agents-verify-to-new-pr.yml',job:'collect-correction',step:'Upload admitted correction request',member:'correction-admitted.json'},
   ledger:{workflow:'.github/workflows/agents-verify-to-new-pr.yml',job:'Apply admitted correction',step:'Consume admitted correction',member:'verifier-followup-ledger.ndjson'},
   receipt:{workflow:'.github/workflows/agents-verify-to-new-pr.yml',job:'Apply admitted correction',step:'Consume admitted correction',member:'correction-receipt.json'},
-  formatpause:{workflow:'.github/workflows/agents-auto-pilot.yml',job:'auto-pilot',step:'Execute step - Format (inline)',member:'correction-format-pause.json'},
-  createdpr:{workflow:'.github/workflows/agents-auto-pilot.yml',job:'auto-pilot',step:'Execute step - Create PR',member:'correction-created-pr.json'},
-  redispatch:{workflow:'.github/workflows/agents-auto-pilot.yml',job:'auto-pilot',step:'Re-dispatch for next step',member:'correction-redispatch.json'},
-  formatredispatch:{workflow:'.github/workflows/agents-auto-pilot.yml',job:'format-pause-wakeup',step:'Clear pause and redispatch format step',member:'correction-redispatch.json'},
-  started:{workflow:'.github/workflows/agents-auto-pilot.yml',job:'auto-pilot',step:'Record admitted correction start',member:'correction-started.json'},
 });
 function artifactName(kind,run,attempt,suffix='') {
   need(SPECS[kind] && positive(run) && positive(attempt),'Invalid correction artifact kind/execution');
   need(typeof suffix==='string' && (!suffix || /^[a-f0-9]{64}-r[1-9]\d{0,5}$/.test(suffix)),'Invalid correction artifact suffix');
   return `verifier-correction-${kind}-${run}-${attempt}${suffix?`-${suffix}`:''}`;
-}
-async function runtimeArtifactClient(root) {
-  // root is the trusted runner-temp SDK install, never a request field.
-  const {pathToFileURL}=require('url');
-  const module=await import(pathToFileURL(path.join(root,'node_modules/@actions/artifact/lib/artifact.js')).href);
-  return new module.DefaultArtifactClient();
 }
 async function createArtifactTransport({github,repository,current,artifactClient=null,outputDirectory,clock=()=>new Date()}) {
   need(typeof repository==='string' && /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/.test(repository),'Invalid transport repository');
@@ -246,7 +235,7 @@ async function createArtifactLedger({transport,request,since,admittedProof}) {
   };
   return {read,append,scan,continuationSelector,activeStage};
 }
-module.exports={SPECS,artifactName,runtimeArtifactClient,createArtifactTransport,correctionHistory,createArtifactLedger};
+module.exports={SPECS,artifactName,createArtifactTransport,correctionHistory,createArtifactLedger};
 
 async function guardLegacyCorrection({transport,pr,since}) {
  const {digest}=require('./verification_event');

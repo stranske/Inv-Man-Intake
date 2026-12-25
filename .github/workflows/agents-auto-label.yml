@@ -30,7 +30,6 @@ jobs:
     runs-on: ubuntu-latest
     # Skip issues already routed by agents or machine-managed campaign issues.
     if: |
-      !contains(github.event.issue.labels.*.name, 'agents:auto-pilot') &&
       !contains(github.event.issue.labels.*.name, 'agents:formatted') &&
       !contains(github.event.issue.labels.*.name, 'agents:autofix') &&
       !contains(github.event.issue.labels.*.name, 'agent:codex') &&
@@ -379,6 +378,11 @@ jobs:
               c.body.includes('### 🏷️ Label Suggestions') &&
               c.user.type === 'Bot'
             );
+
+            if (existingComment?.body === body) {
+              core.info('Existing suggestion comment is already up to date');
+              return;
+            }
 
             if (existingComment) {
               // Update existing comment

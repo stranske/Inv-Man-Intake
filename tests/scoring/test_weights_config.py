@@ -207,8 +207,7 @@ def test_unknown_asset_class_rejected_with_launch_class_hint() -> None:
     with pytest.raises(
         ValueError,
         match=(
-            "unknown asset class: real_assets; expected canonical one of: .*; "
-            "accepted aliases: .*"
+            "unknown asset class: real_assets; expected canonical one of: .*; accepted aliases: .*"
         ),
     ):
         normalize_asset_class("real_assets")
@@ -399,3 +398,22 @@ def test_load_weight_registry_rejects_boolean_weight(
 
     with pytest.raises(ValueError, match=f"weight '{component}' must be numeric"):
         load_weight_registry(config_dir)
+
+
+def test_resolve_default_config_dir_handles_shallow_pyodide_path(tmp_path: Path) -> None:
+    """Config dir resolution must not raise IndexError on shallow virtual FS paths."""
+    pyodide_path = Path("/inv_man_intake/scoring/weights.py")
+    expected_fallback = pyodide_path.resolve().parents[-1] / "config" / "scoring_weights"
+    assert weights_module._resolve_default_config_dir(pyodide_path) == expected_fallback
+
+    bundled_root = tmp_path / "bundle"
+    bundled_config = bundled_root / "config" / "scoring_weights"
+    bundled_config.mkdir(parents=True)
+    bundled_module = bundled_root / "inv_man_intake" / "scoring" / "weights.py"
+    assert weights_module._resolve_default_config_dir(bundled_module) == bundled_config.resolve()
+
+    deep_missing_module = tmp_path / "a" / "b" / "c" / "d" / "weights.py"
+    assert (
+        weights_module._resolve_default_config_dir(deep_missing_module)
+        == deep_missing_module.resolve().parents[3] / "config" / "scoring_weights"
+    )

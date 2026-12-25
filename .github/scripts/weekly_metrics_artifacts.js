@@ -19,7 +19,6 @@ const EXACT_METRICS_ARTIFACTS = new Set([
 ]);
 
 const PREFIXED_METRICS_ARTIFACTS = [
-  'autopilot-metrics-',
   'issue-optimizer-metrics-',
   'issue-intake-format-metrics-',
   'codex-cli-freshness-',
@@ -36,6 +35,16 @@ const PATTERNED_METRICS_ARTIFACTS = [
     family: 'bot-comment-auth-coverage-reusable',
     pattern: /^bot-comment-auth-coverage-reusable(?:-[A-Za-z0-9][A-Za-z0-9._-]*)?$/,
   },
+];
+
+// Families this selector reads that no workflow in the fleet uploads (neither
+// Workflows' own workflows nor the consumer template). Their zero means "no
+// producer", not "no activity" (cohesion review A5c). The weekly-metrics test
+// re-derives this list from the workflow files, so it cannot drift silently.
+const NO_PRODUCER_FAMILIES = [
+  'agents-verifier-disposition-metrics',
+  'issue-intake-format-metrics',
+  'issue-optimizer-metrics',
 ];
 
 const PRIORITY_METRICS_FAMILIES = [
@@ -191,6 +200,12 @@ function sortedCountObject(counts) {
   return Object.fromEntries(
     [...counts.entries()].sort((a, b) => a[0].localeCompare(b[0]))
   );
+}
+
+// A declared no-producer family that did turn up an artifact is reported as
+// found, not hidden: that means a producer was added and the list is stale.
+function noProducerFamilies(candidateFamilyCounts = new Map()) {
+  return NO_PRODUCER_FAMILIES.filter((family) => !candidateFamilyCounts.has(family));
 }
 
 function missingPriorityFamilies(candidateFamilyCounts = new Map()) {
@@ -365,6 +380,7 @@ function selectMetricsArtifacts(artifacts = [], options = {}) {
     selected_family_counts: sortedCountObject(familyCounts),
     latest_candidate_by_family: latestCandidateByFamily(candidates),
     missing_priority_families: missingPriorityFamilies(candidateFamilyCounts),
+    no_producer_families: noProducerFamilies(candidateFamilyCounts),
     priority_family_statuses: priorityFamilyStatuses({
       candidates,
       selected,
@@ -409,6 +425,7 @@ function buildSelectionErrorReport(options = {}, error = {}) {
     selected_family_counts: {},
     latest_candidate_by_family: {},
     missing_priority_families: [...PRIORITY_METRICS_FAMILIES],
+    no_producer_families: noProducerFamilies(),
     priority_family_statuses: priorityFamilyStatuses(),
     selected_artifacts: [],
   };
@@ -439,6 +456,8 @@ function formatSelectionMarkdown(report) {
     `- Candidate artifacts: ${report.candidate_count}`,
     `- Selected artifacts: ${report.selected_count}`,
     `- Missing priority families: ${(report.missing_priority_families || []).join(', ') || 'none'}`,
+    `- No producer (nothing in the fleet uploads these, so a zero is not "no activity"): ` +
+      `${(report.no_producer_families || []).join(', ') || 'none'}`,
     `- Ignored: ${report.ignored_old_count} old, ${report.ignored_expired_count} expired, ` +
       `${report.ignored_name_count} non-metrics, ${report.ignored_family_limit_count} over family cap, ` +
       `${report.ignored_total_limit_count} over total cap`,
@@ -448,10 +467,23 @@ function formatSelectionMarkdown(report) {
     lines.push(`- Error: ${report.error_message || 'Unknown artifact selection error'}`);
   }
 
-  if (familyNames.length > 0) {
+  if (report.repo_listing_unavailable) {
+    lines.push(
+      `- Fallback reason: repo_listing_unavailable (HTTP ${report.repo_listing_unavailable.status}, ` +
+      `page ${report.repo_listing_unavailable.page}); using run-scoped priority workflow artifacts.`
+    );
+  }
+
+  const noProducer = (report.no_producer_families || []).filter(
+    (family) => !familyNames.includes(family)
+  );
+  if (familyNames.length > 0 || noProducer.length > 0) {
     lines.push('', '| Artifact family | Candidates | Selected |', '|-----------------|------------|----------|');
     for (const family of familyNames) {
       lines.push(`| ${family} | ${candidateFamilyCounts[family] || 0} | ${selectedFamilyCounts[family] || 0} |`);
+    }
+    for (const family of noProducer) {
+      lines.push(`| ${family} | no producer | no producer |`);
     }
   }
 
@@ -581,16 +613,25 @@ async function collectPriorityWorkflowArtifacts({
   return dedupeArtifacts(artifacts);
 }
 
-async function collectRepoArtifacts({ github, owner, repo, withRetry, options }) {
+async function collectRepoArtifacts({ github, owner, repo, withRetry, options, collectionReport = {} }) {
   const artifacts = [];
   const config = normalizeSelectionOptions(options);
   for (let page = 1; page <= config.max_scan_pages; page += 1) {
-    const response = await withRetry((client) => client.rest.actions.listArtifactsForRepo({
-      owner,
-      repo,
-      per_page: config.per_page,
-      page,
-    }));
+    let response;
+    try {
+      response = await withRetry((client) => client.rest.actions.listArtifactsForRepo({
+        owner,
+        repo,
+        per_page: config.per_page,
+        page,
+      }));
+    } catch (error) {
+      // withRetry rethrows the original HTTP error after exhausting retries.
+      const status = Number(error?.status ?? error?.response?.status);
+      if (!(status >= 500 && status < 600)) throw error;
+      collectionReport.repo_listing_unavailable = { status, page };
+      break;
+    }
     const pageArtifacts = response?.data?.artifacts || [];
     artifacts.push(...pageArtifacts);
     if (pageArtifacts.length < config.per_page) break;
@@ -604,7 +645,10 @@ async function collectRepoArtifacts({ github, owner, repo, withRetry, options })
       break;
     }
   }
-  if (familiesSatisfied(artifacts, PRIORITY_METRICS_FAMILIES, config)) {
+  if (
+    !collectionReport.repo_listing_unavailable &&
+    familiesSatisfied(artifacts, PRIORITY_METRICS_FAMILIES, config)
+  ) {
     return dedupeArtifacts(artifacts);
   }
   const priorityArtifacts = await collectPriorityWorkflowArtifacts({
@@ -657,22 +701,31 @@ function parseArgs(argv = process.argv.slice(2)) {
   return options;
 }
 
-async function main() {
-  const options = parseArgs();
-  const { Octokit } = require('@octokit/rest');
-  const { createTokenAwareRetry } = require('./github-api-with-retry.js');
-  const core = { info: () => {}, warning: console.warn, debug: () => {} };
-  const [owner, repo] = process.env.GITHUB_REPOSITORY.split('/');
-  const github = new Octokit({ auth: process.env.GH_TOKEN || process.env.GITHUB_TOKEN });
-  const { withRetry } = await createTokenAwareRetry({
-    github,
-    core,
-    env: process.env,
-    task: 'agents-weekly-metrics-artifacts',
-    capabilities: ['actions:read'],
+async function main({
+  options = parseArgs(),
+  repository = process.env.GITHUB_REPOSITORY,
+  github,
+  withRetry,
+} = {}) {
+  if (!withRetry) {
+    const { Octokit } = require('@octokit/rest');
+    const { createTokenAwareRetry } = require('./github-api-with-retry.js');
+    const core = { info: () => {}, warning: console.warn, debug: () => {} };
+    github = github || new Octokit({ auth: process.env.GH_TOKEN || process.env.GITHUB_TOKEN });
+    ({ withRetry } = await createTokenAwareRetry({
+      github,
+      core,
+      env: process.env,
+      task: 'agents-weekly-metrics-artifacts',
+      capabilities: ['actions:read'],
+    }));
+  }
+  const [owner, repo] = repository.split('/');
+  const collectionReport = {};
+  const artifacts = await collectRepoArtifacts({
+    github, owner, repo, withRetry, options, collectionReport,
   });
-  const artifacts = await collectRepoArtifacts({ github, owner, repo, withRetry, options });
-  const selection = selectMetricsArtifacts(artifacts, options);
+  const selection = { ...selectMetricsArtifacts(artifacts, options), ...collectionReport };
   fs.writeFileSync(options.output, formatArtifactTsv(selection.selected_artifacts));
   if (selection.selected_artifacts.length > 0) {
     fs.appendFileSync(options.output, '\n');
@@ -682,6 +735,7 @@ async function main() {
     fs.writeFileSync(options.markdown, formatSelectionMarkdown(selection));
   }
   process.stdout.write(`${JSON.stringify(selection, null, 2)}\n`);
+  return selection;
 }
 
 if (require.main === module) {
@@ -715,6 +769,7 @@ module.exports = {
   DEFAULT_MAX_TOTAL,
   DEFAULT_PRIORITY_WORKFLOW_ARTIFACT_PAGES_PER_RUN,
   DEFAULT_PRIORITY_WORKFLOW_RUNS_PER_SOURCE,
+  NO_PRODUCER_FAMILIES,
   PRIORITY_METRICS_FAMILIES,
   PRIORITY_WORKFLOW_ARTIFACT_SOURCE_CANDIDATES,
   PRIORITY_WORKFLOW_ARTIFACT_SOURCES,
@@ -729,7 +784,9 @@ module.exports = {
   formatArtifactTsv,
   formatSelectionMarkdown,
   latestCandidateByFamily,
+  main,
   missingPriorityFamilies,
+  noProducerFamilies,
   normalizeSelectionOptions,
   priorityFamilyStatuses,
   selectMetricsArtifacts,

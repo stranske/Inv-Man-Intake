@@ -11,7 +11,9 @@ from inv_man_intake.extraction.providers.base import ExtractedDocumentResult, Ex
 from inv_man_intake.performance.metrics import PerformanceMetrics
 from inv_man_intake.scoring.explainability import ComponentProvenance
 from inv_man_intake.v1_smoke import (
+    _compare_pdf_annual_return,
     _evidence_backed_score_components,
+    _evidence_backed_scoring_blocking_field_keys,
     _field_component_provenance,
     _parse_aum,
     _score_components,
@@ -401,9 +403,45 @@ def test_evidence_backed_negative_net_return_lowers_risk_adjusted_only() -> None
         assert negative[name] == pytest.approx(baseline[name]), name
 
 
+def test_evidence_backed_signed_leading_decimal_net_return_normalizes_negative() -> None:
+    """Leading-decimal percent tokens must keep sign when fed into risk-adjusted scoring."""
+
+    baseline = _derived_scores()
+    signed_decimal = _derived_scores(
+        extraction=_derived_extraction(**{"performance.net_return_1y": {"value": "-.5%"}})
+    )
+    assert baseline is not None and signed_decimal is not None
+    # sharpe_like=1.2; net_return=-0.005 -> 0.8*0.8 + 0.2*clamp01(0.5-0.005/0.20) = 0.735.
+    assert signed_decimal["risk_adjusted_returns"] == pytest.approx(0.735)
+    assert signed_decimal["risk_adjusted_returns"] < baseline["risk_adjusted_returns"]
+    for name in (
+        "performance_consistency",
+        "operational_quality",
+        "transparency",
+        "team_experience",
+    ):
+        assert signed_decimal[name] == pytest.approx(baseline[name]), name
+
+
+def test_scoring_explainability_contract_documents_percent_token_grammar() -> None:
+    text = Path("docs/contracts/scoring_explainability.md").read_text(encoding="utf-8")
+    assert r"[+-]?[0-9]*\.?[0-9]+\s*%" in text
+    assert "`-.5%` becomes `-0.005`" in text
+    assert "`1.25%` becomes `0.0125`" in text
+
+
 def test_evidence_backed_zero_aum_is_unavailable() -> None:
     extraction = _derived_extraction(**{"operations.aum": {"value": "$0"}})
     assert _derived_scores(extraction=extraction) is None
+
+
+def test_evidence_backed_scoring_blocking_field_keys_flags_invalid_asset_class() -> None:
+    extraction = _derived_extraction(**{"strategy.asset_class": {"value": "banana extra prose"}})
+    blockers = _evidence_backed_scoring_blocking_field_keys(
+        extraction=extraction,
+        metrics=_derived_metrics(),
+    )
+    assert blockers == ("strategy.asset_class",)
 
 
 def test_evidence_backed_components_missing_metrics_is_unavailable() -> None:
@@ -804,6 +842,102 @@ def _call_name(node: ast.expr) -> str:
 
 def _is_orphan_queue_module(module_name: str | None) -> bool:
     return bool(module_name) and module_name.startswith("inv_man_intake.queue.state_machine")
+
+
+def test_evidence_backed_components_withheld_on_annual_return_conflict() -> None:
+    assert (
+        _evidence_backed_score_components(
+            extraction=_derived_extraction(),
+            metrics=_derived_metrics(),
+            workbook_ref="track.xlsx@doc-1",
+            annual_return_conflict=True,
+        )
+        is None
+    )
+
+
+def test_compare_pdf_annual_return_escalates_non_comparable_shapes() -> None:
+    from datetime import date
+
+    from inv_man_intake.data.models import Document
+    from inv_man_intake.performance.contracts import PerformancePoint, PerformanceSeries
+
+    pdf_doc = Document(
+        document_id="pkg:doc:0",
+        fund_id="fund_1",
+        file_name="deck.pdf",
+        file_hash="a" * 64,
+        received_at="2025-01-01T00:00:00Z",
+        version_date="2025-01-01",
+        source_channel="upload",
+        created_at="2025-01-01T00:00:00Z",
+    )
+    wb_doc = Document(
+        document_id="pkg:doc:1",
+        fund_id="fund_1",
+        file_name="track.xlsx",
+        file_hash="b" * 64,
+        received_at="2025-01-01T00:00:00Z",
+        version_date="2025-01-01",
+        source_channel="upload",
+        created_at="2025-01-01T00:00:00Z",
+    )
+    # 12 points with a missing month gap inside the trailing 12-row window.
+    gapped_points = tuple(
+        PerformancePoint(as_of=date(2024, m, 28), value=0.006) for m in range(1, 13) if m != 6
+    ) + (
+        PerformancePoint(as_of=date(2025, 1, 31), value=0.006),
+    )
+    gapped_series = PerformanceSeries("monthly", gapped_points)
+
+    gapped = _compare_pdf_annual_return(
+        workbook_series=gapped_series,
+        workbook_monthly_metadata=None,
+        primary_document=pdf_doc,
+        primary_content=b"Net Return 1Y: 7.4%",
+        primary_extraction=_derived_extraction(**{"performance.net_return_1y": {"value": "7.4%"}}),
+        workbook_document=wb_doc,
+    )
+    assert gapped["status"] == "non_comparable"
+    assert gapped["reason"] == "non_contiguous_workbook_window"
+    assert gapped["escalate"] is True
+
+    contiguous_points = tuple(
+        PerformancePoint(as_of=date(2024, m, 28), value=0.006) for m in range(1, 13)
+    )
+    contiguous_series = PerformanceSeries("monthly", contiguous_points)
+
+    unparseable = _compare_pdf_annual_return(
+        workbook_series=contiguous_series,
+        workbook_monthly_metadata=None,
+        primary_document=pdf_doc,
+        primary_content=b"Net Return 1Y: n/a",
+        primary_extraction=_derived_extraction(**{"performance.net_return_1y": {"value": "n/a"}}),
+        workbook_document=wb_doc,
+    )
+    assert unparseable["status"] == "non_comparable"
+    assert unparseable["reason"] == "unparseable_deck_annual_return"
+    assert unparseable["escalate"] is True
+
+    mixed_metadata = {
+        date(2024, m, 28).isoformat(): {"return_basis": "net" if m <= 6 else "gross"}
+        for m in range(1, 13)
+    }
+    # Normalize metadata keys to month-end like the production pipeline does.
+    from inv_man_intake.performance.normalize import normalize_monthly_workbook_metadata
+
+    mixed = _compare_pdf_annual_return(
+        workbook_series=contiguous_series,
+        workbook_monthly_metadata=normalize_monthly_workbook_metadata(mixed_metadata),
+        primary_document=pdf_doc,
+        primary_content=b"Net Return 1Y: 7.4%",
+        primary_extraction=_derived_extraction(**{"performance.net_return_1y": {"value": "7.4%"}}),
+        workbook_document=wb_doc,
+    )
+    assert mixed["status"] == "non_comparable"
+    assert mixed["reason"] == "gross_vs_net_mismatch"
+    assert mixed["workbook_basis"] == "mixed"
+    assert mixed["escalate"] is True
 
 
 def _missing_persistence_args(call_name: str, node: ast.Call) -> set[str]:

@@ -329,8 +329,7 @@ def test_document_id_collision_with_different_source_channel_raises(tmp_path: Pa
     with pytest.raises(
         ValueError,
         match=(
-            "document_id='source_shared_doc_id' collision: "
-            "source_channel='email'->'portal_upload'"
+            "document_id='source_shared_doc_id' collision: source_channel='email'->'portal_upload'"
         ),
     ):
         register_intake_bundle_file(
