@@ -1587,6 +1587,9 @@ def _write_score_bundle(
 
 
 def _run_score(bundle_path: Path, output_dir: Path) -> dict:
+    from tests.conftest import ensure_extraction_doc_lineage
+
+    ensure_extraction_doc_lineage()
     assert main([str(bundle_path), "--out", str(output_dir)]) == 0
     return json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
 
