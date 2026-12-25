@@ -389,6 +389,9 @@ def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
         if confirmation.note is not None:
             confirmation_payload["note"] = confirmation.note
         explainability["operator_confirmation"] = confirmation_payload
+        if artifacts.normalized is not None and artifacts.normalized.missing_months:
+            confirmed_missing = [month.isoformat() for month in artifacts.normalized.missing_months]
+            explainability["confirmed_missing_months"] = confirmed_missing
 
     performance = dict(artifacts.performance)
     if artifacts.normalized is not None and artifacts.performance_workbook is not None:
@@ -411,6 +414,16 @@ def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
     if artifacts.operator_confirmation_rejection is not None:
         warnings.append(
             f"operator_confirmation:rejected:{artifacts.operator_confirmation_rejection}"
+        )
+    if (
+        score is not None
+        and artifacts.operator_confirmation is not None
+        and artifacts.normalized is not None
+        and artifacts.normalized.missing_months
+    ):
+        warnings.append(
+            "performance:confirmed_missing_months:"
+            + ",".join(month.isoformat() for month in artifacts.normalized.missing_months)
         )
 
     facts: list[dict[str, Any]] = []

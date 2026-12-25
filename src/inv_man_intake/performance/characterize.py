@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Literal
 
@@ -172,6 +172,15 @@ def gate_scoring_submission(
     return submission
 
 
+def _missing_month_evidence(missing_months: tuple[date, ...]) -> tuple[str, ...]:
+    """Stable queue/run evidence tokens for each gap month (month-end ISO dates)."""
+
+    return (
+        f"missing_months:{len(missing_months)}",
+        *(f"missing_month:{month.isoformat()}" for month in missing_months),
+    )
+
+
 def _deterministic_characterization(
     *,
     series: PerformanceSeries,
@@ -186,7 +195,7 @@ def _deterministic_characterization(
     missing_months = detect_missing_months(series) if series.frequency == "monthly" else ()
     if missing_months:
         matched_tags.append("backfilled")
-        evidence = (*evidence, f"missing_months:{len(missing_months)}")
+        evidence = (*evidence, *_missing_month_evidence(missing_months))
     tag = _highest_priority_tag(matched_tags)
     if tag is None:
         return SeriesCharacterization(
