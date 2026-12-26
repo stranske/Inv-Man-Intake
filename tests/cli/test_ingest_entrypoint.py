@@ -2162,21 +2162,29 @@ def test_ingest_eur_workbook_requires_currency_confirmation(tmp_path: Path) -> N
 
 def test_ingest_eur_aum_blocks_scoring_with_currency_warning(tmp_path: Path) -> None:
     """Non-USD AUM must not feed USD-comparable operational_quality without conversion (#1197)."""
+    from inv_man_intake.workflow_validation import load_validation_queue
+
     bundle = _write_score_bundle(
         tmp_path,
         name="bundle-eur-aum",
         pdf_replacements=((b"$1.2bn", b"EUR 1.2bn"),),
     )
-    run = _run_score(bundle, tmp_path / "out-eur-aum")
+    output_dir = tmp_path / "out-eur-aum"
+    run = _run_score(bundle, output_dir)
     aum_field = next(f for f in run["fields"] if f["key"] == "operations.aum")
     assert aum_field["value"] == "EUR 1.2bn"
     assert run["final_score"] is None
     assert run["explainability"]["reason"] == "evidence_backed_score_components_unavailable"
     assert any(w["code"] == "scoring:currency_not_converted" for w in run["warnings"])
+    queue_items = load_validation_queue(output_dir / "validation-queue.json")
+    assert [item.escalation_reason for item in queue_items] == ["evidence_backed_scoring_blocked"]
+    assert queue_items[0].details == {"blocking_field_keys": ["operations.aum"]}
 
 
 def test_ingest_eur_workbook_and_aum_emit_single_currency_warning(tmp_path: Path) -> None:
     """When both workbook and AUM are non-USD, emit one currency-not-converted warning (#1197)."""
+    from inv_man_intake.workflow_validation import load_validation_queue
+
     eur_rows = [(as_of, value, "net", "EUR") for as_of, value in _SCORE_ROWS]
     bundle = _write_score_bundle(
         tmp_path,
@@ -2186,12 +2194,249 @@ def test_ingest_eur_workbook_and_aum_emit_single_currency_warning(tmp_path: Path
         include_return_basis=True,
         include_currency=True,
     )
-    run = _run_score(bundle, tmp_path / "out-eur-combined")
+    output_dir = tmp_path / "out-eur-combined"
+    run = _run_score(bundle, output_dir)
     assert run["final_score"] is None
     currency_warnings = [
         w for w in run["warnings"] if w["code"] == "scoring:currency_not_converted"
     ]
     assert len(currency_warnings) == 1
+    queue_items = load_validation_queue(output_dir / "validation-queue.json")
+    assert [item.escalation_reason for item in queue_items] == [
+        "evidence_backed_scoring_blocked",
+        "operator_confirmation_required",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("expected_aum", "aum_pdf_bytes", "eur_workbook"),
+    [
+        pytest.param("EUR 1.2bn", b"EUR 1.2bn", False, id="eur-code-aum-only"),
+        pytest.param("€1.2bn", b"\x801.2bn", False, id="euro-symbol-aum-only"),
+        pytest.param("EUR 1.2bn", b"EUR 1.2bn", True, id="eur-workbook-and-code-aum"),
+        pytest.param("€1.2bn", b"\x801.2bn", True, id="eur-workbook-and-euro-symbol-aum"),
+    ],
+)
+def test_ingest_non_usd_aum_enqueues_operator_review_items(
+    tmp_path: Path,
+    expected_aum: str,
+    aum_pdf_bytes: bytes,
+    eur_workbook: bool,
+) -> None:
+    """Non-USD AUM (with or without EUR workbook returns) must populate validation-queue.json (#1212)."""
+    from inv_man_intake.workflow_validation import load_validation_queue, queue_replay_key
+
+    rows = (
+        [(as_of, value, "net", "EUR") for as_of, value in _SCORE_ROWS]
+        if eur_workbook
+        else list(_SCORE_ROWS)
+    )
+    bundle = _write_score_bundle(
+        tmp_path,
+        name="bundle-non-usd-aum-queue",
+        rows=rows,
+        pdf_replacements=((b"$1.2bn", aum_pdf_bytes),),
+        include_return_basis=eur_workbook,
+        include_currency=eur_workbook,
+    )
+    output_dir = tmp_path / "out-non-usd-aum-queue"
+    run = _run_score(bundle, output_dir)
+
+    aum_field = next(f for f in run["fields"] if f["key"] == "operations.aum")
+    assert aum_field["value"] == expected_aum
+    assert run["final_score"] is None
+    assert run["explainability"]["status"] == "unavailable"
+    assert run["explainability"]["reason"] == "evidence_backed_score_components_unavailable"
+    currency_warnings = [
+        w for w in run["warnings"] if w["code"] == "scoring:currency_not_converted"
+    ]
+    assert len(currency_warnings) == 1
+
+    queue_items = load_validation_queue(output_dir / "validation-queue.json")
+    assert queue_items, "validation-queue.json must not be empty when non-USD AUM blocks scoring"
+    by_reason = {item.escalation_reason: item for item in queue_items}
+
+    package_id = run["inputs"]["package_id"]
+    assert "evidence_backed_scoring_blocked" in by_reason
+    blocked_item = by_reason["evidence_backed_scoring_blocked"]
+    assert blocked_item.state == "pending_triage"
+    assert blocked_item.item_id == queue_replay_key(package_id, "evidence_backed_scoring_blocked")
+    assert blocked_item.details is not None
+    assert blocked_item.details["blocking_field_keys"] == ["operations.aum"]
+
+    if eur_workbook:
+        assert "operator_confirmation_required" in by_reason
+        confirm_item = by_reason["operator_confirmation_required"]
+        assert confirm_item.state == "pending_triage"
+        assert confirm_item.item_id == queue_replay_key(
+            package_id, "operator_confirmation_required"
+        )
+        assert confirm_item.details is not None
+        assert confirm_item.details["tag"] == "currency_noted"
+        assert "workbook_currency:EUR" in confirm_item.details["evidence"]
+        evidence_hash = confirm_item.details["evidence_hash"]
+        assert isinstance(evidence_hash, str) and evidence_hash.startswith("sha256:")
+    else:
+        assert list(by_reason) == ["evidence_backed_scoring_blocked"]
+
+
+def test_ingest_eur_workbook_and_non_usd_aum_confirmation_retains_aum_blocker(
+    tmp_path: Path,
+) -> None:
+    """Confirming a EUR workbook clears its item while non-USD AUM keeps scoring blocked (#1212)."""
+    from inv_man_intake.workflow_validation import load_validation_queue
+
+    eur_rows = [(as_of, value, "net", "EUR") for as_of, value in _SCORE_ROWS]
+    bundle = _write_score_bundle(
+        tmp_path,
+        name="bundle-eur-confirm-non-usd-aum",
+        rows=eur_rows,
+        pdf_replacements=((b"$1.2bn", b"\x801.2bn"),),
+        include_return_basis=True,
+        include_currency=True,
+    )
+    first_out = tmp_path / "out-first"
+    first_run = _run_score(bundle, first_out)
+    assert first_run["final_score"] is None
+    first_queue = {
+        item.escalation_reason: item
+        for item in load_validation_queue(first_out / "validation-queue.json")
+    }
+    assert set(first_queue) == {
+        "evidence_backed_scoring_blocked",
+        "operator_confirmation_required",
+    }
+    confirm_item = first_queue["operator_confirmation_required"]
+    assert confirm_item.details is not None
+    evidence_hash = str(confirm_item.details["evidence_hash"])
+
+    valid_confirmation = _write_operator_confirmation(
+        tmp_path / "confirm-valid.json",
+        package_id=confirm_item.package_id,
+        evidence_hash=evidence_hash,
+    )
+    confirmed_out = tmp_path / "out-confirmed"
+    assert (
+        main(
+            [
+                str(bundle),
+                "--out",
+                str(confirmed_out),
+                "--operator-confirmation",
+                str(valid_confirmation),
+            ]
+        )
+        == 0
+    )
+    confirmed_run = json.loads((confirmed_out / "run.json").read_text(encoding="utf-8"))
+    assert confirmed_run["final_score"] is None
+    assert any(w["code"] == "scoring:currency_not_converted" for w in confirmed_run["warnings"])
+    confirmed_queue = load_validation_queue(confirmed_out / "validation-queue.json")
+    assert [item.escalation_reason for item in confirmed_queue] == [
+        "evidence_backed_scoring_blocked"
+    ]
+    assert confirmed_queue[0].details == {"blocking_field_keys": ["operations.aum"]}
+
+    stale_confirmation = _write_operator_confirmation(
+        tmp_path / "confirm-stale.json",
+        package_id=confirm_item.package_id,
+        evidence_hash="sha256:" + "0" * 64,
+    )
+    stale_out = tmp_path / "out-stale"
+    assert (
+        main(
+            [
+                str(bundle),
+                "--out",
+                str(stale_out),
+                "--operator-confirmation",
+                str(stale_confirmation),
+            ]
+        )
+        == 0
+    )
+    stale_run = json.loads((stale_out / "run.json").read_text(encoding="utf-8"))
+    assert stale_run["final_score"] is None
+    assert any(
+        w["code"] == "operator_confirmation:rejected:evidence_hash_mismatch"
+        for w in stale_run["warnings"]
+    )
+    stale_reasons = {
+        item.escalation_reason
+        for item in load_validation_queue(stale_out / "validation-queue.json")
+    }
+    assert stale_reasons == {
+        "evidence_backed_scoring_blocked",
+        "operator_confirmation_required",
+    }
+
+
+def test_ingest_non_usd_aum_deliberate_break_without_queue_handling_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deliberate-break guard (#1212): removing either queue fix fails acceptance."""
+
+    def pre_fix_blocking_field_keys(*, extraction: object, metrics: object) -> tuple[str, ...]:
+        del extraction, metrics
+        return ()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            v1_smoke,
+            "_evidence_backed_scoring_blocking_field_keys",
+            pre_fix_blocking_field_keys,
+        )
+        with pytest.raises(AssertionError, match="validation-queue.json must not be empty"):
+            test_ingest_non_usd_aum_enqueues_operator_review_items(
+                tmp_path / "aum-only",
+                expected_aum="EUR 1.2bn",
+                aum_pdf_bytes=b"EUR 1.2bn",
+                eur_workbook=False,
+            )
+        with pytest.raises(AssertionError, match="evidence_backed_scoring_blocked"):
+            test_ingest_non_usd_aum_enqueues_operator_review_items(
+                tmp_path / "eur-workbook-and-aum",
+                expected_aum="€1.2bn",
+                aum_pdf_bytes=b"\x801.2bn",
+                eur_workbook=True,
+            )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            v1_smoke,
+            "_append_operator_confirmation_item",
+            lambda queue_items, **_: queue_items,
+        )
+        with pytest.raises(AssertionError, match="operator_confirmation_required"):
+            test_ingest_non_usd_aum_enqueues_operator_review_items(
+                tmp_path / "missing-operator-confirm",
+                expected_aum="EUR 1.2bn",
+                aum_pdf_bytes=b"EUR 1.2bn",
+                eur_workbook=True,
+            )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            v1_smoke,
+            "_evidence_backed_scoring_blocking_field_keys",
+            pre_fix_blocking_field_keys,
+        )
+        patch.setattr(
+            v1_smoke,
+            "_append_operator_confirmation_item",
+            lambda queue_items, **_: queue_items,
+        )
+        with pytest.raises(AssertionError, match="validation-queue.json must not be empty"):
+            test_ingest_non_usd_aum_enqueues_operator_review_items(
+                tmp_path / "both-fixes-absent",
+                expected_aum="€1.2bn",
+                aum_pdf_bytes=b"\x801.2bn",
+                eur_workbook=True,
+            )
+        with pytest.raises(AssertionError):
+            test_ingest_eur_workbook_and_aum_emit_single_currency_warning(
+                tmp_path / "both-fixes-absent-combined"
+            )
 
 
 def test_ingest_eur_aum_deliberate_break_without_currency_gate_fails(

@@ -499,6 +499,27 @@ def test_evidence_backed_scoring_blocking_field_keys_flags_invalid_asset_class()
     assert blockers == ("strategy.asset_class",)
 
 
+@pytest.mark.parametrize(
+    ("aum_value", "expected_blockers"),
+    [
+        ("$1.2bn", ()),
+        ("USD 1.2bn", ()),
+        ("EUR 1.2bn", ("operations.aum",)),
+        ("€1.2bn", ("operations.aum",)),
+        ("GBP 500m", ("operations.aum",)),
+    ],
+)
+def test_evidence_backed_scoring_blocking_field_keys_flags_non_usd_aum(
+    aum_value: str, expected_blockers: tuple[str, ...]
+) -> None:
+    extraction = _derived_extraction(**{"operations.aum": {"value": aum_value}})
+    blockers = _evidence_backed_scoring_blocking_field_keys(
+        extraction=extraction,
+        metrics=_derived_metrics(),
+    )
+    assert blockers == expected_blockers
+
+
 def test_evidence_backed_components_missing_metrics_is_unavailable() -> None:
     derived = _evidence_backed_score_components(
         extraction=_derived_extraction(), metrics=None, workbook_ref="track.xlsx@doc-1"
