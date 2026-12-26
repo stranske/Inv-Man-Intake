@@ -225,6 +225,19 @@ def test_stepped_management_fee_facts_use_distinct_variable_ids() -> None:
     assert fact1["value"] == 0.0125
 
 
+def test_management_fee_schedule_regex_rejects_non_period_label2() -> None:
+    """Schedule regex must not treat unrelated ``and <rate>`` prose as tier-two label2."""
+
+    from inv_man_intake.extraction.providers.primary import _MANAGEMENT_FEE_SCHEDULE_RE
+
+    text = (
+        "Management Fee: 1.25% during the life of the fund and "
+        "8.5% preferred return applies to distributions."
+    )
+    # Deliberate break: widening label2 to free prose makes this match.
+    assert _MANAGEMENT_FEE_SCHEDULE_RE.search(text) is None
+
+
 def test_flat_management_fee_schedule_parse_does_not_emit_steps() -> None:
     from inv_man_intake.extraction.providers.primary import (
         PrimaryRegexExtractionProvider,
