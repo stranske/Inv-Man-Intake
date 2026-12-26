@@ -62,6 +62,18 @@ def _stepped_fee_pdf_bytes() -> bytes:
     return stream.getvalue()
 
 
+def _stepped_fee_split_page_pdf_bytes() -> bytes:
+    from reportlab.pdfgen import canvas
+
+    stream = BytesIO()
+    pdf = canvas.Canvas(stream)
+    pdf.drawString(72, 720, "Management Fee: 1.75% during the Commitment Period and")
+    pdf.showPage()
+    pdf.drawString(72, 720, "1.25% thereafter")
+    pdf.save()
+    return stream.getvalue()
+
+
 def _stage_stepped_fee_bundle(tmp_path: Path) -> Path:
     bundle_path = stage_headless_reference_bundle(tmp_path)
     pdf_path = bundle_path.parent / "summit_arc_investment_update.pdf"
@@ -112,6 +124,27 @@ def test_stepped_fee_emits_two_distinct_management_fee_facts(tmp_path: Path) -> 
     assert by_step[0]["variable_id"] != by_step[1]["variable_id"]
     assert by_step[0]["evidence"]["excerpt"] == "1.75% during the Commitment Period"
     assert by_step[1]["evidence"]["excerpt"] == "1.25% thereafter"
+
+    rerun_dir = tmp_path / "rerun"
+    run_pipeline(bundle_path, output_dir=rerun_dir)
+    assert (output_dir / "facts.json").read_bytes() == (rerun_dir / "facts.json").read_bytes()
+
+
+@_NEEDS_EXTRACTION
+def test_stepped_fee_split_page_emits_both_tiers_with_page_locators(tmp_path: Path) -> None:
+    bundle_path = stage_headless_reference_bundle(tmp_path)
+    pdf_path = bundle_path.parent / "summit_arc_investment_update.pdf"
+    pdf_path.write_bytes(_stepped_fee_split_page_pdf_bytes())
+    output_dir = tmp_path / "out"
+    run_pipeline(bundle_path, output_dir=output_dir)
+
+    fee_facts = _management_fee_facts(output_dir)
+    assert len(fee_facts) == 2
+    by_step = {int(fact["step"]): fact for fact in fee_facts}
+    assert by_step[0]["step_label"] == "during the Commitment Period"
+    assert by_step[1]["step_label"] == "thereafter"
+    assert by_step[0]["evidence"]["locator"]["page"] == 0
+    assert by_step[1]["evidence"]["locator"]["page"] == 1
 
     rerun_dir = tmp_path / "rerun"
     run_pipeline(bundle_path, output_dir=rerun_dir)

@@ -145,6 +145,87 @@ def test_adapter_preserves_stepped_management_fee_schedule() -> None:
     assert fee_fields[0].location.bbox == (1, 2, 3, 4)
 
 
+def test_adapter_stepped_management_fee_rejects_preferred_return_as_second_tier() -> None:
+    """Regression: label2 must not treat unrelated ``and <rate>`` prose as a fee tier."""
+
+    from inv_man_intake.extraction.providers.primary import (
+        management_fee_schedule_step,
+        parse_management_fee_schedule,
+    )
+
+    span_text = (
+        "Management Fee: 1.25% during the life of the fund and "
+        "8.5% preferred return applies to distributions."
+    )
+    assert parse_management_fee_schedule(span_text) is None
+
+    document = _Document(
+        spans=[_Span(span_text, 1, (1, 2, 3, 4))],
+        coverage=_Coverage(1, 0, 0),
+    )
+    provider = DocLineageExtractionProvider(
+        extractor=lambda *_args, **_kwargs: document,
+        cache_factory=lambda: object(),
+    )
+    result = provider.extract("doc-preferred-return", b"%PDF-test")
+    fee_fields = [field for field in result.fields if field.key == "terms.management_fee"]
+    steps = [management_fee_schedule_step(field) for field in fee_fields]
+    assert steps.count((1, "preferred return applies to distributions")) == 0
+    assert all(step is None or step[0] != 1 for step in steps)
+
+
+def test_adapter_stepped_management_fee_label_and_snippet_stop_at_tier() -> None:
+    document = _Document(
+        spans=[
+            _Span(
+                "Management Fee: 1.25% during the life of the fund and 1.25% thereafter\n"
+                "Net return 1y: 8.5%",
+                1,
+                (1, 2, 3, 4),
+            ),
+        ],
+        coverage=_Coverage(1, 0, 0),
+    )
+    provider = DocLineageExtractionProvider(
+        extractor=lambda *_args, **_kwargs: document,
+        cache_factory=lambda: object(),
+    )
+    result = provider.extract("doc-tier-label-cap", b"%PDF-test")
+    fee_fields = [field for field in result.fields if field.key == "terms.management_fee"]
+    assert len(fee_fields) == 2
+    by_snippet = {field.snippet: field for field in fee_fields}
+    tier_two = by_snippet["1.25% thereafter"]
+    from inv_man_intake.extraction.providers.primary import management_fee_schedule_step
+
+    assert management_fee_schedule_step(tier_two) == (1, "thereafter")
+
+
+def test_adapter_split_span_stepped_management_fee_emits_per_span_provenance() -> None:
+    document = _Document(
+        spans=[
+            _Span(
+                "Management Fee: 1.75% during the Commitment Period and",
+                1,
+                (1, 2, 3, 4),
+            ),
+            _Span("1.25% thereafter", 2, (5, 6, 7, 8)),
+        ],
+        coverage=_Coverage(2, 0, 0),
+    )
+    provider = DocLineageExtractionProvider(
+        extractor=lambda *_args, **_kwargs: document,
+        cache_factory=lambda: object(),
+    )
+    result = provider.extract("doc-split-span", b"%PDF-test")
+    fee_fields = [field for field in result.fields if field.key == "terms.management_fee"]
+    assert len(fee_fields) == 2
+    by_page = {field.source_page: field for field in fee_fields}
+    assert by_page[1].value == "1.75%"
+    assert by_page[1].location.bbox == (1, 2, 3, 4)
+    assert by_page[2].value == "1.25%"
+    assert by_page[2].location.bbox == (5, 6, 7, 8)
+
+
 def test_adapter_ignores_unrelated_percentages_near_fee_text() -> None:
     document = _Document(
         spans=[

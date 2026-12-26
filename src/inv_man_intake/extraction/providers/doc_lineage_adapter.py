@@ -16,8 +16,10 @@ from inv_man_intake.extraction.providers.base import (
 )
 from inv_man_intake.extraction.providers.primary import (
     PrimaryRegexExtractionProvider,
+    build_management_fee_schedule_fields,
     cap_categorical_field_value,
     management_fee_dedup_key,
+    parse_management_fee_schedule_across_spans,
 )
 
 _FIELD_LABELS = (
@@ -86,7 +88,10 @@ class DocLineageExtractionProvider:
         for span in document.spans:
             if not isinstance(span.page, int) or isinstance(span.page, bool) or span.page < 1:
                 raise ValueError("Doc-Lineage returned an invalid PDF page pointer")
-        for span in sorted(document.spans, key=lambda item: item.page):
+        ordered_spans = sorted(document.spans, key=lambda item: item.page)
+        span_index = 0
+        while span_index < len(ordered_spans):
+            span = ordered_spans[span_index]
             location = SourceLocation(
                 source_doc_id=source_doc_id,
                 source_page=span.page,
@@ -95,6 +100,47 @@ class DocLineageExtractionProvider:
             # Upstream normalizes a page into one line. Restore boundaries before
             # the existing field parser so free-text values stop at the next label.
             delimited = _FIELD_BOUNDARY.sub("\n", span.text)
+            if span_index + 1 < len(ordered_spans):
+                next_span = ordered_spans[span_index + 1]
+                next_delimited = _FIELD_BOUNDARY.sub("\n", next_span.text)
+                schedule_entries = parse_management_fee_schedule_across_spans(
+                    delimited, next_delimited
+                )
+                if schedule_entries is not None:
+                    next_location = SourceLocation(
+                        source_doc_id=source_doc_id,
+                        source_page=next_span.page,
+                        bbox=next_span.bbox,
+                    )
+                    for schedule_field in build_management_fee_schedule_fields(
+                        schedule_entries,
+                        source_doc_id=source_doc_id,
+                        method=f"{self.name}:{span.source}",
+                        pages=(span.page, next_span.page),
+                        locations=(location, next_location),
+                    ):
+                        dedup_key = management_fee_dedup_key(schedule_field)
+                        if dedup_key in seen_keys:
+                            continue
+                        seen_keys.add(dedup_key)
+                        fields.append(
+                            ExtractedField(
+                                key=schedule_field.key,
+                                value=cap_categorical_field_value(
+                                    schedule_field.key, schedule_field.value
+                                ),
+                                confidence=schedule_field.confidence,
+                                source_doc_id=source_doc_id,
+                                source_page=schedule_field.source_page,
+                                method=schedule_field.method,
+                                location=schedule_field.location,
+                                snippet=schedule_field.snippet,
+                                snippet_metadata=schedule_field.snippet_metadata,
+                            )
+                        )
+                    span_index += 2
+                    continue
+
             parsed = self._field_extractor.extract(source_doc_id, delimited.encode("utf-8"))
             for field in parsed.fields:
                 dedup_key = management_fee_dedup_key(field)
@@ -114,6 +160,7 @@ class DocLineageExtractionProvider:
                         snippet_metadata=field.snippet_metadata,
                     )
                 )
+            span_index += 1
 
         result = ExtractedDocumentResult(
             source_doc_id=source_doc_id,
