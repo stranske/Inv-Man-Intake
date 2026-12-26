@@ -225,9 +225,27 @@ def test_stepped_management_fee_facts_use_distinct_variable_ids() -> None:
     assert fact1["value"] == 0.0125
 
 
+def test_management_fee_schedule_regex_rejects_non_period_label2() -> None:
+    """Schedule regex must not treat unrelated ``and <rate>`` prose as tier-two label2."""
+
+    from inv_man_intake.extraction.providers.primary import (
+        _MANAGEMENT_FEE_SCHEDULE_RE,
+        parse_management_fee_schedule,
+    )
+
+    text = (
+        "Management Fee: 1.25% during the life of the fund and "
+        "8.5% preferred return applies to distributions."
+    )
+    # Deliberate break: widening label2 to free prose makes this match.
+    assert _MANAGEMENT_FEE_SCHEDULE_RE.search(text) is None
+    assert parse_management_fee_schedule(text) is None
+
+
 def test_flat_management_fee_schedule_parse_does_not_emit_steps() -> None:
     from inv_man_intake.extraction.providers.primary import (
         PrimaryRegexExtractionProvider,
+        management_fee_schedule_step,
         parse_management_fee_schedule,
     )
 
@@ -238,6 +256,34 @@ def test_flat_management_fee_schedule_parse_does_not_emit_steps() -> None:
         )
         is None
     )
+    assert (
+        parse_management_fee_schedule(
+            "Management Fee: 1.25% during the life of the fund and "
+            "8.5% preferred return applies to distributions."
+        )
+        is None
+    )
+
+    newline_schedule = parse_management_fee_schedule(
+        "Management Fee: 1.25% during the life of the fund and 1.25% thereafter\n"
+        "Net return 1y: 8.5%"
+    )
+    assert newline_schedule is not None
+    assert newline_schedule[1].step_label == "thereafter"
+    assert newline_schedule[1].snippet == "1.25% thereafter"
+
+    result_pref = PrimaryRegexExtractionProvider().extract(
+        "doc-preferred-return",
+        (
+            b"Management Fee: 1.25% during the life of the fund and "
+            b"8.5% preferred return applies to distributions."
+        ),
+    )
+    for field in result_pref.fields:
+        if field.key != "terms.management_fee":
+            continue
+        step = management_fee_schedule_step(field)
+        assert step is None or step[0] != 1
 
     result = PrimaryRegexExtractionProvider().extract(
         "doc-flat",

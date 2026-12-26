@@ -31,15 +31,60 @@ class ManagementFeeScheduleEntry:
 
 _CATEGORICAL_FIELD_KEYS = frozenset({"strategy.asset_class"})
 
+_FIELD_BOUNDARY_LABELS = (
+    "manager",
+    "strategy asset class",
+    "management fee",
+    "performance fee",
+    "net return 1y",
+    "aum",
+    "key person risk",
+    "strategy",
+    "benchmark",
+)
+_FIELD_BOUNDARY = re.compile(
+    r"\s+(?=(?:" + "|".join(re.escape(label) for label in _FIELD_BOUNDARY_LABELS) + r")\s*[:\-])",
+    re.IGNORECASE,
+)
+
+_MANAGEMENT_FEE_PERIOD_LABEL2 = (
+    r"thereafter" r"|(?:during|after|following)\s+the\s+(?:[A-Za-z]+(?:\s+[A-Za-z]+)*)"
+)
+
 _MANAGEMENT_FEE_SCHEDULE_RE = re.compile(
     r"management\s+fee\s*[:\-]?\s*"
     r"(?P<rate1>[0-9]+(?:\.[0-9]+)?%)\s+"
-    r"(?P<label1>during\s+the\s+.+?)\s+"
+    r"(?P<label1>during\s+the\s+(?:[^%\r\n]+?))\s+"
     r"and\s+"
     r"(?P<rate2>[0-9]+(?:\.[0-9]+)?%)\s+"
-    r"(?P<label2>[A-Za-z]+(?:\s+[A-Za-z]+)*)",
+    r"(?P<label2>" + _MANAGEMENT_FEE_PERIOD_LABEL2 + r")(?![A-Za-z])",
     re.IGNORECASE,
 )
+
+_MANAGEMENT_FEE_SCHEDULE_PARTIAL_RE = re.compile(
+    r"management\s+fee\s*[:\-]?\s*"
+    r"[0-9]+(?:\.[0-9]+)?%\s+"
+    r"during\s+the\s+(?:[^%\r\n]+?)\s+"
+    r"and\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+_MANAGEMENT_FEE_SCHEDULE_CONTINUATION_RE = re.compile(
+    rf"^\s*(?P<rate2>[0-9]+(?:\.[0-9]+)?%)\s+(?P<label2>{_MANAGEMENT_FEE_PERIOD_LABEL2})(?![A-Za-z])",
+    re.IGNORECASE,
+)
+
+
+def _trim_schedule_label_end(text: str, label_start: int, label_end: int) -> int:
+    """Stop schedule labels at the next field boundary or line break."""
+
+    boundary = _FIELD_BOUNDARY.search(text, label_start)
+    if boundary is not None and boundary.start() < label_end:
+        label_end = boundary.start()
+    for index in range(label_start, label_end):
+        if text[index] in "\r\n":
+            return index
+    return label_end
 
 
 def cap_categorical_field_value(field_key: str, raw_value: str) -> str:
@@ -103,11 +148,12 @@ class PrimaryRegexExtractionProvider:
         fields: list[ExtractedField] = []
         schedule_fields = _management_fee_schedule_fields(decoded, source_doc_id)
         schedule_emitted = schedule_fields is not None
+        schedule_partial = management_fee_schedule_is_partial(decoded)
         if schedule_fields is not None:
             fields.extend(schedule_fields)
 
         for key, pattern in self._PATTERNS:
-            if key == "terms.management_fee" and schedule_emitted:
+            if key == "terms.management_fee" and (schedule_emitted or schedule_partial):
                 continue
             match = re.search(pattern, decoded, flags=re.IGNORECASE)
             if not match:
@@ -138,6 +184,26 @@ class PrimaryRegexExtractionProvider:
         )
 
 
+def management_fee_schedule_is_partial(text: str) -> bool:
+    """True when text ends a first schedule tier with ``and`` but no second tier."""
+
+    return _MANAGEMENT_FEE_SCHEDULE_PARTIAL_RE.search(text) is not None
+
+
+def parse_management_fee_schedule_across_spans(
+    first_span_text: str, continuation_span_text: str
+) -> tuple[ManagementFeeScheduleEntry, ...] | None:
+    """Parse a schedule split so the first tier ends in one span and the second opens the next."""
+
+    if not management_fee_schedule_is_partial(first_span_text):
+        return None
+    continuation = _MANAGEMENT_FEE_SCHEDULE_CONTINUATION_RE.match(continuation_span_text.strip())
+    if continuation is None:
+        return None
+    combined = first_span_text.rstrip() + " " + continuation_span_text.lstrip()
+    return parse_management_fee_schedule(combined)
+
+
 def parse_management_fee_schedule(text: str) -> tuple[ManagementFeeScheduleEntry, ...] | None:
     """Parse an explicit two-tier management-fee schedule, or return ``None``."""
 
@@ -151,9 +217,11 @@ def parse_management_fee_schedule(text: str) -> tuple[ManagementFeeScheduleEntry
     label2 = match.group("label2").strip()
 
     rate1_start = match.start("rate1")
-    rate1_end = match.end("label1")
+    rate1_end = _trim_schedule_label_end(text, match.start("label1"), match.end("label1"))
     rate2_start = match.start("rate2")
-    rate2_end = match.end("label2")
+    rate2_end = _trim_schedule_label_end(text, match.start("label2"), match.end("label2"))
+    label1 = text[match.start("label1") : rate1_end].strip()
+    label2 = text[match.start("label2") : rate2_end].strip()
 
     return (
         ManagementFeeScheduleEntry(
@@ -198,25 +266,31 @@ def management_fee_dedup_key(field: ExtractedField) -> str:
     return str(field.key)
 
 
-def _management_fee_schedule_fields(
-    decoded: str, source_doc_id: str
-) -> list[ExtractedField] | None:
-    entries = parse_management_fee_schedule(decoded)
-    if entries is None:
-        return None
-
-    provider = PrimaryRegexExtractionProvider()
+def build_management_fee_schedule_fields(
+    entries: tuple[ManagementFeeScheduleEntry, ...],
+    *,
+    source_doc_id: str,
+    method: str,
+    pages: tuple[int, ...] | None = None,
+    locations: tuple[SourceLocation, ...] | None = None,
+) -> list[ExtractedField]:
     fields: list[ExtractedField] = []
-    for entry in entries:
+    for index, entry in enumerate(entries):
+        page = pages[index] if pages is not None else 1
+        location = (
+            locations[index]
+            if locations is not None
+            else SourceLocation(source_doc_id=source_doc_id, source_page=page)
+        )
         fields.append(
             ExtractedField(
                 key="terms.management_fee",
                 value=entry.rate,
                 confidence=0.82,
                 source_doc_id=source_doc_id,
-                source_page=1,
-                method=provider.name,
-                location=SourceLocation(source_doc_id=source_doc_id, source_page=1),
+                source_page=page,
+                method=method,
+                location=location,
                 snippet=entry.snippet,
                 snippet_metadata=SnippetMetadata(
                     kind=MANAGEMENT_FEE_STEP_KIND_PREFIX
@@ -231,3 +305,18 @@ def _management_fee_schedule_fields(
             )
         )
     return fields
+
+
+def _management_fee_schedule_fields(
+    decoded: str, source_doc_id: str
+) -> list[ExtractedField] | None:
+    entries = parse_management_fee_schedule(decoded)
+    if entries is None:
+        return None
+
+    provider = PrimaryRegexExtractionProvider()
+    return build_management_fee_schedule_fields(
+        entries,
+        source_doc_id=source_doc_id,
+        method=provider.name,
+    )
