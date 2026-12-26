@@ -68,6 +68,22 @@ input errors. Production never substitutes smoke fixtures, comparison returns,
 or a benchmark. `final_score` and score explainability remain unavailable/null
 until evidence-backed scoring components exist; the fixture score is smoke-only.
 
+### Headless ingest
+
+Production orchestrators call the `inv-man-ingest` console script to run the
+full intake path against a bundle JSON file and write run artifacts under
+`--out`. Step-by-step invocation, staging, and output layout are in
+[`docs/runbooks/headless_ingest.md`](docs/runbooks/headless_ingest.md).
+
+Bundle `metadata` and `files` shape follow
+[`docs/contracts/intake_contract.md`](docs/contracts/intake_contract.md).
+Example bundle JSON paths are catalogued in
+[`docs/runbooks/intake_fixture_catalog.md`](docs/runbooks/intake_fixture_catalog.md).
+
+```bash
+inv-man-ingest path/to/bundle.json --out ./.run-out
+```
+
 ## Quick Start
 
 ```bash
@@ -140,9 +156,15 @@ pytest
 pytest tests/observability/test_pipeline_smoke.py --no-cov
 pytest tests/observability/test_langsmith_fleet.py --no-cov
 python -m inv_man_intake.readiness.throughput --output reports/readiness/throughput_readiness.json
+inv-man-ingest path/to/bundle.json --out ./.run-out
 ruff check src/ tests/
 mypy
 ```
+
+Headless production ingest uses `inv-man-ingest`; see
+[`docs/runbooks/headless_ingest.md`](docs/runbooks/headless_ingest.md) for invocation and
+[`docs/contracts/intake_contract.md`](docs/contracts/intake_contract.md) for bundle JSON shape
+([fixture catalog](docs/runbooks/intake_fixture_catalog.md)).
 
 The throughput readiness command reports a synthetic lower-bound fixture timing. It verifies
 that the local smoke path still produces measurable stage timings, but it excludes real
