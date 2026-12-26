@@ -16,7 +16,6 @@ const PRODUCTION_PACKET_MODULES = [
   "intake/standard_elements.py",
   "performance/contracts.py",
   "performance/conflict_resolver.py",
-  "scoring/weights.py",
   "export/manifest.py",
   "export/one_pager.py",
   "export/report_spec.py",

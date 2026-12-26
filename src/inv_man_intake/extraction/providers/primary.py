@@ -12,7 +12,6 @@ from inv_man_intake.extraction.providers.base import (
     SnippetMetadata,
     SourceLocation,
 )
-from inv_man_intake.scoring.weights import normalize_asset_class
 
 MANAGEMENT_FEE_STEP_KIND_PREFIX = "management-fee-schedule-step:"
 
@@ -110,6 +109,10 @@ def cap_strategy_asset_class_value(raw_value: str) -> str:
     tokens = text.split()
     if not tokens:
         return text
+    # Lazy import: the static SPA bundle loads this module in Pyodide, where
+    # executing scoring/weights.py (DEFAULT_CONFIG_DIR) at import time fails.
+    from inv_man_intake.scoring.weights import normalize_asset_class
+
     for end in range(len(tokens), 0, -1):
         candidate = " ".join(tokens[:end])
         try:
