@@ -12,7 +12,6 @@ from inv_man_intake.extraction.providers.base import (
     SnippetMetadata,
     SourceLocation,
 )
-from inv_man_intake.scoring.weights import normalize_asset_class
 
 MANAGEMENT_FEE_STEP_KIND_PREFIX = "management-fee-schedule-step:"
 
@@ -97,6 +96,7 @@ def cap_categorical_field_value(field_key: str, raw_value: str) -> str:
 
 def cap_strategy_asset_class_value(raw_value: str) -> str:
     """Keep the launch-class label prefix and drop sentence-level prose."""
+    from inv_man_intake.scoring.weights import normalize_asset_class
 
     text = raw_value.strip()
     if not text:
