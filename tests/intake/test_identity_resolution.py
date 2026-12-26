@@ -15,6 +15,10 @@ from inv_man_intake.data.models import Firm, Fund
 from inv_man_intake.data.repository import CoreRepository
 from inv_man_intake.intake.integration import (
     IntakeRegistrationResult,
+    _identity_digest,
+    _lossless_slug,
+    _resolve_firm_id,
+    _stable_identifier,
     normalize_entity_name,
     register_intake_bundle,
 )
@@ -99,6 +103,234 @@ def test_name_variant_reuses_existing_firm_and_records_aliases() -> None:
         "name": "Summit Arc Special Situations LP",
         "normalized": "summit arc special situations",
     } in fund_aliases
+
+
+def test_distinct_names_do_not_share_ascii_collapsed_firm_id() -> None:
+    service = IngestionService()
+    repository, store = _registry()
+
+    emile = register_intake_bundle(
+        _bundle(
+            package_id="pkg_emile_001",
+            firm_name="Émile Partners",
+            fund_name="Émile Opportunities",
+        ),
+        service,
+        core_repository=repository,
+        document_store=store,
+    )
+    mile = register_intake_bundle(
+        _bundle(
+            package_id="pkg_mile_001",
+            firm_name="Mile Partners",
+            fund_name="Mile Opportunities",
+        ),
+        service,
+        core_repository=repository,
+        document_store=store,
+    )
+    assert emile.accepted is True
+    assert mile.accepted is True
+    emile_record = service.get_record("pkg_emile_001")
+    mile_record = service.get_record("pkg_mile_001")
+    emile_firm_id = emile_record.firm_id
+    mile_firm_id = mile_record.firm_id
+    assert emile_firm_id == "firm_émile_partners"
+    assert mile_firm_id == "firm_mile_partners"
+    assert emile_firm_id != mile_firm_id
+    assert emile_record.fund_id == "fund_émile_opportunities"
+    assert mile_record.fund_id == "fund_mile_opportunities"
+    assert emile_record.fund_id != mile_record.fund_id
+    assert "__" not in emile_firm_id
+    assert "__" not in mile_firm_id
+    assert repository.count_core_rows()[0] == 2
+
+    jp_service = IngestionService()
+    jp_repository, jp_store = _registry()
+    advisors = register_intake_bundle(
+        _bundle(
+            package_id="pkg_jp_advisors_001",
+            firm_name="株式会社アドバイザーズ",
+            fund_name="アドバイザーズ・オポチュニティ",
+        ),
+        jp_service,
+        core_repository=jp_repository,
+        document_store=jp_store,
+    )
+    bridge = register_intake_bundle(
+        _bundle(
+            package_id="pkg_jp_bridge_001",
+            firm_name="株式会社ブリッジキャピタル",
+            fund_name="ブリッジ・グロース",
+        ),
+        jp_service,
+        core_repository=jp_repository,
+        document_store=jp_store,
+    )
+    assert advisors.accepted is True
+    assert bridge.accepted is True
+    advisors_record = jp_service.get_record("pkg_jp_advisors_001")
+    bridge_record = jp_service.get_record("pkg_jp_bridge_001")
+    advisors_firm_id = advisors_record.firm_id
+    bridge_firm_id = bridge_record.firm_id
+    assert advisors_firm_id == "firm_株式会社アドバイザーズ"
+    assert bridge_firm_id == "firm_株式会社ブリッジキャピタル"
+    assert advisors_firm_id != bridge_firm_id
+    assert advisors_record.fund_id == "fund_アドバイザーズ_オポチュニティ"
+    assert bridge_record.fund_id == "fund_ブリッジ_グロース"
+    assert advisors_record.fund_id != bridge_record.fund_id
+    assert "__" not in advisors_firm_id
+    assert "__" not in bridge_firm_id
+    assert jp_repository.count_core_rows()[0] == 2
+
+
+def test_symbol_only_firm_names_receive_distinct_digest_ids() -> None:
+    service = IngestionService()
+    repository, store = _registry()
+
+    first = register_intake_bundle(
+        _bundle(package_id="pkg_symbol_a", firm_name="@@@", fund_name="Fund A"),
+        service,
+        core_repository=repository,
+        document_store=store,
+    )
+    second = register_intake_bundle(
+        _bundle(package_id="pkg_symbol_b", firm_name="###", fund_name="Fund B"),
+        service,
+        core_repository=repository,
+        document_store=store,
+    )
+
+    assert first.accepted is True
+    assert second.accepted is True
+    first_id = service.get_record("pkg_symbol_a").firm_id
+    second_id = service.get_record("pkg_symbol_b").firm_id
+    assert first_id.startswith("firm_")
+    assert second_id.startswith("firm_")
+    assert first_id != second_id
+    assert first_id != "firm_unknown"
+    assert second_id != "firm_unknown"
+    assert repository.count_core_rows()[0] == 2
+
+    third = register_intake_bundle(
+        _bundle(package_id="pkg_symbol_a_again", firm_name="@@@", fund_name="Fund A Again"),
+        service,
+        core_repository=repository,
+        document_store=store,
+    )
+    assert third.accepted is True
+    assert service.get_record("pkg_symbol_a_again").firm_id == first_id
+    assert repository.count_core_rows()[0] == 2
+
+
+def test_occupied_fallback_firm_id_mints_disambiguated_entity() -> None:
+    service = IngestionService()
+    repository, store = _registry()
+    received_at = "2026-03-04T08:20:00Z"
+    occupied_id = "firm_shared_fallback"
+    repository.create_firm(
+        Firm(
+            firm_id=occupied_id,
+            legal_name="First Entity",
+            aliases_json=json.dumps(
+                [{"name": "First Entity", "normalized": "first entity"}],
+            ),
+            created_at=received_at,
+        )
+    )
+
+    incoming_name = "Shared Fallback"
+    resolved_id = _resolve_firm_id(
+        core_repository=repository,
+        explicit_id="",
+        fallback_id=occupied_id,
+        name=incoming_name,
+    )
+    assert resolved_id.startswith(f"{occupied_id}__")
+    assert resolved_id != occupied_id
+
+    result = register_intake_bundle(
+        _bundle(
+            package_id="pkg_shared_fallback_001",
+            firm_name=incoming_name,
+            fund_name="Shared Fallback Fund",
+        ),
+        service,
+        core_repository=repository,
+        document_store=store,
+    )
+    assert result.accepted is True
+    assert service.get_record("pkg_shared_fallback_001").firm_id == resolved_id
+    assert repository.count_core_rows()[0] == 2
+
+    occupied = repository.get_firm(occupied_id)
+    assert occupied is not None
+    occupied_aliases = json.loads(occupied.aliases_json or "[]")
+    assert {"name": incoming_name, "normalized": normalize_entity_name(incoming_name)} not in (
+        occupied_aliases
+    )
+
+    incoming = repository.get_firm(resolved_id)
+    assert incoming is not None
+    assert incoming.legal_name == incoming_name
+
+
+def test_double_occupied_fallback_firm_id_is_rejected() -> None:
+    service = IngestionService()
+    repository, store = _registry()
+    received_at = "2026-03-04T08:20:00Z"
+    fallback_id = "firm_shared_fallback"
+    incoming_name = "Shared Fallback"
+    normalized = normalize_entity_name(incoming_name)
+    disambiguated_id = f"{fallback_id}__{_identity_digest(normalized)}"
+
+    repository.create_firm(
+        Firm(
+            firm_id=fallback_id,
+            legal_name="First Entity",
+            aliases_json=json.dumps(
+                [{"name": "First Entity", "normalized": "first entity"}],
+            ),
+            created_at=received_at,
+        )
+    )
+    repository.create_firm(
+        Firm(
+            firm_id=disambiguated_id,
+            legal_name="Second Entity",
+            aliases_json=json.dumps(
+                [{"name": "Second Entity", "normalized": "second entity"}],
+            ),
+            created_at=received_at,
+        )
+    )
+
+    result = register_intake_bundle(
+        _bundle(
+            package_id="pkg_incoming_001",
+            firm_name=incoming_name,
+            fund_name="Incoming Fund",
+        ),
+        service,
+        core_repository=repository,
+        document_store=store,
+    )
+
+    assert result.accepted is False
+    assert len(result.errors) == 1
+    assert result.errors[0].code == "identity_resolution_error"
+
+    first = repository.get_firm(fallback_id)
+    assert first is not None
+    first_aliases = json.loads(first.aliases_json or "[]")
+    second = repository.get_firm(disambiguated_id)
+    assert second is not None
+    second_aliases = json.loads(second.aliases_json or "[]")
+    assert {"name": incoming_name, "normalized": normalized} not in (first_aliases + second_aliases)
+
+    assert repository.count_core_rows() == (2, 0, 0)
+    with pytest.raises(KeyError, match="unknown package_id=pkg_incoming_001"):
+        service.get_record("pkg_incoming_001")
 
 
 def test_distinct_firm_name_mints_fresh_entity() -> None:
@@ -258,6 +490,39 @@ def test_explicit_fund_id_reused_across_firms_is_rejected() -> None:
     assert tuple(connection.iterdump()) == original_rows
     assert store.list_versions(original_version.document_key) == (original_version,)
     assert store.list_versions("fund_global_opportunities/doc_beta") == ()
+
+
+def test_stable_identifier_mints_distinct_unicode_fallback_ids() -> None:
+    emile_firm = _stable_identifier("", "Émile Partners", "firm")
+    mile_firm = _stable_identifier("", "Mile Partners", "firm")
+    assert emile_firm == "firm_émile_partners"
+    assert mile_firm == "firm_mile_partners"
+    assert emile_firm != mile_firm
+
+    advisors_fund = _stable_identifier("", "アドバイザーズ・オポチュニティ", "fund")
+    bridge_fund = _stable_identifier("", "ブリッジ・グロース", "fund")
+    assert advisors_fund == "fund_アドバイザーズ_オポチュニティ"
+    assert bridge_fund == "fund_ブリッジ_グロース"
+    assert advisors_fund != bridge_fund
+
+
+def test_lossless_slug_preserves_distinct_unicode_letters() -> None:
+    emile = normalize_entity_name("Émile Partners")
+    mile = normalize_entity_name("Mile Partners")
+    advisors = normalize_entity_name("株式会社アドバイザーズ")
+    bridge = normalize_entity_name("株式会社ブリッジキャピタル")
+    assert _lossless_slug(emile) == "émile_partners"
+    assert _lossless_slug(mile) == "mile_partners"
+    assert _lossless_slug(emile) != _lossless_slug(mile)
+    assert _lossless_slug(advisors) != _lossless_slug(bridge)
+
+
+def test_lossless_slug_uses_identity_digest_for_symbol_only_names() -> None:
+    symbols_a = normalize_entity_name("@@@")
+    symbols_b = normalize_entity_name("###")
+    assert _lossless_slug(symbols_a) == _identity_digest(symbols_a)
+    assert _lossless_slug(symbols_b) == _identity_digest(symbols_b)
+    assert _lossless_slug(symbols_a) != _lossless_slug(symbols_b)
 
 
 def test_normalize_entity_name_strips_common_legal_suffixes() -> None:
