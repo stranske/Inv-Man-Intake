@@ -316,11 +316,13 @@ def test_adapter_stops_second_tier_label_and_excerpt_before_net_return_field(
 
 
 def test_adapter_keeps_split_fee_schedule_with_each_tier_span_page_and_bbox() -> None:
+    first_span_text = "Management Fee: 1.75% during the Commitment Period"
+    second_span_text = "and 1.25% thereafter Net return 1y: 8.4%"
     fee_fields = _fee_fields(
         [
             _Span("Strategy asset class: Equity", 1, (9, 9, 9, 9)),
-            _Span("Management Fee: 1.75% during the Commitment Period", 2, (1, 2, 3, 4)),
-            _Span("and 1.25% thereafter Net return 1y: 8.4%", 3, (5, 6, 7, 8)),
+            _Span(first_span_text, 2, (1, 2, 3, 4)),
+            _Span(second_span_text, 3, (5, 6, 7, 8)),
         ]
     )
 
@@ -336,6 +338,16 @@ def test_adapter_keeps_split_fee_schedule_with_each_tier_span_page_and_bbox() ->
     assert [field.source_page for field in fee_fields] == [2, 3]
     assert [field.location.source_page for field in fee_fields] == [2, 3]
     assert [field.location.bbox for field in fee_fields] == [(1, 2, 3, 4), (5, 6, 7, 8)]
+    offsets = [
+        (field.snippet_metadata.char_start, field.snippet_metadata.char_end)
+        for field in fee_fields
+        if field.snippet_metadata is not None
+    ]
+    assert offsets == [(16, 50), (4, 20)]
+    for field, source_text, (start, end) in zip(
+        fee_fields, (first_span_text, second_span_text), offsets, strict=True
+    ):
+        assert source_text[start:end] == field.snippet
 
 
 @pytest.mark.parametrize(
@@ -347,6 +359,26 @@ def test_adapter_keeps_split_fee_schedule_with_each_tier_span_page_and_bbox() ->
                 _Span("and 1.25% thereafter", 3),
             ],
             id="field-after-first-tier",
+        ),
+        pytest.param(
+            [
+                _Span(
+                    "Management Fee: 1.75% during the Commitment Period Net return: unavailable",
+                    2,
+                ),
+                _Span("and 1.25% thereafter", 3),
+            ],
+            id="bare-net-return-after-first-tier",
+        ),
+        pytest.param(
+            [
+                _Span(
+                    "Management Fee: 1.75% during the Commitment Period "
+                    "Net return: unavailable and 1.25% thereafter",
+                    2,
+                ),
+            ],
+            id="bare-net-return-within-same-span",
         ),
         pytest.param(
             [

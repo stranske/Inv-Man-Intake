@@ -33,11 +33,11 @@ _CATEGORICAL_FIELD_KEYS = frozenset({"strategy.asset_class"})
 
 _RATE = r"[0-9]+(?:\.[0-9]+)?%"
 _FEE_FIELD_BOUNDARY = (
-    r"(?:manager|strategy\s+asset\s+class|management\s+fee|performance\s+fee"
+    r"\b(?:manager|strategy\s+asset\s+class|management\s+fee|performance\s+fee"
     r"|net\s+return(?:\s+1y)?|aum|key\s+person\s+risk|strategy|benchmark)[ \t]*[:\-]"
 )
-# A tier-one label is an explicit fee period that never crosses a percentage or line.
-_TIER_ONE_LABEL = r"during\s+the\s+(?:(?!%)[^\n])+?"
+# A tier-one label is an explicit fee period that never crosses a percentage, field, or line.
+_TIER_ONE_LABEL = rf"during\s+the\s+(?:(?!%|{_FEE_FIELD_BOUNDARY})[^\n])+?"
 # A tier-two label must be explicit fee-period language and ends at its clause or a field.
 _TIER_TWO_LABEL = (
     r"(?:thereafter\b"
@@ -55,7 +55,7 @@ _MANAGEMENT_FEE_SCHEDULE_RE = re.compile(
 # First tier of a schedule whose second tier continues in the next text span.
 _MANAGEMENT_FEE_ANCHOR_RE = re.compile(
     rf"management\s+fee\s*[:\-]?\s*(?P<rate1>{_RATE})\s+"
-    r"(?P<label1>during\s+the\s+[^%\n]+?)[ \t]*[.;,]?\s*$",
+    rf"(?P<label1>{_TIER_ONE_LABEL})[ \t]*[.;,]?\s*$",
     re.IGNORECASE,
 )
 _MANAGEMENT_FEE_CONTINUATION_RE = re.compile(
