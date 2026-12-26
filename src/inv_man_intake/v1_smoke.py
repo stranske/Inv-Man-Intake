@@ -82,6 +82,7 @@ from inv_man_intake.performance.characterize import (
     characterize_series,
     gate_scoring_submission,
     require_operator_confirmation,
+    workbook_currency_requires_operator_review,
 )
 from inv_man_intake.performance.conflict_resolver import (
     DEFAULT_ESCALATION_THRESHOLD_PERCENT,
@@ -165,6 +166,7 @@ class _FanoutTraceSink:
 
 OPERATOR_CONFIRMATION_SCHEMA = "operator-confirmation/v1"
 _OPERATOR_CONFIRMATION_REASON = "operator_confirmation_required"
+SCORING_CURRENCY_NOT_CONVERTED_WARNING = "scoring:currency_not_converted"
 _EVIDENCE_BACKED_SCORING_BLOCKED_REASON = "evidence_backed_scoring_blocked"
 _EVIDENCE_HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
@@ -768,6 +770,7 @@ def _run_pipeline_stages(
             series_evidence_hash = _series_evidence_hash(
                 normalized.monthly,
                 source_names=source_names,
+                workbook_monthly_metadata=performance_workbook_monthly_metadata,
             )
             confirmation_check: _OperatorConfirmationCheck | None = None
             if operator_confirmation_path is not None:
@@ -780,6 +783,7 @@ def _run_pipeline_stages(
                 normalized.monthly,
                 metrics,
                 source_names=source_names,
+                workbook_monthly_metadata=performance_workbook_monthly_metadata,
                 standard_library=load_standard_element_library(
                     DEFAULT_STANDARD_ELEMENT_LIBRARY_PATH
                 ),
@@ -859,6 +863,7 @@ def _run_pipeline_stages(
         # ``_evidence_backed_score_components``) and stays unavailable when that
         # evidence is below the documented minimum thresholds.
         score = None
+        score_warnings: list[str] = []
         formatted_explainability = _unavailable_explainability(
             "evidence_backed_score_components_unavailable"
         )
@@ -874,6 +879,7 @@ def _run_pipeline_stages(
                     record=record,
                     file_entries=file_entries,
                 ),
+                score_warnings=score_warnings,
                 annual_return_conflict=annual_return_conflict,
             )
             if derived is None and annual_return_conflict:
@@ -962,6 +968,16 @@ def _run_pipeline_stages(
                     formatted_explainability = format_explainability_payload(
                         production_explainability
                     )
+            if (
+                score is None
+                and normalized is not None
+                and workbook_currency_requires_operator_review(
+                    normalized.monthly,
+                    performance_workbook_monthly_metadata,
+                )
+                and SCORING_CURRENCY_NOT_CONVERTED_WARNING not in score_warnings
+            ):
+                score_warnings.append(SCORING_CURRENCY_NOT_CONVERTED_WARNING)
         if smoke_mode:
             assert metrics is not None and characterization is not None
             components = _score_components(metrics.benchmark_correlation)
@@ -1066,17 +1082,37 @@ def _run_pipeline_stages(
         performance_workbook=workbook_document,
         performance_workbook_monthly_metadata=performance_workbook_monthly_metadata,
         visual_artifacts=tuple(visual_artifacts),
-        visual_warnings=tuple(visual_warnings),
+        visual_warnings=(*visual_warnings, *score_warnings),
     )
+
+
+def _workbook_point_currencies_for_hash(
+    series: PerformanceSeries,
+    workbook_monthly_metadata: dict[str, dict[str, Any]] | None,
+) -> tuple[str, ...]:
+    """Uppercased workbook currencies aligned to ``series.points`` for evidence hashing."""
+
+    if not workbook_monthly_metadata:
+        return ()
+    currencies: list[str] = []
+    for point in series.points:
+        row_meta = workbook_monthly_metadata.get(point.as_of.isoformat(), {})
+        raw = row_meta.get("currency")
+        if raw is not None and str(raw).strip():
+            currencies.append(str(raw).strip().upper())
+        else:
+            currencies.append("")
+    return tuple(currencies)
 
 
 def _series_evidence_hash(
     series: PerformanceSeries,
     *,
     source_names: Sequence[str],
+    workbook_monthly_metadata: dict[str, dict[str, Any]] | None = None,
 ) -> str:
     """Compute a deterministic SHA-256 hash over the normalized series and source names."""
-    payload = {
+    payload: dict[str, Any] = {
         "frequency": series.frequency,
         "points": [
             {
@@ -1087,6 +1123,9 @@ def _series_evidence_hash(
         ],
         "source_names": sorted(source_names),
     }
+    workbook_currencies = _workbook_point_currencies_for_hash(series, workbook_monthly_metadata)
+    if workbook_currencies:
+        payload["workbook_currencies"] = list(workbook_currencies)
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -2404,6 +2443,31 @@ _AUM_WITH_UNIT = re.compile(
     re.IGNORECASE,
 )
 _AUM_UNITLESS = re.compile(rf"\s*\$?\s*(?P<amount>{_AUM_AMOUNT})\s*\Z")
+_SUPPORTED_AUM_ISO_CURRENCIES = frozenset(
+    {
+        "USD",
+        "EUR",
+        "GBP",
+        "CHF",
+        "JPY",
+        "CAD",
+        "AUD",
+        "HKD",
+        "SGD",
+        "CNY",
+        "CNH",
+        "SEK",
+        "NOK",
+        "DKK",
+        "NZD",
+        "INR",
+        "KRW",
+        "BRL",
+        "MXN",
+        "ZAR",
+    }
+)
+_AUM_CURRENCY_PREFIX = re.compile(r"^(?P<currency>[A-Z]{3})\s+(?P<rest>.+)$", re.IGNORECASE)
 
 
 def _parse_aum(value: str) -> float | None:
@@ -2431,6 +2495,35 @@ def _parse_aum(value: str) -> float | None:
     if unitless is None:
         return None
     return float(unitless.group("amount").replace(",", ""))
+
+
+def _parse_aum_with_currency(value: str) -> tuple[float, str] | None:
+    """Parse a single AUM amount and its declared currency without FX conversion."""
+
+    currency = "USD"
+    text = value.strip()
+    if text.startswith("€"):
+        currency = "EUR"
+        text = text[1:].strip()
+    elif text.startswith("£"):
+        currency = "GBP"
+        text = text[1:].strip()
+    elif text.startswith("¥"):
+        currency = "JPY"
+        text = text[1:].strip()
+    elif text.startswith("$"):
+        text = text[1:].strip()
+    else:
+        prefix = _AUM_CURRENCY_PREFIX.match(text)
+        if prefix is not None:
+            code = prefix.group("currency").upper()
+            if code in _SUPPORTED_AUM_ISO_CURRENCIES:
+                currency = code
+                text = prefix.group("rest").strip()
+    amount = _parse_aum(text)
+    if amount is None:
+        return None
+    return amount, currency
 
 
 def _unavailable_explainability(reason: str) -> dict[str, object]:
@@ -2480,6 +2573,7 @@ def _evidence_backed_score_components(
     extraction: ExtractedDocumentResult,
     metrics: Any,
     workbook_ref: str,
+    score_warnings: list[str] | None = None,
     annual_return_conflict: bool = False,
 ) -> _DerivedScoring | None:
     """Map extracted fields and workbook metrics to the five score components.
@@ -2524,8 +2618,15 @@ def _evidence_backed_score_components(
         return None
     net_return = _parse_percent(fields["performance.net_return_1y"].value)
     fee = _parse_percent(fields["terms.management_fee"].value)
-    aum = _parse_aum(fields["operations.aum"].value)
-    if net_return is None or fee is None or aum is None or aum <= 0:
+    parsed_aum = _parse_aum_with_currency(fields["operations.aum"].value)
+    if net_return is None or fee is None or parsed_aum is None:
+        return None
+    aum, aum_currency = parsed_aum
+    if aum <= 0:
+        return None
+    if aum_currency != "USD":
+        if score_warnings is not None:
+            score_warnings.append(SCORING_CURRENCY_NOT_CONVERTED_WARNING)
         return None
 
     by_key = {field.key: field for field in key_fields}

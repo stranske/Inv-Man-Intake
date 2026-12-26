@@ -14,6 +14,7 @@ from inv_man_intake.intake.standard_elements import (
     StandardElement,
 )
 from inv_man_intake.performance.characterize import (
+    _missing_month_evidence,
     characterize_series,
     gate_scoring_submission,
     require_operator_confirmation,
@@ -56,6 +57,32 @@ def test_non_standard_series_tagged_and_gated() -> None:
     )
 
 
+def test_missing_month_evidence_lists_each_gap_month_end() -> None:
+    evidence = _missing_month_evidence((date(2024, 2, 29), date(2024, 5, 31)))
+    assert evidence == (
+        "missing_months:2",
+        "missing_month:2024-02-29",
+        "missing_month:2024-05-31",
+    )
+
+
+def test_missing_month_gaps_emit_count_and_iso_month_end_evidence() -> None:
+    series = _monthly_series(
+        (
+            (date(2024, 1, 31), 0.12),
+            (date(2024, 3, 31), 0.03),
+            (date(2024, 4, 30), -0.02),
+        )
+    )
+    metrics = compute_metrics(PerformancePayload(monthly=series))
+
+    characterization = characterize_series(series, metrics)
+
+    assert characterization.tag == "backfilled"
+    assert "missing_months:1" in characterization.evidence
+    assert "missing_month:2024-02-29" in characterization.evidence
+
+
 def test_clean_monthly_series_flows_to_scoring_without_confirmation() -> None:
     series = _monthly_series(
         (
@@ -92,6 +119,81 @@ def test_metrics_are_byte_identical_to_deterministic_output() -> None:
     )
 
     assert characterization.metrics.to_canonical_dict() == metrics.to_canonical_dict()
+
+
+def test_workbook_eur_metadata_tags_currency_noted() -> None:
+    series = _monthly_series(
+        (
+            (date(2025, 1, 31), 0.02),
+            (date(2025, 2, 28), 0.03),
+        )
+    )
+    metrics = compute_metrics(PerformancePayload(monthly=series))
+    metadata = {
+        "2025-01-31": {"currency": "EUR", "sheet": "Returns", "row": 2},
+        "2025-02-28": {"currency": "EUR", "sheet": "Returns", "row": 3},
+    }
+
+    characterization = characterize_series(series, metrics, workbook_monthly_metadata=metadata)
+
+    assert characterization.tag == "currency_noted"
+    assert "workbook_currency:EUR" in characterization.evidence
+    assert characterization.requires_operator_confirmation is True
+
+
+def test_workbook_currency_noted_gates_scoring_until_confirmed() -> None:
+    """Non-USD workbook currency follows the same operator-confirmation gate as other tags (#1197)."""
+    series = _monthly_series(
+        (
+            (date(2025, 1, 31), 0.02),
+            (date(2025, 2, 28), 0.03),
+        )
+    )
+    metrics = compute_metrics(PerformancePayload(monthly=series))
+    metadata = {
+        "2025-01-31": {"currency": "EUR", "sheet": "Returns", "row": 2},
+        "2025-02-28": {"currency": "EUR", "sheet": "Returns", "row": 3},
+    }
+    characterization = characterize_series(series, metrics, workbook_monthly_metadata=metadata)
+
+    assert characterization.tag == "currency_noted"
+    with pytest.raises(PermissionError, match="requires operator confirmation"):
+        gate_scoring_submission(_score_submission(), characterization=characterization)
+
+    confirmed = require_operator_confirmation(characterization)
+    assert gate_scoring_submission(_score_submission(), characterization=confirmed) == (
+        _score_submission()
+    )
+
+
+def test_workbook_usd_metadata_stays_standard() -> None:
+    series = _monthly_series(((date(2025, 1, 31), 0.02),))
+    metrics = compute_metrics(PerformancePayload(monthly=series))
+    metadata = {"2025-01-31": {"currency": "USD", "sheet": "Returns", "row": 2}}
+
+    characterization = characterize_series(series, metrics, workbook_monthly_metadata=metadata)
+
+    assert characterization.tag == "standard"
+    assert characterization.requires_operator_confirmation is False
+
+
+def test_workbook_mixed_currency_metadata_tags_currency_noted() -> None:
+    series = _monthly_series(
+        (
+            (date(2025, 1, 31), 0.02),
+            (date(2025, 2, 28), 0.03),
+        )
+    )
+    metrics = compute_metrics(PerformancePayload(monthly=series))
+    metadata = {
+        "2025-01-31": {"currency": "USD", "sheet": "Returns", "row": 2},
+        "2025-02-28": {"currency": "EUR", "sheet": "Returns", "row": 3},
+    }
+
+    characterization = characterize_series(series, metrics, workbook_monthly_metadata=metadata)
+
+    assert characterization.tag == "currency_noted"
+    assert any(entry.startswith("workbook_currency:mixed:") for entry in characterization.evidence)
 
 
 def test_short_currency_keywords_require_token_boundary() -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
 import pytest
@@ -11,11 +12,13 @@ from inv_man_intake.extraction.providers.base import ExtractedDocumentResult, Ex
 from inv_man_intake.performance.metrics import PerformanceMetrics
 from inv_man_intake.scoring.explainability import ComponentProvenance
 from inv_man_intake.v1_smoke import (
+    SCORING_CURRENCY_NOT_CONVERTED_WARNING,
     _compare_pdf_annual_return,
     _evidence_backed_score_components,
     _evidence_backed_scoring_blocking_field_keys,
     _field_component_provenance,
     _parse_aum,
+    _parse_aum_with_currency,
     _score_components,
     _workbook_component_provenance,
 )
@@ -435,6 +438,58 @@ def test_evidence_backed_zero_aum_is_unavailable() -> None:
     assert _derived_scores(extraction=extraction) is None
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("$1.2bn", (1_200_000_000.0, "USD")),
+        ("€1.2bn", (1_200_000_000.0, "EUR")),
+        ("EUR 450 million", (450_000_000.0, "EUR")),
+    ],
+)
+def test_parse_aum_with_currency_preserves_declared_currency(
+    value: str, expected: tuple[float, str]
+) -> None:
+    assert _parse_aum_with_currency(value) == expected
+
+
+def test_evidence_backed_non_usd_aum_skips_scoring_and_records_warning() -> None:
+    warnings: list[str] = []
+    derived = _evidence_backed_score_components(
+        extraction=_derived_extraction(**{"operations.aum": {"value": "€1.2bn"}}),
+        metrics=_derived_metrics(),
+        workbook_ref="track.xlsx@doc-1",
+        score_warnings=warnings,
+    )
+    assert derived is None
+    assert warnings == [SCORING_CURRENCY_NOT_CONVERTED_WARNING]
+
+
+@pytest.mark.parametrize(
+    ("aum_value", "expect_scored"),
+    [
+        ("Net $1.2bn", True),
+        ("USD 1.2bn", True),
+        ("EUR 1.2bn", False),
+    ],
+)
+def test_evidence_backed_aum_currency_prefix_does_not_treat_qualifiers_as_fx(
+    aum_value: str, expect_scored: bool
+) -> None:
+    warnings: list[str] = []
+    derived = _evidence_backed_score_components(
+        extraction=_derived_extraction(**{"operations.aum": {"value": aum_value}}),
+        metrics=_derived_metrics(),
+        workbook_ref="track.xlsx@doc-1",
+        score_warnings=warnings,
+    )
+    if expect_scored:
+        assert derived is not None
+        assert SCORING_CURRENCY_NOT_CONVERTED_WARNING not in warnings
+    else:
+        assert derived is None
+        assert warnings == [SCORING_CURRENCY_NOT_CONVERTED_WARNING]
+
+
 def test_evidence_backed_scoring_blocking_field_keys_flags_invalid_asset_class() -> None:
     extraction = _derived_extraction(**{"strategy.asset_class": {"value": "banana extra prose"}})
     blockers = _evidence_backed_scoring_blocking_field_keys(
@@ -577,6 +632,110 @@ def run(bundle, service, core_repository, document_store):
     )
 """
     assert smoke_contract_guard_violations(source) == []
+
+
+def test_v1_smoke_contract_guard_rejects_characterize_series_without_workbook_metadata() -> None:
+    source = """
+def score(normalized, metrics, source_names):
+    return characterize_series(
+        normalized.monthly,
+        metrics,
+        source_names=source_names,
+    )
+"""
+    assert smoke_contract_guard_violations(source) == [
+        "characterize_series must pass workbook_monthly_metadata for currency gating"
+    ]
+
+
+def test_v1_smoke_contract_guard_accepts_characterize_series_with_workbook_metadata() -> None:
+    source = """
+def score(normalized, metrics, source_names, performance_workbook_monthly_metadata):
+    return characterize_series(
+        normalized.monthly,
+        metrics,
+        source_names=source_names,
+        workbook_monthly_metadata=performance_workbook_monthly_metadata,
+    )
+"""
+    assert smoke_contract_guard_violations(source) == []
+
+
+def test_v1_smoke_contract_guard_catches_removed_workbook_metadata_wiring() -> None:
+    """Deliberate-break guard (#1197): omitting metadata must fail the smoke contract audit."""
+
+    source = SMOKE_PATH.read_text(encoding="utf-8")
+    assert smoke_contract_guard_violations(source) == []
+    broken = re.sub(
+        r"(characterization = characterize_series\(\n"
+        r"\s+normalized\.monthly,\n\s+metrics,\n\s+source_names=source_names,)\n"
+        r"\s+workbook_monthly_metadata=performance_workbook_monthly_metadata,\n",
+        r"\1\n",
+        source,
+        count=1,
+    )
+    assert broken != source
+    assert smoke_contract_guard_violations(broken) == [
+        "characterize_series must pass workbook_monthly_metadata for currency gating"
+    ]
+
+
+def test_v1_smoke_contract_guard_rejects_non_usd_aum_without_conversion_gate() -> None:
+    source = """
+def _evidence_backed_score_components(extraction, metrics, workbook_ref, score_warnings=None):
+    parsed_aum = _parse_aum_with_currency(fields["operations.aum"].value)
+    aum, aum_currency = parsed_aum
+    return aum
+"""
+    assert smoke_contract_guard_violations(source) == [
+        "evidence-backed scoring must gate non-USD AUM before operational_quality"
+    ]
+
+
+def test_v1_smoke_contract_guard_catches_removed_non_usd_aum_gate() -> None:
+    """Deliberate-break guard (#1197): scoring EUR nominal AUM as USD must fail the contract audit."""
+
+    source = SMOKE_PATH.read_text(encoding="utf-8")
+    assert smoke_contract_guard_violations(source) == []
+    broken = re.sub(
+        r"if aum_currency != \"USD\":\n"
+        r"\s+if score_warnings is not None:\n"
+        r"\s+score_warnings\.append\(SCORING_CURRENCY_NOT_CONVERTED_WARNING\)\n"
+        r"\s+return None\n",
+        "",
+        source,
+        count=1,
+    )
+    assert broken != source
+    assert smoke_contract_guard_violations(broken) == [
+        "evidence-backed scoring must gate non-USD AUM before operational_quality"
+    ]
+
+
+def test_v1_smoke_contract_guard_catches_removed_workbook_currency_score_warning() -> None:
+    """Deliberate-break guard (#1197): workbook currency gating must surface currency warning."""
+
+    source = SMOKE_PATH.read_text(encoding="utf-8")
+    assert smoke_contract_guard_violations(source) == []
+    broken = re.sub(
+        r"\s+if \(\n"
+        r"\s+score is None\n"
+        r"\s+and normalized is not None\n"
+        r"\s+and workbook_currency_requires_operator_review\(\n"
+        r"\s+normalized\.monthly,\n"
+        r"\s+performance_workbook_monthly_metadata,\n"
+        r"\s+\)\n"
+        r"\s+and SCORING_CURRENCY_NOT_CONVERTED_WARNING not in score_warnings\n"
+        r"\s+\):\n"
+        r"\s+score_warnings\.append\(SCORING_CURRENCY_NOT_CONVERTED_WARNING\)\n",
+        "\n",
+        source,
+        count=1,
+    )
+    assert broken != source
+    assert smoke_contract_guard_violations(broken) == [
+        "v1 smoke must emit scoring:currency_not_converted when workbook currency blocks scoring"
+    ]
 
 
 def test_v1_smoke_contract_guard_rejects_orphan_queue_state_module() -> None:
@@ -827,6 +986,36 @@ def smoke_contract_guard_violations(source: str) -> list[str]:
             missing = _missing_persistence_args(call_name, node)
             if missing:
                 violations.append(f"{call_name} must pass core_repository and document_store")
+        if isinstance(node, ast.Call) and _call_name(node.func) == "characterize_series":
+            keyword_args = {keyword.arg for keyword in node.keywords if keyword.arg is not None}
+            if "workbook_monthly_metadata" not in keyword_args:
+                violations.append(
+                    "characterize_series must pass workbook_monthly_metadata for currency gating"
+                )
+
+    if "_parse_aum_with_currency" in source and not re.search(
+        r'if aum_currency != "USD":\s+'
+        r"if score_warnings is not None:\s+"
+        r"score_warnings\.append\(SCORING_CURRENCY_NOT_CONVERTED_WARNING\)\s+"
+        r"return None",
+        source,
+    ):
+        violations.append(
+            "evidence-backed scoring must gate non-USD AUM before operational_quality"
+        )
+
+    if "workbook_currency_requires_operator_review" in source and not re.search(
+        r"score is None\s+"
+        r"and normalized is not None\s+"
+        r"and workbook_currency_requires_operator_review\("
+        r"[\s\S]{0,400}?"
+        r"SCORING_CURRENCY_NOT_CONVERTED_WARNING not in score_warnings[\s\S]{0,120}?"
+        r"score_warnings\.append\(SCORING_CURRENCY_NOT_CONVERTED_WARNING\)",
+        source,
+    ):
+        violations.append(
+            "v1 smoke must emit scoring:currency_not_converted when workbook currency blocks scoring"
+        )
 
     # Keep stable order while suppressing duplicate hits from multi-import variants.
     return list(dict.fromkeys(violations))

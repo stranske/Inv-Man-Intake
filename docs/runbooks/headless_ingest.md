@@ -107,6 +107,9 @@ closed until an operator explicitly confirms the series:
      `escalation_reason: "operator_confirmation_required"` and `details`
      carrying the characterization `tag`, `rationale`, `confidence`, `evidence`,
      `workbook_source`, and deterministic series `evidence_hash` (`sha256:...`).
+     When the monthly workbook has interior gaps, `details.evidence` also lists
+     `missing_months:<count>` plus one stable `missing_month:<YYYY-MM-DD>` token
+     per missing month-end (for example `missing_month:2024-02-29`).
 
 2. **Record the operator decision (`operator-confirmation/v1`):**
 
@@ -146,7 +149,11 @@ closed until an operator explicitly confirms the series:
      `operator_confirmation_required` queue item, and records
      `explainability.operator_confirmation` (`reviewer`, `decided_at`,
      `evidence_hash`, `source_path`, and optional `note`) in both `run.json` and
-     `explainability.json`.
+     `explainability.json`. Confirmed backfilled series also retain gap metadata:
+     `explainability.confirmed_missing_months` lists the same ISO month-end dates
+     from the queue evidence, and `warnings` includes a non-blocking
+     `performance:confirmed_missing_months:<comma-separated-dates>` entry so
+     downstream replay keeps the caveat after scoring unlocks.
    - On any mismatch or stale evidence (wrong `package_id`, missing/blank
      `reviewer`, non-`confirm` `decision`, unsupported `schema_version`,
      malformed JSON, or changed workbook returns producing a new
