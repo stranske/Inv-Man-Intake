@@ -2495,6 +2495,61 @@ _SUPPORTED_AUM_ISO_CURRENCIES = frozenset(
     }
 )
 _AUM_CURRENCY_PREFIX = re.compile(r"^(?P<currency>[A-Z]{3})\s+(?P<rest>.+)$", re.IGNORECASE)
+_AUM_CURRENCY_SUFFIX_ISO = re.compile(r"^(?P<currency>[A-Z]{3})\s*\Z", re.IGNORECASE)
+_AUM_CURRENCY_SUFFIX_WORD = re.compile(r"^(?P<word>euros?|pounds?)\s*\Z", re.IGNORECASE)
+_AUM_SUFFIX_SYMBOL_TO_CURRENCY = {"€": "EUR", "£": "GBP", "¥": "JPY", "$": "USD"}
+
+
+def _parse_aum_trailing_currency(suffix: str) -> str | None:
+    """Return a declared ISO currency when *suffix* directly follows an AUM amount."""
+
+    text = suffix.strip()
+    if not text:
+        return None
+    iso = _AUM_CURRENCY_SUFFIX_ISO.fullmatch(text)
+    if iso is not None:
+        code = iso.group("currency").upper()
+        if code in _SUPPORTED_AUM_ISO_CURRENCIES:
+            return code
+        return None
+    word = _AUM_CURRENCY_SUFFIX_WORD.fullmatch(text)
+    if word is not None:
+        token = word.group("word").casefold()
+        if token.startswith("euro"):
+            return "EUR"
+        if token.startswith("pound"):
+            return "GBP"
+        return None
+    if len(text) == 1 and text in _AUM_SUFFIX_SYMBOL_TO_CURRENCY:
+        return _AUM_SUFFIX_SYMBOL_TO_CURRENCY[text]
+    return None
+
+
+def _parse_aum_amount_and_suffix(text: str) -> tuple[float, str] | None:
+    """Parse one AUM amount from *text* and return any trailing remainder."""
+
+    candidates = list(_AUM_WITH_UNIT.finditer(text))
+    if len(candidates) == 1:
+        match = candidates[0]
+        amount = float(match.group("amount").replace(",", ""))
+        unit = match.group("unit").lower()
+        multiplier = {
+            "b": 1_000_000_000.0,
+            "bn": 1_000_000_000.0,
+            "billion": 1_000_000_000.0,
+            "m": 1_000_000.0,
+            "mm": 1_000_000.0,
+            "million": 1_000_000.0,
+            "k": 1_000.0,
+            "thousand": 1_000.0,
+        }[unit]
+        return amount * multiplier, text[match.end() :]
+    if candidates:
+        return None
+    unitless = _AUM_UNITLESS.fullmatch(text)
+    if unitless is None:
+        return None
+    return float(unitless.group("amount").replace(",", "")), ""
 
 
 def _parse_aum(value: str) -> float | None:
@@ -2528,17 +2583,22 @@ def _parse_aum_with_currency(value: str) -> tuple[float, str] | None:
     """Parse a single AUM amount and its declared currency without FX conversion."""
 
     currency = "USD"
+    leading_currency: str | None = None
     text = value.strip()
     if text.startswith("€"):
         currency = "EUR"
+        leading_currency = "EUR"
         text = text[1:].strip()
     elif text.startswith("£"):
         currency = "GBP"
+        leading_currency = "GBP"
         text = text[1:].strip()
     elif text.startswith("¥"):
         currency = "JPY"
+        leading_currency = "JPY"
         text = text[1:].strip()
     elif text.startswith("$"):
+        leading_currency = "USD"
         text = text[1:].strip()
     else:
         prefix = _AUM_CURRENCY_PREFIX.match(text)
@@ -2546,10 +2606,21 @@ def _parse_aum_with_currency(value: str) -> tuple[float, str] | None:
             code = prefix.group("currency").upper()
             if code in _SUPPORTED_AUM_ISO_CURRENCIES:
                 currency = code
+                leading_currency = code
                 text = prefix.group("rest").strip()
-    amount = _parse_aum(text)
-    if amount is None:
+    parsed = _parse_aum_amount_and_suffix(text)
+    if parsed is None:
         return None
+    amount, remainder = parsed
+    trailing_currency = _parse_aum_trailing_currency(remainder)
+    if (
+        leading_currency is not None
+        and trailing_currency is not None
+        and leading_currency != trailing_currency
+    ):
+        return None
+    if trailing_currency is not None:
+        currency = trailing_currency
     return amount, currency
 
 

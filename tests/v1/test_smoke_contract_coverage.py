@@ -444,6 +444,11 @@ def test_evidence_backed_zero_aum_is_unavailable() -> None:
         ("$1.2bn", (1_200_000_000.0, "USD")),
         ("€1.2bn", (1_200_000_000.0, "EUR")),
         ("EUR 450 million", (450_000_000.0, "EUR")),
+        ("500 million EUR", (500_000_000.0, "EUR")),
+        ("500m EUR", (500_000_000.0, "EUR")),
+        ("500 million €", (500_000_000.0, "EUR")),
+        ("500 million GBP", (500_000_000.0, "GBP")),
+        ("500 million USD", (500_000_000.0, "USD")),
     ],
 )
 def test_parse_aum_with_currency_preserves_declared_currency(
@@ -505,6 +510,7 @@ def test_evidence_backed_scoring_blocking_field_keys_flags_invalid_asset_class()
         ("$1.2bn", ()),
         ("USD 1.2bn", ()),
         ("EUR 1.2bn", ("operations.aum",)),
+        ("1.2bn EUR", ("operations.aum",)),
         ("€1.2bn", ("operations.aum",)),
         ("GBP 500m", ("operations.aum",)),
     ],
