@@ -69,7 +69,8 @@ _MANAGEMENT_FEE_SCHEDULE_PARTIAL_RE = re.compile(
 )
 
 _MANAGEMENT_FEE_SCHEDULE_CONTINUATION_RE = re.compile(
-    rf"^\s*(?P<rate2>[0-9]+(?:\.[0-9]+)?%)\s+(?P<label2>{_MANAGEMENT_FEE_PERIOD_LABEL2})(?![A-Za-z])",
+    r"^(?P<conjunction>and\s+)?(?P<rate2>[0-9]+(?:\.[0-9]+)?%)\s+"
+    rf"(?P<label2>{_MANAGEMENT_FEE_PERIOD_LABEL2})(?![A-Za-z])",
     re.IGNORECASE,
 )
 
@@ -198,13 +199,25 @@ def parse_management_fee_schedule_across_spans(
 ) -> tuple[ManagementFeeScheduleEntry, ...] | None:
     """Parse a schedule split so the first tier ends in one span and the second opens the next."""
 
-    if not management_fee_schedule_is_partial(first_span_text):
-        return None
-    continuation = _MANAGEMENT_FEE_SCHEDULE_CONTINUATION_RE.match(continuation_span_text.strip())
+    first_span = first_span_text.rstrip()
+    second_span = continuation_span_text.lstrip()
+    continuation = _MANAGEMENT_FEE_SCHEDULE_CONTINUATION_RE.match(second_span)
     if continuation is None:
         return None
-    combined = first_span_text.rstrip() + " " + continuation_span_text.lstrip()
-    return parse_management_fee_schedule(combined)
+
+    # Exactly one span must supply the conjunction between tiers.
+    starts_with_and = continuation.group("conjunction") is not None
+    if starts_with_and == management_fee_schedule_is_partial(first_span):
+        return None
+
+    entries = parse_management_fee_schedule(f"{first_span} {second_span}")
+    # The shared parser can also find a schedule already complete in the first span.
+    continuation_rate_start = len(first_span) + 1 + continuation.start("rate2")
+    if entries is None or entries[1].char_start != continuation_rate_start:
+        return None
+    if starts_with_and and entries[0].char_end != len(first_span):
+        return None
+    return entries
 
 
 def parse_management_fee_schedule(text: str) -> tuple[ManagementFeeScheduleEntry, ...] | None:
