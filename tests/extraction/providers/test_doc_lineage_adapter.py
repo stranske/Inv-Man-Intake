@@ -200,6 +200,40 @@ def test_adapter_stepped_management_fee_label_and_snippet_stop_at_tier() -> None
     assert management_fee_schedule_step(tier_two) == (1, "thereafter")
 
 
+def test_split_fee_schedule_keeps_other_fields_on_both_pages() -> None:
+    document = _Document(
+        spans=[
+            _Span(
+                "Performance fee: 20% Management Fee: 1.75% during the Commitment Period and",
+                1,
+                (1, 2, 3, 4),
+            ),
+            _Span("1.25% thereafter Net return 1y: 8.5%", 2, (5, 6, 7, 8)),
+        ],
+        coverage=_Coverage(2, 0, 0),
+    )
+    provider = DocLineageExtractionProvider(
+        extractor=lambda *_args, **_kwargs: document,
+        cache_factory=lambda: object(),
+    )
+
+    result = provider.extract("doc-split-other-fields", b"%PDF-test")
+
+    fee_fields = [field for field in result.fields if field.key == "terms.management_fee"]
+    assert len(fee_fields) == 2
+    by_page_fee = {field.source_page: field for field in fee_fields}
+    assert by_page_fee[1].value == "1.75%"
+    assert by_page_fee[2].value == "1.25%"
+
+    fields = {field.key: field for field in result.fields}
+    assert fields["terms.performance_fee"].value == "20%"
+    assert fields["terms.performance_fee"].source_page == 1
+    assert fields["terms.performance_fee"].location.source_page == 1
+    assert fields["performance.net_return_1y"].value == "8.5%"
+    assert fields["performance.net_return_1y"].source_page == 2
+    assert fields["performance.net_return_1y"].location.source_page == 2
+
+
 def test_adapter_split_span_stepped_management_fee_emits_per_span_provenance() -> None:
     document = _Document(
         spans=[
