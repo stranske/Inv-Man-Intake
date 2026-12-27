@@ -2503,20 +2503,48 @@ _AUM_CURRENCY_SUFFIX_WORD = re.compile(
     r"^(?P<word>euros?|pounds?)(?:\s|$|[^\w])",
     re.IGNORECASE,
 )
+_AUM_CURRENCY_SUFFIX_FILLER = re.compile(r"^(?:in|of)\s+", re.IGNORECASE)
+_AUM_CURRENCY_SUFFIX_NAME = re.compile(
+    r"^(?P<name>(?:swiss\s+)?francs?|sterling|yen)(?:\s|$|[^\w])",
+    re.IGNORECASE,
+)
+_AUM_TRAILING_NON_CURRENCY_QUALIFIERS = frozenset({"AUM", "NET"})
 _AUM_SUFFIX_SYMBOL_TO_CURRENCY = {"€": "EUR", "£": "GBP", "¥": "JPY", "$": "USD"}
+
+
+def _aum_trailing_text_after_filler(suffix: str) -> str:
+    text = suffix.strip()
+    if not text:
+        return text
+    return _AUM_CURRENCY_SUFFIX_FILLER.sub("", text, count=1).strip()
+
+
+def _aum_trailing_declares_unresolved_currency(suffix: str) -> bool:
+    """True when trailing text names a currency the parser cannot map to ISO."""
+
+    text = _aum_trailing_text_after_filler(suffix)
+    if not text:
+        return False
+    if (
+        _AUM_CURRENCY_SUFFIX_NAME.match(text) is not None
+        or _AUM_CURRENCY_SUFFIX_WORD.match(text) is not None
+        or text[:1] in _AUM_SUFFIX_SYMBOL_TO_CURRENCY
+    ):
+        return False
+    iso = _AUM_CURRENCY_SUFFIX_ISO.match(text)
+    if iso is not None:
+        code = iso.group("currency").upper()
+        if code in _SUPPORTED_AUM_ISO_CURRENCIES:
+            return False
+        return code not in _AUM_TRAILING_NON_CURRENCY_QUALIFIERS
+    return False
 
 
 def _parse_aum_trailing_currency(suffix: str) -> str | None:
     """Return a declared ISO currency when *suffix* directly follows an AUM amount."""
 
-    text = suffix.strip()
+    text = _aum_trailing_text_after_filler(suffix)
     if not text:
-        return None
-    iso = _AUM_CURRENCY_SUFFIX_ISO.match(text)
-    if iso is not None:
-        code = iso.group("currency").upper()
-        if code in _SUPPORTED_AUM_ISO_CURRENCIES:
-            return code
         return None
     word = _AUM_CURRENCY_SUFFIX_WORD.match(text)
     if word is not None:
@@ -2525,6 +2553,22 @@ def _parse_aum_trailing_currency(suffix: str) -> str | None:
             return "EUR"
         if token.startswith("pound"):
             return "GBP"
+        return None
+    name = _AUM_CURRENCY_SUFFIX_NAME.match(text)
+    if name is not None:
+        token = name.group("name").casefold()
+        if "franc" in token:
+            return "CHF"
+        if token == "sterling":
+            return "GBP"
+        if token == "yen":
+            return "JPY"
+        return None
+    iso = _AUM_CURRENCY_SUFFIX_ISO.match(text)
+    if iso is not None:
+        code = iso.group("currency").upper()
+        if code in _SUPPORTED_AUM_ISO_CURRENCIES:
+            return code
         return None
     if text[:1] in _AUM_SUFFIX_SYMBOL_TO_CURRENCY:
         return _AUM_SUFFIX_SYMBOL_TO_CURRENCY[text[:1]]
@@ -2619,6 +2663,8 @@ def _parse_aum_with_currency(value: str) -> tuple[float, str] | None:
         return None
     amount, remainder = parsed
     trailing_currency = _parse_aum_trailing_currency(remainder)
+    if trailing_currency is None and _aum_trailing_declares_unresolved_currency(remainder):
+        return None
     if (
         leading_currency is not None
         and trailing_currency is not None

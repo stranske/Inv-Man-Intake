@@ -452,6 +452,11 @@ def test_evidence_backed_zero_aum_is_unavailable() -> None:
         ("500 million EUR as of Dec 2025", (500_000_000.0, "EUR")),
         ("500m EUR (approx.)", (500_000_000.0, "EUR")),
         ("500 million pounds sterling", (500_000_000.0, "GBP")),
+        ("500 million in EUR", (500_000_000.0, "EUR")),
+        ("500 million of EUR", (500_000_000.0, "EUR")),
+        ("500 million Swiss francs", (500_000_000.0, "CHF")),
+        ("500 million yen", (500_000_000.0, "JPY")),
+        ("500 million sterling", (500_000_000.0, "GBP")),
     ],
 )
 def test_parse_aum_with_currency_preserves_declared_currency(
@@ -467,6 +472,8 @@ def test_parse_aum_with_currency_preserves_declared_currency(
         ("€1.2bn USD", None),
         ("GBP 500m EUR", None),
         ("EUR 500m EUR", (500_000_000.0, "EUR")),
+        ("500 million in XYZ", None),
+        ("500 million XYZ", None),
     ],
 )
 def test_parse_aum_with_currency_rejects_conflicting_leading_and_trailing(
@@ -533,6 +540,9 @@ def test_evidence_backed_scoring_blocking_field_keys_flags_invalid_asset_class()
         ("€1.2bn", ("operations.aum",)),
         ("GBP 500m", ("operations.aum",)),
         ("500 million EUR as of Dec 2025", ("operations.aum",)),
+        ("500 million in EUR", ("operations.aum",)),
+        ("500 million Swiss francs", ("operations.aum",)),
+        ("500 million yen", ("operations.aum",)),
     ],
 )
 def test_evidence_backed_scoring_blocking_field_keys_flags_non_usd_aum(
