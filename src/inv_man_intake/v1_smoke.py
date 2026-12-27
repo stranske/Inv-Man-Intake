@@ -2495,8 +2495,14 @@ _SUPPORTED_AUM_ISO_CURRENCIES = frozenset(
     }
 )
 _AUM_CURRENCY_PREFIX = re.compile(r"^(?P<currency>[A-Z]{3})\s+(?P<rest>.+)$", re.IGNORECASE)
-_AUM_CURRENCY_SUFFIX_ISO = re.compile(r"^(?P<currency>[A-Z]{3})\s*\Z", re.IGNORECASE)
-_AUM_CURRENCY_SUFFIX_WORD = re.compile(r"^(?P<word>euros?|pounds?)\s*\Z", re.IGNORECASE)
+_AUM_CURRENCY_SUFFIX_ISO = re.compile(
+    r"^(?P<currency>[A-Z]{3})(?:\s|$|[^\w])",
+    re.IGNORECASE,
+)
+_AUM_CURRENCY_SUFFIX_WORD = re.compile(
+    r"^(?P<word>euros?|pounds?)(?:\s|$|[^\w])",
+    re.IGNORECASE,
+)
 _AUM_SUFFIX_SYMBOL_TO_CURRENCY = {"€": "EUR", "£": "GBP", "¥": "JPY", "$": "USD"}
 
 
@@ -2506,13 +2512,13 @@ def _parse_aum_trailing_currency(suffix: str) -> str | None:
     text = suffix.strip()
     if not text:
         return None
-    iso = _AUM_CURRENCY_SUFFIX_ISO.fullmatch(text)
+    iso = _AUM_CURRENCY_SUFFIX_ISO.match(text)
     if iso is not None:
         code = iso.group("currency").upper()
         if code in _SUPPORTED_AUM_ISO_CURRENCIES:
             return code
         return None
-    word = _AUM_CURRENCY_SUFFIX_WORD.fullmatch(text)
+    word = _AUM_CURRENCY_SUFFIX_WORD.match(text)
     if word is not None:
         token = word.group("word").casefold()
         if token.startswith("euro"):
@@ -2520,8 +2526,8 @@ def _parse_aum_trailing_currency(suffix: str) -> str | None:
         if token.startswith("pound"):
             return "GBP"
         return None
-    if len(text) == 1 and text in _AUM_SUFFIX_SYMBOL_TO_CURRENCY:
-        return _AUM_SUFFIX_SYMBOL_TO_CURRENCY[text]
+    if text[:1] in _AUM_SUFFIX_SYMBOL_TO_CURRENCY:
+        return _AUM_SUFFIX_SYMBOL_TO_CURRENCY[text[:1]]
     return None
 
 
