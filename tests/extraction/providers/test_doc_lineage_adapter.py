@@ -200,15 +200,24 @@ def test_adapter_stepped_management_fee_label_and_snippet_stop_at_tier() -> None
     assert management_fee_schedule_step(tier_two) == (1, "thereafter")
 
 
-def test_adapter_split_span_stepped_management_fee_emits_per_span_provenance() -> None:
+@pytest.mark.parametrize(
+    ("first_span_ending", "second_span_opening"),
+    [
+        pytest.param("", "and ", id="before-and"),
+        pytest.param(" and", "", id="after-and"),
+    ],
+)
+def test_adapter_split_span_stepped_management_fee_emits_per_span_provenance(
+    first_span_ending: str, second_span_opening: str
+) -> None:
     document = _Document(
         spans=[
             _Span(
-                "Management Fee: 1.75% during the Commitment Period and",
+                f"Management Fee: 1.75% during the Commitment Period{first_span_ending}",
                 1,
                 (1, 2, 3, 4),
             ),
-            _Span("1.25% thereafter", 2, (5, 6, 7, 8)),
+            _Span(f"{second_span_opening}1.25% thereafter", 2, (5, 6, 7, 8)),
         ],
         coverage=_Coverage(2, 0, 0),
     )

@@ -17,6 +17,7 @@ from inv_man_intake.extraction.providers.pdf_primary import (
 )
 from inv_man_intake.extraction.providers.primary import (
     PrimaryRegexExtractionProvider,
+    management_fee_schedule_is_partial,
     management_fee_schedule_step,
     parse_management_fee_schedule_across_spans,
 )
@@ -155,10 +156,18 @@ def test_fee_schedule_split_before_and_keeps_both_tiers(
     ]
 
 
-def test_single_fee_tier_is_extracted_without_a_continuation() -> None:
-    result = PrimaryRegexExtractionProvider().extract("one-tier", _FIRST_FEE_TIER.encode())
+@pytest.mark.parametrize(
+    ("text", "is_partial"),
+    [
+        pytest.param(_FIRST_FEE_TIER, False, id="complete-tier"),
+        pytest.param(_FIRST_FEE_TIER + " and", True, id="dangling-and"),
+    ],
+)
+def test_single_text_preserves_partial_fee_detection(text: str, is_partial: bool) -> None:
+    assert management_fee_schedule_is_partial(text) is is_partial
+
+    result = PrimaryRegexExtractionProvider().extract("one-tier", text.encode())
 
     fee_fields = [field for field in result.fields if field.key == "terms.management_fee"]
-    assert len(fee_fields) == 1
-    assert fee_fields[0].value == "1.75%"
-    assert management_fee_schedule_step(fee_fields[0]) is None
+    assert [field.value for field in fee_fields] == ([] if is_partial else ["1.75%"])
+    assert all(management_fee_schedule_step(field) is None for field in fee_fields)
