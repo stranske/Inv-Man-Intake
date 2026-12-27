@@ -460,6 +460,22 @@ def test_parse_aum_with_currency_preserves_declared_currency(
     assert _parse_aum_with_currency(value) == expected
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("$1.2bn EUR", None),
+        ("€1.2bn USD", None),
+        ("GBP 500m EUR", None),
+        ("EUR 500m EUR", (500_000_000.0, "EUR")),
+    ],
+)
+def test_parse_aum_with_currency_rejects_conflicting_leading_and_trailing(
+    value: str,
+    expected: tuple[float, str] | None,
+) -> None:
+    assert _parse_aum_with_currency(value) == expected
+
+
 def test_evidence_backed_non_usd_aum_skips_scoring_and_records_warning() -> None:
     warnings: list[str] = []
     derived = _evidence_backed_score_components(
