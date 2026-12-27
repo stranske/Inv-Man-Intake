@@ -221,6 +221,7 @@ def test_split_fee_schedule_keeps_other_fields_on_both_pages() -> None:
 
     fee_fields = [field for field in result.fields if field.key == "terms.management_fee"]
     assert len(fee_fields) == 2
+    assert {field.value for field in fee_fields} == {"1.75%", "1.25%"}
     by_page_fee = {field.source_page: field for field in fee_fields}
     assert by_page_fee[1].value == "1.75%"
     assert by_page_fee[2].value == "1.25%"
