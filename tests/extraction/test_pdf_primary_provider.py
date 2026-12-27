@@ -1,4 +1,4 @@
-"""Tests for real-byte PDF primary extraction."""
+"""Tests for PDF primary extraction and fee schedules split across page spans."""
 
 from __future__ import annotations
 
@@ -15,8 +15,14 @@ from inv_man_intake.extraction.providers.pdf_primary import (
     PdfPrimaryExtractionProvider,
     UnsupportedDocumentFormatError,
 )
+from inv_man_intake.extraction.providers.primary import (
+    PrimaryRegexExtractionProvider,
+    management_fee_schedule_step,
+    parse_management_fee_schedule_across_spans,
+)
 
 _FIXTURE_ROOT = Path("tests/fixtures/extraction")
+_FIRST_FEE_TIER = "Management Fee: 1.75% during the Commitment Period"
 
 
 def test_pdf_primary_provider_extracts_real_pdf_bytes_with_provenance() -> None:
@@ -103,3 +109,56 @@ def test_pdf_primary_provider_decodes_octal_escapes_before_field_matching() -> N
     assert management_fee.value == "1.25%"
     assert management_fee.source_page == 3
     assert management_fee.snippet == "Management fee: 1.25%"
+
+
+@pytest.mark.parametrize(
+    ("first_page", "second_page", "is_schedule"),
+    [
+        pytest.param(_FIRST_FEE_TIER, "and 1.25% thereafter", True, id="before-and"),
+        pytest.param(_FIRST_FEE_TIER + " and", "1.25% thereafter", True, id="after-and"),
+        pytest.param(_FIRST_FEE_TIER, "and 20% of profits", False, id="profits"),
+        pytest.param(
+            _FIRST_FEE_TIER,
+            "The fee is 1.25% thereafter.",
+            False,
+            id="unrelated-sentence",
+        ),
+        pytest.param(_FIRST_FEE_TIER, "1.25% thereafter", False, id="missing-and"),
+        pytest.param(_FIRST_FEE_TIER + " and", "and 1.25% thereafter", False, id="repeated-and"),
+        pytest.param(
+            _FIRST_FEE_TIER + " Benchmark: Equity",
+            "and 1.25% thereafter",
+            False,
+            id="intervening-field",
+        ),
+        pytest.param(
+            _FIRST_FEE_TIER + " and 1.25% thereafter",
+            "and 1.25% thereafter",
+            False,
+            id="already-complete-schedule",
+        ),
+    ],
+)
+def test_fee_schedule_split_before_and_keeps_both_tiers(
+    first_page: str, second_page: str, is_schedule: bool
+) -> None:
+    schedule = parse_management_fee_schedule_across_spans(first_page, second_page)
+
+    if not is_schedule:
+        assert schedule is None
+        return
+
+    assert schedule is not None
+    assert [(entry.step_index, entry.rate, entry.step_label) for entry in schedule] == [
+        (0, "1.75%", "during the Commitment Period"),
+        (1, "1.25%", "thereafter"),
+    ]
+
+
+def test_single_fee_tier_is_extracted_without_a_continuation() -> None:
+    result = PrimaryRegexExtractionProvider().extract("one-tier", _FIRST_FEE_TIER.encode())
+
+    fee_fields = [field for field in result.fields if field.key == "terms.management_fee"]
+    assert len(fee_fields) == 1
+    assert fee_fields[0].value == "1.75%"
+    assert management_fee_schedule_step(fee_fields[0]) is None
