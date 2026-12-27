@@ -226,12 +226,17 @@ def test_split_fee_schedule_keeps_other_fields_on_both_pages() -> None:
     assert by_page_fee[2].value == "1.25%"
 
     fields = {field.key: field for field in result.fields}
-    assert fields["terms.performance_fee"].value == "20%"
-    assert fields["terms.performance_fee"].source_page == 1
-    assert fields["terms.performance_fee"].location.source_page == 1
-    assert fields["performance.net_return_1y"].value == "8.5%"
-    assert fields["performance.net_return_1y"].source_page == 2
-    assert fields["performance.net_return_1y"].location.source_page == 2
+    performance_fee = fields["terms.performance_fee"]
+    assert performance_fee.value == "20%"
+    assert performance_fee.source_page == 1
+    assert performance_fee.location.source_page == 1
+    assert performance_fee.location.bbox == (1, 2, 3, 4)
+
+    net_return = fields["performance.net_return_1y"]
+    assert net_return.value == "8.5%"
+    assert net_return.source_page == 2
+    assert net_return.location.source_page == 2
+    assert net_return.location.bbox == (5, 6, 7, 8)
 
 
 def test_adapter_split_span_stepped_management_fee_emits_per_span_provenance() -> None:
