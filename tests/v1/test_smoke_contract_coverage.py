@@ -482,6 +482,14 @@ def test_evidence_backed_zero_aum_is_unavailable() -> None:
         ("500 million PER FUND", (500_000_000.0, "USD")),
         ("$500 million (SEC filing)", (500_000_000.0, "USD")),
         ("$500 million (SEC FILING)", (500_000_000.0, "USD")),
+        ("$500 million AVG", (500_000_000.0, "USD")),
+        ("$500 million MAX", (500_000_000.0, "USD")),
+        ("$500 million MIN", (500_000_000.0, "USD")),
+        ("$500 million CAP", (500_000_000.0, "USD")),
+        ("$500 million ETF", (500_000_000.0, "USD")),
+        ("$500 million YOY", (500_000_000.0, "USD")),
+        ("$500 million QOQ", (500_000_000.0, "USD")),
+        ("$500 million MOM", (500_000_000.0, "USD")),
     ],
 )
 def test_parse_aum_with_currency_preserves_declared_currency(
@@ -587,6 +595,14 @@ def test_evidence_backed_scoring_blocking_field_keys_flags_invalid_asset_class()
         ("$500 million in Dec 2025", ()),
         ("$500 million IN DEC 2025", ()),
         ("$500 million PER FUND", ()),
+        ("$500 million AVG", ()),
+        ("$500 million MAX", ()),
+        ("$500 million MIN", ()),
+        ("$500 million CAP", ()),
+        ("$500 million ETF", ()),
+        ("$500 million YOY", ()),
+        ("$500 million QOQ", ()),
+        ("$500 million MOM", ()),
     ],
 )
 def test_evidence_backed_scoring_blocking_field_keys_flags_non_usd_aum(
