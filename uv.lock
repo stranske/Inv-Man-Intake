@@ -29,6 +29,9 @@ pytest-cov = false
 pytest-xdist = false
 ruff = false
 
+[manifest]
+constraints = [{ name = "coverage", specifier = "==7.18.0" }]
+
 [[package]]
 name = "accelerate"
 version = "1.16.0"
