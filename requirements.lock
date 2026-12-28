@@ -44,8 +44,10 @@ colorama==0.4.6 ; sys_platform == 'win32'
     #   typer
 colorlog==6.12.0
     # via rapidocr
-coverage==7.18.1
-    # via pytest-cov
+coverage==7.18.0
+    # via
+    #   -c (workspace)
+    #   pytest-cov
 cuda-toolkit==13.2.2 ; sys_platform == 'linux'
     # via torch
 defusedxml==0.7.1
@@ -287,7 +289,7 @@ psutil==7.2.2
     # via accelerate
 pyclipper==1.4.0
     # via rapidocr
-pydantic==2.13.4
+pydantic==2.14.4
     # via
     #   inv-man-intake (pyproject.toml)
     #   docling-core
@@ -295,7 +297,7 @@ pydantic==2.13.4
     #   docling-slim
     #   langsmith
     #   pydantic-settings
-pydantic-core==2.46.4
+pydantic-core==2.50.5
     # via pydantic
 pydantic-settings==2.16.4
     # via
