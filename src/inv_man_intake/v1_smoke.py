@@ -2499,45 +2499,136 @@ _AUM_CURRENCY_SUFFIX_ISO = re.compile(
     r"^(?P<currency>[A-Z]{3})(?:\s|$|[^\w])",
     re.IGNORECASE,
 )
-_AUM_CURRENCY_SUFFIX_WORD = re.compile(
-    r"^(?P<word>euros?|pounds?)(?:\s|$|[^\w])",
-    re.IGNORECASE,
-)
+_AUM_CURRENCY_SUFFIX_ISO_UPPER = re.compile(r"^(?P<currency>[A-Z]{3})(?:\s|$|[^\w])")
+_AUM_CURRENCY_SUFFIX_LEADING_PUNCT = re.compile(r"^[,:\-]\s*")
+_AUM_CURRENCY_SUFFIX_LEADING_QUALIFIER = re.compile(r"^(?:aum|net)\s+", re.IGNORECASE)
 _AUM_CURRENCY_SUFFIX_FILLER = re.compile(r"^(?:in|of)\s+", re.IGNORECASE)
-_AUM_CURRENCY_SUFFIX_NAME = re.compile(
-    r"^(?P<name>(?:swiss\s+)?francs?|sterling|yen)(?:\s|$|[^\w])",
+_AUM_CURRENCY_SUFFIX_PARENS = re.compile(r"^\(\s*(?P<inner>[^()]+?)\s*\)")
+_AUM_CURRENCY_SUFFIX_NAMED: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^euros?(?:\s|$|[^\w])", re.IGNORECASE), "EUR"),
+    (
+        re.compile(
+            r"^(?:(?:british|uk|u\.k\.)\s+)?pounds?(?:\s+sterling)?(?:\s|$|[^\w])",
+            re.IGNORECASE,
+        ),
+        "GBP",
+    ),
+    (re.compile(r"^sterling(?:\s|$|[^\w])", re.IGNORECASE), "GBP"),
+    (re.compile(r"^(?:swiss\s+)?francs?(?:\s|$|[^\w])", re.IGNORECASE), "CHF"),
+    (re.compile(r"^(?:japanese\s+)?yen(?:\s|$|[^\w])", re.IGNORECASE), "JPY"),
+    (re.compile(r"^canadian\s+dollars?(?:\s|$|[^\w])", re.IGNORECASE), "CAD"),
+    (re.compile(r"^australian\s+dollars?(?:\s|$|[^\w])", re.IGNORECASE), "AUD"),
+    (re.compile(r"^hong\s+kong\s+dollars?(?:\s|$|[^\w])", re.IGNORECASE), "HKD"),
+    (re.compile(r"^singapore\s+dollars?(?:\s|$|[^\w])", re.IGNORECASE), "SGD"),
+    (re.compile(r"^new\s+zealand\s+dollars?(?:\s|$|[^\w])", re.IGNORECASE), "NZD"),
+    (re.compile(r"^(?:chinese\s+)?(?:yuan|renminbi)(?:\s|$|[^\w])", re.IGNORECASE), "CNY"),
+    (re.compile(r"^swedish\s+kron(?:a|or)(?:\s|$|[^\w])", re.IGNORECASE), "SEK"),
+    (re.compile(r"^norwegian\s+kron(?:e|er)(?:\s|$|[^\w])", re.IGNORECASE), "NOK"),
+    (re.compile(r"^danish\s+kron(?:e|er)(?:\s|$|[^\w])", re.IGNORECASE), "DKK"),
+    (re.compile(r"^indian\s+rupees?(?:\s|$|[^\w])", re.IGNORECASE), "INR"),
+    (re.compile(r"^(?:south\s+)?korean\s+won(?:\s|$|[^\w])", re.IGNORECASE), "KRW"),
+    (re.compile(r"^(?:brazilian\s+(?:real|reais)|reais)(?:\s|$|[^\w])", re.IGNORECASE), "BRL"),
+    (re.compile(r"^mexican\s+pesos?(?:\s|$|[^\w])", re.IGNORECASE), "MXN"),
+    (re.compile(r"^south\s+african\s+rand(?:\s|$|[^\w])", re.IGNORECASE), "ZAR"),
+    (re.compile(r"^(?:(?:u\.?s\.?|american)\s+)?dollars?(?:\s|$|[^\w])", re.IGNORECASE), "USD"),
+)
+_AUM_CURRENCY_SUFFIX_UNRESOLVED_NAME = re.compile(
+    r"^(?:(?:new\s+)?taiwan\s+dollars?|kron(?:a|e|or|er)|rupees?|pesos?|dirhams?|"
+    r"shekels?|zlotys?|liras?|baht|ringgit|rupiah|forints?|korun(?:a|as|y))(?:\s|$|[^\w])",
     re.IGNORECASE,
 )
-_AUM_TRAILING_NON_CURRENCY_QUALIFIERS = frozenset({"AUM", "NET"})
+_AUM_CURRENCY_SUFFIX_PREFIXED_DOLLAR = re.compile(
+    r"^(?P<prefix>US|CA|AU|HK|SG|NZ|C|A|S)\$(?:\s|$|[^\w])",
+    re.IGNORECASE,
+)
+_AUM_PREFIXED_DOLLAR_TO_CURRENCY = {
+    "US": "USD",
+    "CA": "CAD",
+    "C": "CAD",
+    "AU": "AUD",
+    "A": "AUD",
+    "HK": "HKD",
+    "SG": "SGD",
+    "S": "SGD",
+    "NZ": "NZD",
+}
+_AUM_TRAILING_NON_CURRENCY_QUALIFIERS = frozenset(
+    {
+        "AUM",
+        "NET",
+        "NAV",
+        "EST",
+        "YTD",
+        "MTD",
+        "QTD",
+        "EOD",
+        "EOM",
+        "EOY",
+        "EOQ",
+        "LTM",
+        "TTM",
+        "SMA",
+        "FOF",
+    }
+)
 _AUM_SUFFIX_SYMBOL_TO_CURRENCY = {"€": "EUR", "£": "GBP", "¥": "JPY", "$": "USD"}
 
 
 def _aum_trailing_text_after_filler(suffix: str) -> str:
     text = suffix.strip()
     if not text:
-        return text
+        return ""
+    text = _AUM_CURRENCY_SUFFIX_LEADING_PUNCT.sub("", text, count=1).strip()
+    text = _AUM_CURRENCY_SUFFIX_LEADING_QUALIFIER.sub("", text, count=1).strip()
     return _AUM_CURRENCY_SUFFIX_FILLER.sub("", text, count=1).strip()
+
+
+def _match_aum_trailing_currency_token(text: str) -> str | None:
+    if not text:
+        return None
+    for pattern, code in _AUM_CURRENCY_SUFFIX_NAMED:
+        if pattern.match(text) is not None:
+            return code
+    prefixed_dollar = _AUM_CURRENCY_SUFFIX_PREFIXED_DOLLAR.match(text)
+    if prefixed_dollar is not None:
+        return _AUM_PREFIXED_DOLLAR_TO_CURRENCY[prefixed_dollar.group("prefix").upper()]
+    iso = _AUM_CURRENCY_SUFFIX_ISO.match(text)
+    if iso is not None:
+        code = iso.group("currency").upper()
+        if code in _SUPPORTED_AUM_ISO_CURRENCIES:
+            return code
+    if text[:1] in _AUM_SUFFIX_SYMBOL_TO_CURRENCY:
+        return _AUM_SUFFIX_SYMBOL_TO_CURRENCY[text[:1]]
+    return None
+
+
+def _is_unresolved_aum_currency_token(text: str, *, full_iso_only: bool = False) -> bool:
+    if not text:
+        return False
+    if _AUM_CURRENCY_SUFFIX_UNRESOLVED_NAME.match(text) is not None:
+        return True
+    iso = _AUM_CURRENCY_SUFFIX_ISO_UPPER.match(text)
+    if iso is not None and (not full_iso_only or not text[iso.end() :].strip()):
+        code = iso.group("currency")
+        if code in _SUPPORTED_AUM_ISO_CURRENCIES:
+            return False
+        return code not in _AUM_TRAILING_NON_CURRENCY_QUALIFIERS
+    return False
 
 
 def _aum_trailing_declares_unresolved_currency(suffix: str) -> bool:
     """True when trailing text names a currency the parser cannot map to ISO."""
 
+    if _parse_aum_trailing_currency(suffix) is not None:
+        return False
     text = _aum_trailing_text_after_filler(suffix)
     if not text:
         return False
-    if (
-        _AUM_CURRENCY_SUFFIX_NAME.match(text) is not None
-        or _AUM_CURRENCY_SUFFIX_WORD.match(text) is not None
-        or text[:1] in _AUM_SUFFIX_SYMBOL_TO_CURRENCY
-    ):
-        return False
-    iso = _AUM_CURRENCY_SUFFIX_ISO.match(text)
-    if iso is not None:
-        code = iso.group("currency").upper()
-        if code in _SUPPORTED_AUM_ISO_CURRENCIES:
-            return False
-        return code not in _AUM_TRAILING_NON_CURRENCY_QUALIFIERS
-    return False
+    parens = _AUM_CURRENCY_SUFFIX_PARENS.match(text)
+    if parens is not None:
+        inner = _AUM_CURRENCY_SUFFIX_FILLER.sub("", parens.group("inner").strip(), count=1).strip()
+        return _is_unresolved_aum_currency_token(inner, full_iso_only=True)
+    return _is_unresolved_aum_currency_token(text)
 
 
 def _parse_aum_trailing_currency(suffix: str) -> str | None:
@@ -2546,33 +2637,11 @@ def _parse_aum_trailing_currency(suffix: str) -> str | None:
     text = _aum_trailing_text_after_filler(suffix)
     if not text:
         return None
-    word = _AUM_CURRENCY_SUFFIX_WORD.match(text)
-    if word is not None:
-        token = word.group("word").casefold()
-        if token.startswith("euro"):
-            return "EUR"
-        if token.startswith("pound"):
-            return "GBP"
-        return None
-    name = _AUM_CURRENCY_SUFFIX_NAME.match(text)
-    if name is not None:
-        token = name.group("name").casefold()
-        if "franc" in token:
-            return "CHF"
-        if token == "sterling":
-            return "GBP"
-        if token == "yen":
-            return "JPY"
-        return None
-    iso = _AUM_CURRENCY_SUFFIX_ISO.match(text)
-    if iso is not None:
-        code = iso.group("currency").upper()
-        if code in _SUPPORTED_AUM_ISO_CURRENCIES:
-            return code
-        return None
-    if text[:1] in _AUM_SUFFIX_SYMBOL_TO_CURRENCY:
-        return _AUM_SUFFIX_SYMBOL_TO_CURRENCY[text[:1]]
-    return None
+    parens = _AUM_CURRENCY_SUFFIX_PARENS.match(text)
+    if parens is not None:
+        inner = _AUM_CURRENCY_SUFFIX_FILLER.sub("", parens.group("inner").strip(), count=1).strip()
+        return _match_aum_trailing_currency_token(inner)
+    return _match_aum_trailing_currency_token(text)
 
 
 def _parse_aum_amount_and_suffix(text: str) -> tuple[float, str] | None:

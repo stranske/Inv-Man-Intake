@@ -449,6 +449,7 @@ def test_evidence_backed_zero_aum_is_unavailable() -> None:
         ("500 million €", (500_000_000.0, "EUR")),
         ("500 million GBP", (500_000_000.0, "GBP")),
         ("500 million USD", (500_000_000.0, "USD")),
+        ("500 million euros", (500_000_000.0, "EUR")),
         ("500 million EUR as of Dec 2025", (500_000_000.0, "EUR")),
         ("500m EUR (approx.)", (500_000_000.0, "EUR")),
         ("500 million pounds sterling", (500_000_000.0, "GBP")),
@@ -456,7 +457,17 @@ def test_evidence_backed_zero_aum_is_unavailable() -> None:
         ("500 million of EUR", (500_000_000.0, "EUR")),
         ("500 million Swiss francs", (500_000_000.0, "CHF")),
         ("500 million yen", (500_000_000.0, "JPY")),
+        ("500 million Japanese yen", (500_000_000.0, "JPY")),
         ("500 million sterling", (500_000_000.0, "GBP")),
+        ("500 million British pounds", (500_000_000.0, "GBP")),
+        ("500 million Canadian dollars", (500_000_000.0, "CAD")),
+        ("500 million (EUR)", (500_000_000.0, "EUR")),
+        ("500 million AUM in EUR", (500_000_000.0, "EUR")),
+        ("500 million AUM", (500_000_000.0, "USD")),
+        ("500 million net", (500_000_000.0, "USD")),
+        ("$500 million in Dec 2025", (500_000_000.0, "USD")),
+        ("$500 million per fund", (500_000_000.0, "USD")),
+        ("$500 million (SEC filing)", (500_000_000.0, "USD")),
     ],
 )
 def test_parse_aum_with_currency_preserves_declared_currency(
@@ -470,10 +481,14 @@ def test_parse_aum_with_currency_preserves_declared_currency(
     [
         ("$1.2bn EUR", None),
         ("€1.2bn USD", None),
+        ("€500 million US dollars", None),
         ("GBP 500m EUR", None),
         ("EUR 500m EUR", (500_000_000.0, "EUR")),
         ("500 million in XYZ", None),
         ("500 million XYZ", None),
+        ("500 million (XYZ)", None),
+        ("500 million kronor", None),
+        ("500 million zloty", None),
     ],
 )
 def test_parse_aum_with_currency_rejects_conflicting_leading_and_trailing(
@@ -543,6 +558,11 @@ def test_evidence_backed_scoring_blocking_field_keys_flags_invalid_asset_class()
         ("500 million in EUR", ("operations.aum",)),
         ("500 million Swiss francs", ("operations.aum",)),
         ("500 million yen", ("operations.aum",)),
+        ("500 million (EUR)", ("operations.aum",)),
+        ("500 million Canadian dollars", ("operations.aum",)),
+        ("500 million zloty", ("operations.aum",)),
+        ("500 million AUM", ()),
+        ("$500 million in Dec 2025", ()),
     ],
 )
 def test_evidence_backed_scoring_blocking_field_keys_flags_non_usd_aum(
