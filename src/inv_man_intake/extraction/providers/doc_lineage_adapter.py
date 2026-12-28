@@ -138,6 +138,33 @@ class DocLineageExtractionProvider:
                                 snippet_metadata=schedule_field.snippet_metadata,
                             )
                         )
+                    for page_span, page_text, page_location in (
+                        (span, delimited, location),
+                        (next_span, next_delimited, next_location),
+                    ):
+                        parsed = self._field_extractor.extract(
+                            source_doc_id, page_text.encode("utf-8")
+                        )
+                        for field in parsed.fields:
+                            if field.key == "terms.management_fee":
+                                continue
+                            dedup_key = management_fee_dedup_key(field)
+                            if dedup_key in seen_keys:
+                                continue
+                            seen_keys.add(dedup_key)
+                            fields.append(
+                                ExtractedField(
+                                    key=field.key,
+                                    value=cap_categorical_field_value(field.key, field.value),
+                                    confidence=field.confidence,
+                                    source_doc_id=source_doc_id,
+                                    source_page=page_span.page,
+                                    method=f"{self.name}:{page_span.source}",
+                                    location=page_location,
+                                    snippet=field.snippet,
+                                    snippet_metadata=field.snippet_metadata,
+                                )
+                            )
                     span_index += 2
                     continue
 
