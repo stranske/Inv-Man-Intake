@@ -52,11 +52,7 @@ coverage==7.18.0
     # via
     #   -c (workspace)
     #   pytest-cov
-cuda-bindings==13.3.1 ; python_full_version < '3.15' and sys_platform == 'linux'
-    # via torch
-cuda-pathfinder==1.6.0 ; python_full_version < '3.15' and sys_platform == 'linux'
-    # via cuda-bindings
-cuda-toolkit==13.0.3.0 ; sys_platform == 'linux'
+cuda-toolkit==13.2.2 ; sys_platform == 'linux'
     # via torch
 defusedxml==0.7.1
     # via
@@ -188,46 +184,46 @@ numpy==2.5.1
     #   shapely
     #   torchvision
     #   transformers
-nvidia-cublas==13.1.1.3 ; sys_platform == 'linux'
+nvidia-cublas==13.4.3.11 ; sys_platform == 'linux'
     # via
-    #   cuda-toolkit
     #   nvidia-cudnn-cu13
     #   nvidia-cusolver
-nvidia-cuda-cupti==13.0.85 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'
+    #   torch
+nvidia-cuda-cccl==13.3.5.0.6 ; sys_platform == 'linux'
+    # via nvidia-nvshmem-cu13
+nvidia-cuda-cupti==13.2.86 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'
     # via cuda-toolkit
-nvidia-cuda-nvrtc==13.0.88 ; sys_platform == 'linux'
+nvidia-cuda-nvrtc==13.2.86 ; sys_platform == 'linux'
     # via
     #   cuda-toolkit
     #   nvidia-cublas
-nvidia-cuda-runtime==13.0.96 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'
+nvidia-cuda-runtime==13.2.86 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'
     # via cuda-toolkit
-nvidia-cudnn-cu13==9.20.0.48 ; sys_platform == 'linux'
+nvidia-cudnn-cu13==9.28.1.4 ; sys_platform == 'linux'
     # via torch
-nvidia-cufft==12.0.0.61 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'
+nvidia-cufft==12.2.0.57 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'
     # via cuda-toolkit
-nvidia-cufile==1.15.1.6 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'
+nvidia-cufile==1.17.1.22 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'
     # via cuda-toolkit
-nvidia-curand==10.4.0.35 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'
-    # via cuda-toolkit
-nvidia-cusolver==12.0.4.66 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'
-    # via cuda-toolkit
-nvidia-cusparse==12.6.3.3 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'
+nvidia-cusolver==12.2.0.11 ; sys_platform == 'linux'
+    # via torch
+nvidia-cusparse==12.7.10.12 ; sys_platform == 'linux'
     # via
     #   cuda-toolkit
     #   nvidia-cusolver
-nvidia-cusparselt-cu13==0.8.1 ; sys_platform == 'linux'
+nvidia-cusparselt-cu13==0.8.1.post1 ; sys_platform == 'linux'
     # via torch
-nvidia-nccl-cu13==2.29.7 ; sys_platform == 'linux'
+nvidia-nccl-cu13==2.32.3 ; sys_platform == 'linux'
     # via torch
-nvidia-nvjitlink==13.3.33 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'
+nvidia-nvjitlink==13.3.33 ; sys_platform == 'linux'
     # via
     #   cuda-toolkit
     #   nvidia-cufft
     #   nvidia-cusolver
     #   nvidia-cusparse
-nvidia-nvshmem-cu13==3.4.5 ; sys_platform == 'linux'
+nvidia-nvshmem-cu13==3.8.0 ; sys_platform == 'linux'
     # via torch
-nvidia-nvtx==13.0.85 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'
+nvidia-nvtx==13.2.86 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'
     # via cuda-toolkit
 omegaconf==2.3.1
     # via rapidocr
@@ -283,7 +279,7 @@ psutil==7.2.2
     # via accelerate
 pyclipper==1.4.0
     # via rapidocr
-pydantic==2.13.4
+pydantic==2.14.4
     # via
     #   inv-man-intake (pyproject.toml)
     #   docling-core
@@ -292,7 +288,7 @@ pydantic==2.13.4
     #   docling-slim
     #   langsmith
     #   pydantic-settings
-pydantic-core==2.46.4
+pydantic-core==2.50.5
     # via pydantic
 pydantic-settings==2.14.2
     # via
@@ -430,14 +426,14 @@ tokenizers==0.22.2
     # via transformers
 tomlkit==0.15.3
     # via inv-man-intake (pyproject.toml)
-torch==2.13.0
+torch==2.16.0
     # via
     #   accelerate
     #   docling-ibm-models
     #   docling-slim
     #   safetensors
     #   torchvision
-torchvision==0.28.0
+torchvision==0.29.2
     # via
     #   docling-ibm-models
     #   docling-slim
@@ -468,7 +464,7 @@ tree-sitter-python==0.25.0
     # via docling-core
 tree-sitter-typescript==0.23.2
     # via docling-core
-triton==3.7.1 ; python_full_version < '3.15' and sys_platform == 'linux'
+triton==3.9.0 ; python_full_version < '3.16' and sys_platform == 'linux'
     # via torch
 typer==0.24.2
     # via
@@ -491,7 +487,7 @@ typing-extensions==4.16.0
     #   python-pptx
     #   torch
     #   typing-inspection
-typing-inspection==0.4.2
+typing-inspection==0.4.5
     # via
     #   pydantic
     #   pydantic-settings
