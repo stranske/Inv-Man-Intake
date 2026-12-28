@@ -130,7 +130,7 @@ jobs:
     with:
       primary-python-version: '3.14'
       coverage-python-version: '3.14'
-      python-versions: '["3.13", "3.14"]'
+      python-versions: '["3.13", "3.14", "3.15"]'
       coverage-min: "80"
       # Run the Black format check on PRs too. ci.yml (push-to-main) already enforces
       # Black (format_check defaults true), so leaving it off here let unformatted code
