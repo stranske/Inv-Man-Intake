@@ -2494,7 +2494,30 @@ _SUPPORTED_AUM_ISO_CURRENCIES = frozenset(
         "ZAR",
     }
 )
+_AUM_CURRENCY_SYMBOLS: dict[str, str] = {
+    "€": "EUR",
+    "£": "GBP",
+    "¥": "JPY",
+    "$": "USD",
+}
+_AUM_TRAILING_CURRENCY_WORDS: dict[str, str] = {
+    "euro": "EUR",
+    "euros": "EUR",
+    "pound": "GBP",
+    "pounds": "GBP",
+}
 _AUM_CURRENCY_PREFIX = re.compile(r"^(?P<currency>[A-Z]{3})\s+(?P<rest>.+)$", re.IGNORECASE)
+_AUM_LEADING_CURRENCY_BEFORE_AMOUNT = re.compile(
+    r"(?:(?P<symbol>[€£¥$])|\b(?P<currency>[A-Z]{3}))\s*\Z",
+    re.IGNORECASE,
+)
+_AUM_TRAILING_CURRENCY = re.compile(
+    r"^(?:\s*(?P<symbol>[€£¥$])(?![0-9])|\s+(?P<word>[A-Za-z]+)\b)",
+)
+_AUM_UNITLESS_WITH_SURROUNDING = re.compile(
+    rf"^(?P<before>(?:[€£¥$]|[A-Z]{{3}}\s+)?\s*)(?P<amount>{_AUM_AMOUNT})(?P<after>.*)\Z",
+    re.IGNORECASE,
+)
 
 
 def _parse_aum(value: str) -> float | None:
@@ -2524,33 +2547,103 @@ def _parse_aum(value: str) -> float | None:
     return float(unitless.group("amount").replace(",", ""))
 
 
-def _parse_aum_with_currency(value: str) -> tuple[float, str] | None:
-    """Parse a single AUM amount and its declared currency without FX conversion."""
+def _parse_leading_aum_currency(before: str) -> tuple[str | None, bool]:
+    """Return ``(currency, conflicted)`` from text preceding an AUM amount."""
 
-    currency = "USD"
-    text = value.strip()
-    if text.startswith("€"):
-        currency = "EUR"
-        text = text[1:].strip()
-    elif text.startswith("£"):
-        currency = "GBP"
-        text = text[1:].strip()
-    elif text.startswith("¥"):
-        currency = "JPY"
-        text = text[1:].strip()
-    elif text.startswith("$"):
-        text = text[1:].strip()
+    trimmed = before.strip()
+    if not trimmed:
+        return None, False
+
+    start_currency: str | None = None
+    if trimmed[0] in _AUM_CURRENCY_SYMBOLS:
+        start_currency = _AUM_CURRENCY_SYMBOLS[trimmed[0]]
     else:
-        prefix = _AUM_CURRENCY_PREFIX.match(text)
+        prefix = _AUM_CURRENCY_PREFIX.match(trimmed)
         if prefix is not None:
             code = prefix.group("currency").upper()
             if code in _SUPPORTED_AUM_ISO_CURRENCIES:
-                currency = code
-                text = prefix.group("rest").strip()
-    amount = _parse_aum(text)
+                start_currency = code
+
+    end_currency: str | None = None
+    end_match = _AUM_LEADING_CURRENCY_BEFORE_AMOUNT.search(trimmed)
+    if end_match is not None:
+        symbol = end_match.group("symbol")
+        if symbol is not None:
+            end_currency = _AUM_CURRENCY_SYMBOLS[symbol]
+        else:
+            code = end_match.group("currency").upper()
+            if code in _SUPPORTED_AUM_ISO_CURRENCIES:
+                end_currency = code
+
+    if start_currency is not None and end_currency is not None and start_currency != end_currency:
+        return None, True
+    return end_currency or start_currency, False
+
+
+def _parse_trailing_aum_currency(after: str) -> tuple[str | None, int]:
+    """Return ``(currency, consumed_end)`` when a currency directly follows an AUM amount."""
+
+    match = _AUM_TRAILING_CURRENCY.match(after)
+    if match is None:
+        return None, 0
+    symbol = match.group("symbol")
+    if symbol is not None:
+        return _AUM_CURRENCY_SYMBOLS[symbol], match.end()
+    word = match.group("word")
+    if word is not None:
+        upper = word.upper()
+        if upper in _SUPPORTED_AUM_ISO_CURRENCIES:
+            return upper, match.end()
+        lower = word.lower()
+        if lower in _AUM_TRAILING_CURRENCY_WORDS:
+            return _AUM_TRAILING_CURRENCY_WORDS[lower], match.end()
+    return None, 0
+
+
+def _parse_aum_with_currency(value: str) -> tuple[float, str] | None:
+    """Parse a single AUM amount and its declared currency without FX conversion."""
+
+    text = value.strip()
+    candidates = list(_AUM_WITH_UNIT.finditer(text))
+    if len(candidates) > 1:
+        return None
+    if len(candidates) == 1:
+        match = candidates[0]
+        before = text[: match.start("amount")]
+        after = text[match.end() :]
+        amount = _parse_aum(match.group(0))
+        strict_surroundings = False
+    else:
+        unitless_match = _AUM_UNITLESS_WITH_SURROUNDING.match(text)
+        if unitless_match is None:
+            return None
+        before = unitless_match.group("before")
+        after = unitless_match.group("after")
+        amount = _parse_aum(unitless_match.group("amount"))
+        strict_surroundings = True
+
     if amount is None:
         return None
-    return amount, currency
+
+    leading_currency, conflicted = _parse_leading_aum_currency(before)
+    if conflicted or (strict_surroundings and before.strip() and leading_currency is None):
+        return None
+
+    trailing_currency, consumed = _parse_trailing_aum_currency(after)
+    if (
+        strict_surroundings
+        and after.strip()
+        and (trailing_currency is None or after[consumed:].strip())
+    ):
+        return None
+
+    if (
+        leading_currency is not None
+        and trailing_currency is not None
+        and leading_currency != trailing_currency
+    ):
+        return None
+    return amount, leading_currency or trailing_currency or "USD"
 
 
 def _unavailable_explainability(reason: str) -> dict[str, object]:

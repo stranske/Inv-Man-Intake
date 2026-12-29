@@ -444,10 +444,36 @@ def test_evidence_backed_zero_aum_is_unavailable() -> None:
         ("$1.2bn", (1_200_000_000.0, "USD")),
         ("€1.2bn", (1_200_000_000.0, "EUR")),
         ("EUR 450 million", (450_000_000.0, "EUR")),
+        ("500 million EUR", (500_000_000.0, "EUR")),
+        ("500m EUR", (500_000_000.0, "EUR")),
+        ("500 million €", (500_000_000.0, "EUR")),
+        ("500m€", (500_000_000.0, "EUR")),
+        ("500 million euro", (500_000_000.0, "EUR")),
+        ("500 million euros", (500_000_000.0, "EUR")),
+        ("500 million GBP", (500_000_000.0, "GBP")),
+        ("500 million pound", (500_000_000.0, "GBP")),
+        ("500 million pounds", (500_000_000.0, "GBP")),
+        ("500 million £", (500_000_000.0, "GBP")),
+        ("500 million USD", (500_000_000.0, "USD")),
+        ("500 million $", (500_000_000.0, "USD")),
+        ("500 million ¥", (500_000_000.0, "JPY")),
+        ("€500 million EUR", (500_000_000.0, "EUR")),
+        ("$500 million USD", (500_000_000.0, "USD")),
+        ("£500 million pounds", (500_000_000.0, "GBP")),
+        ("$500 million EUR", None),
+        ("USD 500 million EUR", None),
+        ("€500 million USD", None),
+        ("EUR 500 million GBP", None),
+        ("£500 million euros", None),
+        ("Net $500 million EUR", None),
+        ("EUR $500 million", None),
+        ("450 EUR", (450.0, "EUR")),
+        ("$450 EUR", None),
+        ("500 million European", (500_000_000.0, "USD")),
     ],
 )
 def test_parse_aum_with_currency_preserves_declared_currency(
-    value: str, expected: tuple[float, str]
+    value: str, expected: tuple[float, str] | None
 ) -> None:
     assert _parse_aum_with_currency(value) == expected
 
@@ -504,9 +530,15 @@ def test_evidence_backed_scoring_blocking_field_keys_flags_invalid_asset_class()
     [
         ("$1.2bn", ()),
         ("USD 1.2bn", ()),
+        ("500 million USD", ()),
         ("EUR 1.2bn", ("operations.aum",)),
+        ("1.2bn EUR", ("operations.aum",)),
         ("€1.2bn", ("operations.aum",)),
+        ("500 million €", ("operations.aum",)),
+        ("500 million euros", ("operations.aum",)),
         ("GBP 500m", ("operations.aum",)),
+        ("500 million pounds", ("operations.aum",)),
+        ("$500 million EUR", ("operations.aum",)),
     ],
 )
 def test_evidence_backed_scoring_blocking_field_keys_flags_non_usd_aum(
