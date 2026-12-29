@@ -270,7 +270,7 @@ psutil==7.2.2
     # via accelerate
 pyclipper==1.4.0
     # via rapidocr
-pydantic==2.13.4
+pydantic==2.14.4
     # via
     #   inv-man-intake (pyproject.toml)
     #   docling-core
@@ -279,7 +279,7 @@ pydantic==2.13.4
     #   docling-slim
     #   langsmith
     #   pydantic-settings
-pydantic-core==2.46.4
+pydantic-core==2.50.5
     # via pydantic
 pydantic-settings==2.14.2
     # via
@@ -441,7 +441,7 @@ typer==0.24.2
     #   docling-core
     #   docling-slim
     #   transformers
-typing-extensions==4.15.0
+typing-extensions==4.16.0
     # via
     #   beautifulsoup4
     #   docling-core
@@ -455,7 +455,7 @@ typing-extensions==4.15.0
     #   python-pptx
     #   torch
     #   typing-inspection
-typing-inspection==0.4.2
+typing-inspection==0.4.5
     # via
     #   pydantic
     #   pydantic-settings
