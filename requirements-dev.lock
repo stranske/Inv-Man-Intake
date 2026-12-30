@@ -46,7 +46,7 @@ colorama==0.4.6 ; sys_platform == 'win32'
     #   tqdm
 colorlog==6.10.1
     # via rapidocr
-coverage==7.18.0
+coverage==7.18.1
     # via
     #   -c (workspace)
     #   pytest-cov
