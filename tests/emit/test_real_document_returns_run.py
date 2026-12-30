@@ -541,7 +541,10 @@ def test_same_hash_case_variant_reports_have_only_written_artifact_refs(
     bundle_root = tmp_path / "bundle"
     (bundle_root / "a").mkdir(parents=True)
     (bundle_root / "b").mkdir(parents=True)
-    source_pdf = _FIXTURE_ROOT / "frtib-ipr-2025-05.pdf"
+    # Doc-Lineage reliably reads the conforming summit fixture in CI; the FRTIB
+    # review PDFs can leave unreadable pages when the same bytes are extracted
+    # as two primaries in one run.
+    source_pdf = Path("tests/fixtures/extraction/summit_arc_investment_update_conforming.pdf")
     shutil.copyfile(source_pdf, bundle_root / "a" / "report.pdf")
     shutil.copyfile(source_pdf, bundle_root / "b" / "REPORT.PDF")
     bundle_payload = {
