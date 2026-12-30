@@ -4688,6 +4688,202 @@ def test_ingest_pptx_reordered_presentation_aligns_field_image_and_return_citati
     assert audit_pages == {"2024-01-31": 1, "2024-02-29": 2}
 
 
+def test_ingest_durable_registry_refreshes_uncorrected_pptx_fields_after_upgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1244: re-ingesting a PPTX after slide-order upgrade refreshes stale uncorrected registry rows."""
+    import sqlite3
+
+    from inv_man_intake.data.repository import CoreRepository, FieldProvenanceRepository
+    from inv_man_intake.extraction.providers.pptx_primary import (
+        OrderedPptxSlide,
+        PptxPrimaryExtractionProvider,
+    )
+
+    bundle = json.loads(
+        Path("tests/fixtures/intake/pptx_primary_mixed_bundle.json").read_text(encoding="utf-8")
+    )
+    deck_name = "harborline_strategy_review.pptx"
+    workbook_name = "harborline_performance_snapshot.xlsx"
+    bundle["files"] = [
+        entry for entry in bundle["files"] if entry["file_name"] in {deck_name, workbook_name}
+    ]
+    bundle_dir = tmp_path / "bundle"
+    bundle_dir.mkdir()
+    bundle_path = bundle_dir / "bundle.json"
+    bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
+    _write_performance_workbook(bundle_dir / workbook_name, list(_SCORE_ROWS))
+
+    slide_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide"
+    presentation = (
+        '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<p:sldIdLst><p:sldId id="256" r:id="rId7"/><p:sldId id="257" r:id="rId2"/>'
+        "</p:sldIdLst></p:presentation>"
+    )
+    presentation_rels = (
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        f'<Relationship Id="rId2" Type="{slide_type}" Target="slides/slide2.xml"/>'
+        f'<Relationship Id="rId7" Type="{slide_type}" Target="/ppt/slides/slide7.xml"/>'
+        "</Relationships>"
+    )
+
+    def slide_xml(*lines: str) -> str:
+        paragraphs = "".join(f"<a:p><a:r><a:t>{line}</a:t></a:r></a:p>" for line in lines)
+        return (
+            '<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+            'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+            f"<p:cSld><p:spTree><p:sp><p:txBody>{paragraphs}</p:txBody></p:sp></p:spTree></p:cSld>"
+            "</p:sld>"
+        )
+
+    with ZipFile(bundle_dir / deck_name, "w") as archive:
+        archive.writestr("ppt/presentation.xml", presentation)
+        archive.writestr("ppt/_rels/presentation.xml.rels", presentation_rels)
+        # Unreferenced slide1 sorts first by filename (legacy order) but is ignored after #1181.
+        archive.writestr(
+            "ppt/slides/slide1.xml",
+            slide_xml(
+                "Strategy asset class: orphan-class",
+                "Key person risk: orphan-risk",
+            ),
+        )
+        # Displayed slide 2 (lower filename index than slide7).
+        archive.writestr(
+            "ppt/slides/slide2.xml",
+            slide_xml(
+                "Management fee: 0.75%",
+                "AUM: $750M",
+            ),
+        )
+        # Displayed slide 1 (higher filename index than slide2).
+        archive.writestr(
+            "ppt/slides/slide7.xml",
+            slide_xml(
+                "Strategy asset class: credit",
+                "Management fee: 1.25%",
+                "Net return 1y: 8.40%",
+            ),
+        )
+
+    # Simulate pre-#1181 filename-order extraction on the first durable ingest.
+    legacy_slides = (
+        OrderedPptxSlide(
+            position=1,
+            part_path="ppt/slides/slide1.xml",
+            rels_path="ppt/slides/_rels/slide1.xml.rels",
+            text="Strategy asset class: orphan-class\nKey person risk: orphan-risk",
+            logical_lines=("Strategy asset class: orphan-class", "Key person risk: orphan-risk"),
+        ),
+        OrderedPptxSlide(
+            position=2,
+            part_path="ppt/slides/slide2.xml",
+            rels_path="ppt/slides/_rels/slide2.xml.rels",
+            text="Management fee: 0.75%\nAUM: $750M",
+            logical_lines=("Management fee: 0.75%", "AUM: $750M"),
+        ),
+        OrderedPptxSlide(
+            position=3,
+            part_path="ppt/slides/slide7.xml",
+            rels_path="ppt/slides/_rels/slide7.xml.rels",
+            text="Strategy asset class: credit\nManagement fee: 1.25%\nNet return 1y: 8.40%",
+            logical_lines=(
+                "Strategy asset class: credit",
+                "Management fee: 1.25%",
+                "Net return 1y: 8.40%",
+            ),
+        ),
+    )
+
+    durable_args = _durable_args(tmp_path)
+    with monkeypatch.context() as pre_upgrade:
+        pre_upgrade.setattr(
+            PptxPrimaryExtractionProvider,
+            "ordered_slides",
+            staticmethod(lambda _content: legacy_slides),
+        )
+        assert main([str(bundle_path), "--out", str(tmp_path / "out-v1"), *durable_args]) == 0
+
+    run_v1 = json.loads((tmp_path / "out-v1" / "run.json").read_text(encoding="utf-8"))
+    deck_doc_id = _ids_by_file_name(run_v1)[deck_name]
+    registry_db = tmp_path / "registry" / "reg.sqlite"
+
+    connection = sqlite3.connect(registry_db)
+    try:
+        core_repo = CoreRepository(connection)
+        provenance_repo = FieldProvenanceRepository(connection)
+        v1_rows = {
+            key: (value, page) for key, value, page in core_repo.list_provenance_rows(deck_doc_id)
+        }
+        assert v1_rows["terms.management_fee"] == ("0.75%", 2)
+        assert v1_rows["performance.net_return_1y"] == ("8.40%", 3)
+        assert v1_rows["strategy.asset_class"] == ("orphan-class", 1)
+        assert v1_rows["team.key_person_risk"] == ("orphan-risk", 1)
+
+        # Record an analyst correction on strategy.asset_class; it must survive re-ingest intact.
+        asset_class_field_id = f"{deck_doc_id}:strategy.asset_class"
+        provenance_repo.append_correction(
+            asset_class_field_id,
+            corrected_value="analyst-credit",
+            corrected_at="2026-04-01T12:00:00Z",
+            reason="analyst review",
+            corrected_by="analyst_001",
+        )
+    finally:
+        connection.close()
+
+    # Re-ingest the same bundle after upgrading to presentation-relationship slide ordering.
+    assert main([str(bundle_path), "--out", str(tmp_path / "out-v2"), *durable_args]) == 0
+    run_v2 = json.loads((tmp_path / "out-v2" / "run.json").read_text(encoding="utf-8"))
+    v2_run_fields = {field["key"]: field for field in run_v2["fields"]}
+    assert v2_run_fields["terms.management_fee"]["value"] == "1.25%"
+    assert v2_run_fields["terms.management_fee"]["source_page"] == 1
+    assert "team.key_person_risk" not in v2_run_fields
+
+    connection = sqlite3.connect(registry_db)
+    try:
+        core_repo = CoreRepository(connection)
+        provenance_repo = FieldProvenanceRepository(connection)
+        v2_rows = {
+            key: (value, page) for key, value, page in core_repo.list_provenance_rows(deck_doc_id)
+        }
+        assert v2_rows["terms.management_fee"] == ("1.25%", 1)
+        assert v2_rows["performance.net_return_1y"] == ("8.40%", 1)
+        assert v2_rows["operations.aum"] == ("$750M", 2)
+        assert "team.key_person_risk" not in v2_rows
+
+        fee_row = connection.execute(
+            "SELECT value, source_page, source_snippet, extracted_at "
+            "FROM extracted_fields WHERE field_id = ?",
+            (f"{deck_doc_id}:terms.management_fee",),
+        ).fetchone()
+        assert fee_row is not None
+        assert fee_row[:3] == ("1.25%", 1, "Management fee: 1.25%")
+        fee_extracted_at = fee_row[3]
+        assert provenance_repo.get_latest_value(f"{deck_doc_id}:terms.management_fee") == "1.25%"
+
+        # Analyst-corrected field preserves its original extracted row and correction history.
+        assert v2_rows["strategy.asset_class"] == ("orphan-class", 1)
+        assert provenance_repo.get_latest_value(asset_class_field_id) == "analyst-credit"
+        assert [
+            c.corrected_value for c in provenance_repo.get_correction_history(asset_class_field_id)
+        ] == ["analyst-credit"]
+    finally:
+        connection.close()
+
+    # Re-ingesting again with identical output leaves unchanged rows untouched.
+    assert main([str(bundle_path), "--out", str(tmp_path / "out-v3"), *durable_args]) == 0
+    connection = sqlite3.connect(registry_db)
+    try:
+        fee_row_v3 = connection.execute(
+            "SELECT extracted_at FROM extracted_fields WHERE field_id = ?",
+            (f"{deck_doc_id}:terms.management_fee",),
+        ).fetchone()
+        assert fee_row_v3 == (fee_extracted_at,)
+    finally:
+        connection.close()
+
+
 def _set_member_compression_method(path: Path, member: str, method: int) -> None:
     """Patch one ZIP member's local and central-directory compression method."""
     import io

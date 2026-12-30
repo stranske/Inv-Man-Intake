@@ -73,7 +73,12 @@ Reuse the same pair for every run of a fund. Then:
   funds, so a later bundle for the same fund resolves to the same `fund_id`.
 - Every field in `run.json` `fields` is written to `extracted_fields` with
   `field_id = "<document_id>:<field key>"`, its value, confidence, source page
-  and snippet. Re-running an identical document keeps the original rows.
+  and snippet. Re-running an identical document with unchanged extraction keeps
+  the original rows; if an extractor upgrade changes the extracted value or
+  provenance for a field without recorded `field_corrections`, that row is
+  refreshed (and uncorrected stale keys no longer extracted are removed), while
+  any corrected field keeps its original `extracted_fields` row and correction
+  history intact.
 - Visual artifact metadata is written to `visual_artifacts` by stable
   `artifact_id`. Re-running the same registered documents keeps the original
   rows and their reviewer feedback. A new `package_id` registers new

@@ -170,3 +170,90 @@ def test_latest_value_returns_original_when_no_correction_exists() -> None:
     )
 
     assert repo.get_latest_value("field_2") == "Jane Doe"
+
+
+def test_list_and_refresh_uncorrected_extracted_fields_preserves_corrected_rows() -> None:
+    conn = _connection()
+    apply_provenance_history_schema(conn)
+    repo = FieldProvenanceRepository(conn)
+
+    uncorrected = ExtractedFieldRecord(
+        field_id="doc_1:terms.management_fee",
+        document_id="doc_1",
+        field_key="terms.management_fee",
+        value="0.75%",
+        confidence=0.85,
+        source_page=2,
+        source_snippet="Management fee: 0.75%",
+        extracted_at="2026-03-01T09:05:00Z",
+    )
+    corrected = ExtractedFieldRecord(
+        field_id="doc_1:strategy.asset_class",
+        document_id="doc_1",
+        field_key="strategy.asset_class",
+        value="orphan-class",
+        confidence=0.85,
+        source_page=1,
+        source_snippet="Strategy asset class: orphan-class",
+        extracted_at="2026-03-01T09:05:00Z",
+    )
+    stale = ExtractedFieldRecord(
+        field_id="doc_1:team.key_person_risk",
+        document_id="doc_1",
+        field_key="team.key_person_risk",
+        value="orphan-risk",
+        confidence=0.85,
+        source_page=1,
+        source_snippet="Key person risk: orphan-risk",
+        extracted_at="2026-03-01T09:05:00Z",
+    )
+    for record in (uncorrected, corrected, stale):
+        repo.insert_extracted_field(record)
+
+    repo.append_correction(
+        field_id=corrected.field_id,
+        corrected_value="analyst-credit",
+        corrected_at="2026-03-02T10:00:00Z",
+        reason="analyst review",
+        corrected_by="analyst_001",
+    )
+
+    assert [row.field_key for row in repo.list_extracted_fields("doc_1")] == [
+        "strategy.asset_class",
+        "team.key_person_risk",
+        "terms.management_fee",
+    ]
+
+    refreshed = ExtractedFieldRecord(
+        field_id=uncorrected.field_id,
+        document_id="doc_1",
+        field_key="terms.management_fee",
+        value="1.25%",
+        confidence=0.90,
+        source_page=1,
+        source_snippet="Management fee: 1.25%",
+        extracted_at="2026-03-03T12:00:00Z",
+    )
+    assert repo.update_uncorrected_extracted_field(refreshed) is True
+    assert repo.get_latest_value(uncorrected.field_id) == "1.25%"
+
+    attempted_override = ExtractedFieldRecord(
+        field_id=corrected.field_id,
+        document_id="doc_1",
+        field_key="strategy.asset_class",
+        value="credit",
+        confidence=0.90,
+        source_page=1,
+        source_snippet="Strategy asset class: credit",
+        extracted_at="2026-03-03T12:00:00Z",
+    )
+    assert repo.update_uncorrected_extracted_field(attempted_override) is False
+    assert repo.delete_uncorrected_extracted_field(corrected.field_id) is False
+    assert repo.get_latest_value(corrected.field_id) == "analyst-credit"
+
+    assert repo.delete_uncorrected_extracted_field(stale.field_id) is True
+
+    remaining = {row.field_key: row for row in repo.list_extracted_fields("doc_1")}
+    assert set(remaining) == {"strategy.asset_class", "terms.management_fee"}
+    assert remaining["terms.management_fee"] == refreshed
+    assert remaining["strategy.asset_class"] == corrected
