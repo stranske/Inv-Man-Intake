@@ -450,3 +450,85 @@ def test_validate_source_document_basenames_allows_same_hash_and_rejects_distinc
     _validate_source_document_basenames([doc_a, same_bytes])
     with pytest.raises(ValueError, match=r"report\.pdf"):
         _validate_source_document_basenames([doc_a, distinct_bytes])
+
+
+def test_case_variant_basename_distinct_performance_reports_rejected_before_writing(
+    tmp_path: Path,
+) -> None:
+    bundle_root = tmp_path / "bundle"
+    (bundle_root / "a").mkdir(parents=True)
+    (bundle_root / "b").mkdir(parents=True)
+    shutil.copyfile(_FIXTURE_ROOT / "frtib-ipr-2025-05.pdf", bundle_root / "a" / "report.pdf")
+    shutil.copyfile(_FIXTURE_ROOT / "frtib-ipr-2025-06.pdf", bundle_root / "b" / "REPORT.PDF")
+    bundle_payload = {
+        "package_id": "pkg_case_variant_source_basename",
+        "metadata": {
+            "firm_name": "Federal Retirement Thrift Investment Board",
+            "fund_name": "TSP C Fund",
+            "received_at": "2026-12-12T00:00:00Z",
+            "version_date": "2026-05-28",
+            "source_channel": "other",
+        },
+        "files": [
+            {
+                "file_name": "a/report.pdf",
+                "role": "performance_report",
+                "return_row": "TSP Fund (Net)",
+                "return_column": "C Fund",
+                "currency": "USD",
+                "source_ref": "public:case-a",
+            },
+            {
+                "file_name": "b/REPORT.PDF",
+                "role": "performance_report",
+                "return_row": "TSP Fund (Net)",
+                "return_column": "C Fund",
+                "currency": "USD",
+                "source_ref": "public:case-b",
+            },
+        ],
+    }
+    bundle_path = bundle_root / "bundle.json"
+    bundle_path.write_text(json.dumps(bundle_payload, indent=2) + "\n", encoding="utf-8")
+
+    output_dir = tmp_path / "out"
+    with pytest.raises(ValueError, match=r"REPORT\.PDF|report\.pdf"):
+        run_pipeline(bundle_path, output_dir=output_dir)
+    assert not output_dir.exists()
+
+
+def test_validate_source_document_basenames_case_variant() -> None:
+    doc_a = Document(
+        document_id="pkg:doc:0",
+        fund_id="fund_1",
+        file_name="a/report.pdf",
+        file_hash="a" * 64,
+        received_at="2026-12-12T00:00:00Z",
+        version_date="2026-05-28",
+        source_channel="other",
+        created_at="2026-12-12T00:00:00Z",
+    )
+    same_bytes = Document(
+        document_id="pkg:doc:1",
+        fund_id="fund_1",
+        file_name="b/REPORT.PDF",
+        file_hash="a" * 64,
+        received_at="2026-12-12T00:00:00Z",
+        version_date="2026-05-28",
+        source_channel="other",
+        created_at="2026-12-12T00:00:00Z",
+    )
+    distinct_bytes = Document(
+        document_id="pkg:doc:2",
+        fund_id="fund_1",
+        file_name="b/REPORT.PDF",
+        file_hash="b" * 64,
+        received_at="2026-12-12T00:00:00Z",
+        version_date="2026-05-28",
+        source_channel="other",
+        created_at="2026-12-12T00:00:00Z",
+    )
+
+    _validate_source_document_basenames([doc_a, same_bytes])
+    with pytest.raises(ValueError, match=r"REPORT\.PDF"):
+        _validate_source_document_basenames([doc_a, distinct_bytes])

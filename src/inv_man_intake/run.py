@@ -333,13 +333,13 @@ def _validate_distinct_bundle_basenames(file_bytes: Sequence[tuple[str, bytes]])
         if not basename:
             continue
         digest = hashlib.sha256(content).hexdigest()
-        existing = seen_by_basename.get(basename)
+        existing = seen_by_basename.get(basename.casefold())
         if existing is not None and existing[1] != digest:
             raise ValueError(
                 f"bundle contains distinct documents sharing source basename {basename!r}: "
                 f"{existing[0]!r} and {file_name!r}"
             )
-        seen_by_basename.setdefault(basename, (file_name, digest))
+        seen_by_basename.setdefault(basename.casefold(), (file_name, digest))
 
 
 def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
@@ -845,13 +845,13 @@ def _validate_source_document_basenames(documents: Sequence[Document]) -> None:
         safe_name = Path(doc.file_name).name
         if not safe_name:
             continue
-        existing = seen_by_basename.get(safe_name)
+        existing = seen_by_basename.get(safe_name.casefold())
         if existing is not None and existing.file_hash != doc.file_hash:
             raise ValueError(
                 f"distinct source documents share basename {safe_name!r}: "
                 f"{existing.file_name!r} and {doc.file_name!r}"
             )
-        seen_by_basename.setdefault(safe_name, doc)
+        seen_by_basename.setdefault(safe_name.casefold(), doc)
 
 
 def _write_run_artifacts(
@@ -897,7 +897,7 @@ def _write_run_artifacts(
         safe_name = Path(doc.file_name).name
         if not safe_name:
             return
-        existing_hash = written_source_hashes.get(safe_name)
+        existing_hash = written_source_hashes.get(safe_name.casefold())
         if existing_hash is not None:
             if existing_hash != doc.file_hash:
                 raise ValueError(
@@ -912,7 +912,7 @@ def _write_run_artifacts(
         doc_source_path.parent.mkdir(parents=True, exist_ok=True)
         doc_source_path.write_bytes(doc_bytes)
         written.append(doc_source_path)
-        written_source_hashes[safe_name] = doc.file_hash
+        written_source_hashes[safe_name.casefold()] = doc.file_hash
 
     for source_doc in source_documents:
         _copy_source_document(source_doc)
