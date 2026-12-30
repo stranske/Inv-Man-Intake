@@ -458,6 +458,7 @@ def _persist_extracted_fields(
         existing_by_doc[document_id] = by_key
 
     seen_keys_by_doc: dict[str, set[str]] = {document_id: set() for document_id in document_ids}
+    retained_field_ids: dict[str, set[str]] = {document_id: set() for document_id in document_ids}
     for field in extraction.fields:
         document_id = field.source_doc_id
         if field.key in seen_keys_by_doc[document_id]:
@@ -476,15 +477,18 @@ def _persist_extracted_fields(
         existing = existing_by_doc[document_id].get(field.key)
         if existing is None:
             field_provenance.insert_extracted_field(incoming)
-        elif not _extracted_field_matches(existing, incoming):
-            field_provenance.update_uncorrected_extracted_field(
-                replace(incoming, field_id=existing.field_id)
-            )
+            retained_field_ids[document_id].add(incoming.field_id)
+        else:
+            retained_field_ids[document_id].add(existing.field_id)
+            if not _extracted_field_matches(existing, incoming):
+                field_provenance.update_uncorrected_extracted_field(
+                    replace(incoming, field_id=existing.field_id)
+                )
 
     for document_id in document_ids:
-        active_keys = seen_keys_by_doc[document_id]
+        kept_ids = retained_field_ids[document_id]
         for row in existing_rows_by_doc[document_id]:
-            if row.field_key not in active_keys:
+            if row.field_id not in kept_ids:
                 field_provenance.delete_uncorrected_extracted_field(row.field_id)
 
 

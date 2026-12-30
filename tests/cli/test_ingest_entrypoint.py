@@ -4884,6 +4884,174 @@ def test_ingest_durable_registry_refreshes_uncorrected_pptx_fields_after_upgrade
         connection.close()
 
 
+def test_persist_extracted_fields_refreshes_in_memory_registry_and_cleans_duplicates() -> None:
+    """#1244: direct in-memory re-ingest refreshes changed fields, removes stale/duplicate rows, and keeps corrections."""
+    import sqlite3
+
+    from inv_man_intake.data.migrations.core_schema import apply_core_schema
+    from inv_man_intake.data.migrations.provenance_history import apply_provenance_history_schema
+    from inv_man_intake.data.models import Document, Firm, Fund
+    from inv_man_intake.data.provenance import ExtractedFieldRecord
+    from inv_man_intake.data.repository import CoreRepository, FieldProvenanceRepository
+    from inv_man_intake.extraction.providers.base import ExtractedDocumentResult, ExtractedField
+    from inv_man_intake.v1_smoke import _persist_extracted_fields
+
+    connection = sqlite3.connect(":memory:")
+    try:
+        apply_core_schema(connection)
+        core_repo = CoreRepository(connection)
+        core_repo.ensure_core_schema()
+        apply_provenance_history_schema(connection)
+        core_repo.create_firm(
+            Firm(
+                firm_id="firm_1",
+                legal_name="Harborline Capital",
+                aliases_json=None,
+                created_at="2026-04-01T00:00:00Z",
+            )
+        )
+        core_repo.create_fund(
+            Fund(
+                fund_id="fund_1",
+                firm_id="firm_1",
+                fund_name="Harborline Credit",
+                strategy="credit",
+                asset_class="credit",
+                created_at="2026-04-01T00:00:00Z",
+            )
+        )
+        core_repo.create_document(
+            Document(
+                document_id="doc_pptx",
+                fund_id="fund_1",
+                file_name="harborline_strategy_review.pptx",
+                file_hash="hash_pptx",
+                received_at="2026-04-01T00:00:00Z",
+                version_date="2026-04-01",
+                source_channel="upload",
+                created_at="2026-04-01T00:00:00Z",
+            )
+        )
+        provenance = FieldProvenanceRepository(connection)
+
+        v1_extraction = ExtractedDocumentResult(
+            source_doc_id="doc_pptx",
+            provider_name="pptx-primary",
+            fields=(
+                ExtractedField(
+                    key="terms.management_fee",
+                    value="0.75%",
+                    confidence=0.85,
+                    source_doc_id="doc_pptx",
+                    source_page=2,
+                    method="pptx-primary",
+                    snippet="Management fee: 0.75%",
+                ),
+                ExtractedField(
+                    key="performance.net_return_1y",
+                    value="8.40%",
+                    confidence=0.85,
+                    source_doc_id="doc_pptx",
+                    source_page=3,
+                    method="pptx-primary",
+                    snippet="Net return 1y: 8.40%",
+                ),
+                ExtractedField(
+                    key="team.key_person_risk",
+                    value="orphan-risk",
+                    confidence=0.85,
+                    source_doc_id="doc_pptx",
+                    source_page=1,
+                    method="pptx-primary",
+                    snippet="Key person risk: orphan-risk",
+                ),
+                ExtractedField(
+                    key="operations.administrator",
+                    value="orphan-admin",
+                    confidence=0.85,
+                    source_doc_id="doc_pptx",
+                    source_page=1,
+                    method="pptx-primary",
+                    snippet="Administrator: orphan-admin",
+                ),
+            ),
+        )
+        _persist_extracted_fields(
+            field_provenance=provenance,
+            core_repository=core_repo,
+            extraction=v1_extraction,
+        )
+
+        # Add a legacy duplicate uncorrected row for an active key and an analyst correction on
+        # a stale key that disappears after upgrade.
+        provenance.insert_extracted_field(
+            ExtractedFieldRecord(
+                field_id="legacy:doc_pptx:terms.management_fee",
+                document_id="doc_pptx",
+                field_key="terms.management_fee",
+                value="0.75%",
+                confidence=0.85,
+                source_page=2,
+                source_snippet="Management fee: 0.75%",
+                extracted_at="2026-03-01T00:00:00Z",
+            )
+        )
+        provenance.append_correction(
+            field_id="doc_pptx:operations.administrator",
+            corrected_value="Northern Trust",
+            corrected_at="2026-04-02T12:00:00Z",
+            reason="analyst verified",
+            corrected_by="analyst_001",
+        )
+
+        v2_extraction = ExtractedDocumentResult(
+            source_doc_id="doc_pptx",
+            provider_name="pptx-primary",
+            fields=(
+                ExtractedField(
+                    key="terms.management_fee",
+                    value="1.25%",
+                    confidence=0.90,
+                    source_doc_id="doc_pptx",
+                    source_page=1,
+                    method="pptx-primary",
+                    snippet="Management fee: 1.25%",
+                ),
+                ExtractedField(
+                    key="performance.net_return_1y",
+                    value="8.40%",
+                    confidence=0.85,
+                    source_doc_id="doc_pptx",
+                    source_page=1,
+                    method="pptx-primary",
+                    snippet="Net return 1y: 8.40%",
+                ),
+            ),
+        )
+        _persist_extracted_fields(
+            field_provenance=provenance,
+            core_repository=core_repo,
+            extraction=v2_extraction,
+        )
+
+        rows = provenance.list_extracted_fields("doc_pptx")
+        by_id = {row.field_id: row for row in rows}
+        assert set(by_id) == {
+            "doc_pptx:terms.management_fee",
+            "doc_pptx:performance.net_return_1y",
+            "doc_pptx:operations.administrator",
+        }
+        assert by_id["doc_pptx:terms.management_fee"].value == "1.25%"
+        assert by_id["doc_pptx:terms.management_fee"].source_page == 1
+        assert by_id["doc_pptx:terms.management_fee"].source_snippet == "Management fee: 1.25%"
+        assert by_id["doc_pptx:performance.net_return_1y"].value == "8.40%"
+        assert by_id["doc_pptx:performance.net_return_1y"].source_page == 1
+        assert by_id["doc_pptx:operations.administrator"].value == "orphan-admin"
+        assert provenance.get_latest_value("doc_pptx:operations.administrator") == "Northern Trust"
+    finally:
+        connection.close()
+
+
 def _set_member_compression_method(path: Path, member: str, method: int) -> None:
     """Patch one ZIP member's local and central-directory compression method."""
     import io
