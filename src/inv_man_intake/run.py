@@ -506,9 +506,10 @@ def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
     if performance_workbook_doc is not None and any(
         fact.get("ontology_key") == PERIOD_RETURN_ONTOLOGY_KEY for fact in facts
     ):
-        late_artifact_refs.append(
-            f"{SOURCE_DIR_NAME}/{Path(performance_workbook_doc.file_name).name}"
-        )
+        workbook_ref = f"{SOURCE_DIR_NAME}/{Path(performance_workbook_doc.file_name).name}"
+        # A case-variant of the primary doc is not written separately.
+        if workbook_ref.casefold() not in {ref.casefold() for ref in late_artifact_refs}:
+            late_artifact_refs.append(workbook_ref)
 
     return RunResult(
         run_id=run_id,
@@ -592,15 +593,17 @@ def _with_performance_report_return_facts(
     _, fund_entity_ref = entity_identity_refs(record.firm_id, record.fund_id)
     pdf_return_points: list[dict[str, Any]] = []
     pdf_warnings: list[str] = []
-    seen_refs = set(result.artifact_refs)
+    # Only the first case-variant spelling is written to disk (see
+    # _copy_source_document), so record only that spelling in artifact_refs.
+    seen_refs = {ref.casefold() for ref in result.artifact_refs}
     added_source_refs: list[str] = []
     configured_reports: list[tuple[Document, str, str, Any]] = []
     selected_frequency: str | None = None
 
     for report_doc, entry in report_entries:
         source_ref = f"{SOURCE_DIR_NAME}/{Path(report_doc.file_name).name}"
-        if source_ref not in seen_refs:
-            seen_refs.add(source_ref)
+        if source_ref.casefold() not in seen_refs:
+            seen_refs.add(source_ref.casefold())
             added_source_refs.append(source_ref)
 
         return_row = entry.get("return_row")
