@@ -108,8 +108,10 @@ Live verification gate (no terminal required for reviewer):
 1. Run `python -m http.server 8000` from the repo root and open
    `http://127.0.0.1:8000/app/index.html`.
 2. Select `pdf_primary_mixed_bundle.json`.
-3. Confirm the UI shows `Final score: 0.7809` and a non-empty Explainability
-   table.
+3. Confirm the UI shows `Final score: 0.9100` and a non-empty Explainability
+   entry. In this demo, that number is the average confidence of the extracted
+   fields, not a rating of the manager. The sample yields one field, the
+   manager name, with a fixed confidence of 0.91.
 4. Verification evidence and screenshot are recorded in
    `app/live-verification.md`.
 
