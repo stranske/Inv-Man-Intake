@@ -205,6 +205,10 @@ class DocLineageExtractionProvider:
                         schedule_entries,
                         source_doc_id=source_doc_id,
                         method=f"{self.name}:{span.source}",
+                        methods=(
+                            f"{self.name}:{span.source}",
+                            f"{self.name}:{next_span.source}",
+                        ),
                         pages=(span.page, next_span.page),
                         locations=(location, next_location),
                     ):
