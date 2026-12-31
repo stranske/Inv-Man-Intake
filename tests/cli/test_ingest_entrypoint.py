@@ -2888,6 +2888,9 @@ def test_ingest_score_nonstandard_series_requires_operator_confirmation(
     bundle = _write_score_bundle(tmp_path, name="bundle-gap", rows=rows)
     first_out = tmp_path / "out-gap"
     run = _run_score(bundle, first_out)
+    pending_manifest = json.loads((first_out / "manifest.json").read_text(encoding="utf-8"))
+    assert run["run_id"] == pending_manifest["run_id"]
+    pending_run_id = run["run_id"]
     assert run["performance"]["status"] == "available"
     assert run["final_score"] is None
     assert run["explainability"]["status"] == "unavailable"
@@ -2932,6 +2935,9 @@ def test_ingest_score_nonstandard_series_requires_operator_confirmation(
         == 0
     )
     confirmed_run = json.loads((second_out / "run.json").read_text(encoding="utf-8"))
+    confirmed_manifest = json.loads((second_out / "manifest.json").read_text(encoding="utf-8"))
+    assert confirmed_run["run_id"] == confirmed_manifest["run_id"]
+    assert confirmed_run["run_id"] != pending_run_id
     assert isinstance(confirmed_run["final_score"], float)
     assert confirmed_run["explainability"]["overall_score"] == pytest.approx(
         confirmed_run["final_score"]

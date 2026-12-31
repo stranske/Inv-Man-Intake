@@ -77,6 +77,127 @@ def test_derive_run_id_is_content_addressed() -> None:
     assert varied_file_order == first
 
 
+def test_derive_run_id_omits_absent_operator_decision() -> None:
+    shared = {
+        "bundle_bytes": b'{"package_id": "pkg-a"}',
+        "file_bytes": [("doc.pdf", b"pdf")],
+        "threshold_config_bytes": b"threshold:v1",
+        "package_id": "pkg-a",
+    }
+    without_decision = derive_run_id(**shared)
+    assert derive_run_id(**shared, operator_decision_bytes=None) == without_decision
+
+
+def test_derive_run_id_includes_operator_decision_bytes() -> None:
+    shared = {
+        "bundle_bytes": b'{"package_id": "pkg-a"}',
+        "file_bytes": [("doc.pdf", b"pdf")],
+        "threshold_config_bytes": b"threshold:v1",
+        "package_id": "pkg-a",
+    }
+    without_decision = derive_run_id(**shared)
+    confirmed_bytes = b'{"decision": "confirm"}\n'
+    confirmed_id = derive_run_id(**shared, operator_decision_bytes=confirmed_bytes)
+    assert without_decision != confirmed_id
+    assert derive_run_id(**shared, operator_decision_bytes=confirmed_bytes) == confirmed_id
+    rejected_bytes = b'{"decision": "reject"}\n'
+    rejected_id = derive_run_id(**shared, operator_decision_bytes=rejected_bytes)
+    assert rejected_id != confirmed_id
+
+
+def test_run_pipeline_operator_decision_id_independent_of_path(tmp_path: Path) -> None:
+    bundle_path = stage_headless_reference_bundle(tmp_path / "bundle")
+    decision_bytes = b'{"schema_version":"operator-confirmation/v1","decision":"confirm"}\n'
+    path_a = tmp_path / "dir-a" / "operator-confirmation.json"
+    path_b = tmp_path / "dir-b" / "operator-confirmation.json"
+    path_a.parent.mkdir(parents=True)
+    path_b.parent.mkdir(parents=True)
+    path_a.write_bytes(decision_bytes)
+    path_b.write_bytes(decision_bytes)
+
+    out_a = tmp_path / "out-a"
+    out_b = tmp_path / "out-b"
+    run_pipeline(bundle_path, output_dir=out_a, operator_confirmation_path=path_a)
+    run_pipeline(bundle_path, output_dir=out_b, operator_confirmation_path=path_b)
+
+    id_a = json.loads((out_a / "run.json").read_text(encoding="utf-8"))["run_id"]
+    id_b = json.loads((out_b / "run.json").read_text(encoding="utf-8"))["run_id"]
+    assert id_a == id_b
+
+
+def test_run_pipeline_rejected_operator_decision_changes_run_id(tmp_path: Path) -> None:
+    from tests.cli.test_ingest_entrypoint import (
+        _run_score,
+        _write_operator_confirmation,
+        _write_score_bundle,
+    )
+    from tests.conftest import ensure_extraction_doc_lineage
+
+    from inv_man_intake.cli.ingest import main
+    from inv_man_intake.workflow_validation import load_validation_queue, queue_replay_key
+
+    ensure_extraction_doc_lineage()
+    rows = [
+        ("2024-01-31", 0.12),
+        ("2024-03-31", 0.03),
+        ("2024-04-30", -0.02),
+        ("2024-05-31", 0.04),
+    ]
+    bundle = _write_score_bundle(tmp_path, name="bundle-gap", rows=rows)
+    first_out = tmp_path / "out-pending"
+    pending_run = _run_score(bundle, first_out)
+    pending_id = pending_run["run_id"]
+
+    confirm_item = load_validation_queue(first_out / "validation-queue.json")[0]
+    evidence_hash = str(confirm_item.details["evidence_hash"])
+    valid_path = _write_operator_confirmation(
+        tmp_path / "confirm-valid.json",
+        package_id=confirm_item.package_id,
+        evidence_hash=evidence_hash,
+    )
+    confirmed_out = tmp_path / "out-confirmed"
+    assert (
+        main(
+            [
+                str(bundle),
+                "--out",
+                str(confirmed_out),
+                "--operator-confirmation",
+                str(valid_path),
+            ]
+        )
+        == 0
+    )
+    confirmed_id = json.loads((confirmed_out / "run.json").read_text(encoding="utf-8"))["run_id"]
+    assert confirmed_id != pending_id
+
+    stale_path = _write_operator_confirmation(
+        tmp_path / "confirm-stale.json",
+        package_id=confirm_item.package_id,
+        evidence_hash="sha256:" + "0" * 64,
+    )
+    rejected_out = tmp_path / "out-rejected"
+    assert (
+        main(
+            [
+                str(bundle),
+                "--out",
+                str(rejected_out),
+                "--operator-confirmation",
+                str(stale_path),
+            ]
+        )
+        == 0
+    )
+    rejected_run = json.loads((rejected_out / "run.json").read_text(encoding="utf-8"))
+    assert rejected_run["run_id"] != confirmed_id
+    assert rejected_run["final_score"] is None
+    stale_item = load_validation_queue(rejected_out / "validation-queue.json")[0]
+    assert stale_item.item_id == queue_replay_key(
+        confirm_item.package_id, "operator_confirmation_required"
+    )
+
+
 def test_run_pipeline_emits_derived_run_id(tmp_path: Path) -> None:
     """``run_pipeline`` must wire ``derive_run_id`` into the written envelope."""
 
