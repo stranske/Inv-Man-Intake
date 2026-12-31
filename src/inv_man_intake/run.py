@@ -53,6 +53,7 @@ from inv_man_intake.emit.fact_file import (
     build_period_return_facts,
     fee_evidence_lookup_key,
     management_fee_variable_id,
+    parse_percent_rate,
 )
 from inv_man_intake.emit.identity_map import IdentityResolver, filter_identity_map_to_native_id
 from inv_man_intake.emit.identity_refs import entity_identity_refs
@@ -397,6 +398,9 @@ def _management_fee_variable_ids(
 ) -> dict[FeeEvidenceLookupKey, str]:
     variable_ids: dict[FeeEvidenceLookupKey, str] = {}
     for fee_field in fee_fields:
+        raw_value = fee_field.get("value")
+        if not isinstance(raw_value, str) or parse_percent_rate(raw_value) is None:
+            continue
         lookup_key = fee_evidence_lookup_key(fee_field)
         if lookup_key is None:
             continue
@@ -541,15 +545,17 @@ def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
                 ),
             ):
                 lookup_key = fee_evidence_lookup_key(fee_field)
-                expected_variable_id = (
-                    fee_variable_ids.get(lookup_key) if lookup_key is not None else None
-                )
+                evidence_fact_ref = fee_field["key"]
+                if lookup_key is not None:
+                    bound_variable_id = fee_variable_ids.get(lookup_key)
+                    if bound_variable_id is not None:
+                        evidence_fact_ref = bound_variable_id
                 fee_snippet = fee_field.get("snippet")
                 fee_evidence = next(
                     (
                         item
                         for item in evidence_objects
-                        if item.get("fact_ref") == expected_variable_id
+                        if item.get("fact_ref") == evidence_fact_ref
                         and item.get("source_id") == primary_doc.file_hash
                         and item.get("excerpt") == fee_snippet
                     ),

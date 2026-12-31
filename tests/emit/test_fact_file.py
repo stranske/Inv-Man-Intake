@@ -14,6 +14,7 @@ from tests.conftest import stage_headless_reference_bundle
 
 import inv_man_intake.run as run_module
 from inv_man_intake.emit.fact_file import (
+    MANAGEMENT_FEE_FIELD_KEY,
     build_fact_file,
     build_management_fee_fact,
     parse_percent_rate,
@@ -144,6 +145,15 @@ def test_fee_without_percent_sign_gives_no_fact(
     run_payload = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
     warning_codes = [item["code"] for item in run_payload["warnings"]]
     assert warning_codes.count("facts:management_fee:no_percent_unit") == 1
+
+    fee_evidence_path = next(
+        path
+        for path in sorted(output_dir.glob("evidence-*.json"))
+        if json.loads(path.read_text(encoding="utf-8"))["fact_ref"] == MANAGEMENT_FEE_FIELD_KEY
+    )
+    fee_evidence = json.loads(fee_evidence_path.read_text(encoding="utf-8"))
+    assert fee_evidence["fact_ref"] == MANAGEMENT_FEE_FIELD_KEY
+    assert not str(fee_evidence["fact_ref"]).startswith("var:")
 
 
 def test_unicode_partner_fee_and_return_facts_keep_distinct_fund_refs(tmp_path: Path) -> None:
