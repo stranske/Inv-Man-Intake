@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import math
 import posixpath
 import re
+import warnings
 import zipfile
 import zlib
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from xml.etree import ElementTree as ET
@@ -41,6 +44,28 @@ _MONTHLY_RETURN_PATTERN = re.compile(
     r"^MONTHLY_RETURN as_of=(?P<as_of>[0-9]{4}-[0-9]{2}-[0-9]{2})"
     r" value=(?P<value>[-+]?[0-9]+(?:\.[0-9]+)?) frequency=monthly$"
 )
+_CLASSIFIER_VISIBLE_BY_DIGEST: OrderedDict[str, str] = OrderedDict()
+_CLASSIFIER_VISIBLE_MAX = 16
+
+
+def _pptx_content_digest(content: bytes) -> str:
+    return hashlib.sha256(content).hexdigest()
+
+
+def _classifier_visible_from_slides(slides: Sequence[OrderedPptxSlide]) -> str:
+    return "\n".join(line for slide in slides for line in slide.logical_lines if line.strip())
+
+
+def remember_classifier_visible_pptx_text(content: bytes, text: str) -> None:
+    digest = _pptx_content_digest(content)
+    _CLASSIFIER_VISIBLE_BY_DIGEST[digest] = text
+    _CLASSIFIER_VISIBLE_BY_DIGEST.move_to_end(digest)
+    while len(_CLASSIFIER_VISIBLE_BY_DIGEST) > _CLASSIFIER_VISIBLE_MAX:
+        _CLASSIFIER_VISIBLE_BY_DIGEST.popitem(last=False)
+
+
+def classifier_visible_pptx_text_if_cached(content: bytes) -> str | None:
+    return _CLASSIFIER_VISIBLE_BY_DIGEST.get(_pptx_content_digest(content))
 
 
 @dataclass(frozen=True)
@@ -120,7 +145,12 @@ class PptxPrimaryExtractionProvider:
         return "pptx-primary"
 
     def extract(self, source_doc_id: str, content: bytes) -> ExtractedDocumentResult:
-        return self.extract_from_slides(source_doc_id, self.ordered_slides(content))
+        slides = self.ordered_slides(content)
+        remember_classifier_visible_pptx_text(
+            content,
+            _classifier_visible_from_slides(slides),
+        )
+        return self.extract_from_slides(source_doc_id, slides)
 
     def extract_from_slides(
         self, source_doc_id: str, slides: Sequence[OrderedPptxSlide]
@@ -220,6 +250,26 @@ class PptxPrimaryExtractionProvider:
                     buffer = []
             lines.append("".join(buffer))
         return lines
+
+    @classmethod
+    def visible_text(cls, content: bytes) -> str:
+        """Return slide text used for field parsing without persisting deck bytes or text."""
+
+        cached = classifier_visible_pptx_text_if_cached(content)
+        if cached is not None:
+            return cached
+        try:
+            slides = cls.ordered_slides(content)
+        except UnsupportedDocumentFormatError:
+            warnings.warn(
+                "classifier_visible_text:pptx:unreadable",
+                UserWarning,
+                stacklevel=2,
+            )
+            return ""
+        text = _classifier_visible_from_slides(slides)
+        remember_classifier_visible_pptx_text(content, text)
+        return text
 
     @classmethod
     def ordered_slides(cls, content: bytes) -> tuple[OrderedPptxSlide, ...]:
@@ -340,3 +390,9 @@ def read_ordered_pptx_slides(content: bytes) -> tuple[OrderedPptxSlide, ...]:
     """Read PowerPoint slides in displayed presentation order."""
 
     return PptxPrimaryExtractionProvider.ordered_slides(content)
+
+
+def visible_text_from_pptx(content: bytes) -> str:
+    """Return slide text used for field parsing without persisting deck bytes or text."""
+
+    return PptxPrimaryExtractionProvider.visible_text(content)
