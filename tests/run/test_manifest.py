@@ -15,6 +15,8 @@ from inv_man_intake.cli.ingest import main as ingest_main
 from inv_man_intake.emit.evidence_objects import evidence_object_filename
 from inv_man_intake.intake.versioning import compute_sha256
 from inv_man_intake.run import (
+    ARTIFACT_IDENTITY_MAP_FUND,
+    ARTIFACT_IDENTITY_MAP_MANAGER,
     ARTIFACT_MANIFEST,
     NAMED_JSON_ARTIFACTS,
     SOURCE_DIR_NAME,
@@ -137,7 +139,10 @@ def test_runbook_named_artifact_inventory_matches_writer(
         file.relative_to(output_dir).as_posix() for file in output_dir.rglob("*") if file.is_file()
     }
     expected_non_manifest = (
-        set(NAMED_JSON_ARTIFACTS) | evidence_files | {f"{SOURCE_DIR_NAME}/{primary}"}
+        set(NAMED_JSON_ARTIFACTS)
+        | evidence_files
+        | {f"{SOURCE_DIR_NAME}/{primary}"}
+        | {ARTIFACT_IDENTITY_MAP_MANAGER, ARTIFACT_IDENTITY_MAP_FUND}
     )
     assert written == expected_non_manifest | {ARTIFACT_MANIFEST}
 

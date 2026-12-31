@@ -87,13 +87,16 @@ def _assign_ascii_keys(
     fixed_canonical: Mapping[str, str],
 ) -> dict[str, str]:
     assigned: dict[str, str] = dict(fixed_canonical)
+    used_suffixes: set[str] = set(fixed_canonical.values())
     pending: list[tuple[str, str]] = []
     for native_id in native_ids:
         if native_id in assigned:
             continue
         canonical = _already_canonical(namespace, native_id)
         if canonical is not None:
-            assigned[native_id] = canonical.removeprefix(f"{namespace}:")
+            suffix = canonical.removeprefix(f"{namespace}:")
+            assigned[native_id] = suffix
+            used_suffixes.add(suffix)
             continue
         lossless = _lossless_native_slug(local_type, native_id)
         if not lossless:
@@ -106,18 +109,45 @@ def _assign_ascii_keys(
     for native_id, ascii_key in pending:
         by_ascii.setdefault(ascii_key, []).append(native_id)
 
+    def _qualify(native_id: str, ascii_key: str) -> str:
+        return f"{ascii_key}.u_{_digest_part(native_id)}"
+
+    def _take_ascii_or_qualify(native_id: str, ascii_key: str) -> str:
+        if ascii_key not in used_suffixes:
+            used_suffixes.add(ascii_key)
+            return ascii_key
+        qualified = _qualify(native_id, ascii_key)
+        used_suffixes.add(qualified)
+        return qualified
+
     for ascii_key, grouped_native_ids in by_ascii.items():
         ordered = sorted(grouped_native_ids)
         if len(ordered) == 1:
             native_id = ordered[0]
             lossless = _lossless_native_slug(local_type, native_id)
             if re.search(r"[^\x00-\x7f]", lossless):
-                assigned[native_id] = f"{ascii_key}.u_{_digest_part(native_id)}"
+                qualified = _qualify(native_id, ascii_key)
+                used_suffixes.add(qualified)
+                assigned[native_id] = qualified
             else:
-                assigned[native_id] = ascii_key
+                assigned[native_id] = _take_ascii_or_qualify(native_id, ascii_key)
             continue
+        bare_holder: str | None = None
         for native_id in ordered:
-            assigned[native_id] = f"{ascii_key}.u_{_digest_part(native_id)}"
+            lossless = _lossless_native_slug(local_type, native_id)
+            if re.search(r"[^\x00-\x7f]", lossless):
+                continue
+            if _ascii_slug_key(lossless) == ascii_key:
+                bare_holder = native_id
+                break
+        for native_id in ordered:
+            if native_id == bare_holder and ascii_key not in used_suffixes:
+                used_suffixes.add(ascii_key)
+                assigned[native_id] = ascii_key
+            else:
+                qualified = _qualify(native_id, ascii_key)
+                used_suffixes.add(qualified)
+                assigned[native_id] = qualified
     return assigned
 
 
@@ -205,7 +235,7 @@ def build_identity_maps(
     fund_entries: list[dict[str, Any]] = []
     for fund in sorted(funds, key=lambda item: item.fund_id):
         key = fund_keys[fund.fund_id]
-        registry_ids = fund_registry.get(fund.fund_id)
+        fund_row_registry_ids = fund_registry.get(fund.fund_id)
         fund_entries.append(
             _map_entry(
                 entity_type="fund",
@@ -216,8 +246,8 @@ def build_identity_maps(
                     legal_name=fund.fund_name,
                     aliases_json=fund.aliases_json,
                 ),
-                registry_ids=registry_ids,
-                confidence=1.0 if registry_ids else 0.82,
+                registry_ids=fund_row_registry_ids,
+                confidence=1.0 if fund_row_registry_ids else 0.82,
             )
         )
 

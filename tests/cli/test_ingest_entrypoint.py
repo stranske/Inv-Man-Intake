@@ -421,7 +421,6 @@ def test_unicode_partner_runs_export_distinct_identity_refs(tmp_path: Path) -> N
     from tests.conftest import ensure_extraction_doc_lineage
 
     ensure_extraction_doc_lineage()
-    durable_args = _durable_args(tmp_path)
 
     def fact_entity_refs(facts_payload: dict[str, object]) -> set[str]:
         facts = facts_payload.get("facts")
@@ -433,12 +432,21 @@ def test_unicode_partner_runs_export_distinct_identity_refs(tmp_path: Path) -> N
             if isinstance(fact, dict) and fact.get("entity_ref")
         }
 
+    def durable_args_for(order_root: Path) -> list[str]:
+        return [
+            "--registry-db",
+            str(order_root / "registry.sqlite"),
+            "--document-store",
+            str(order_root / "document-store"),
+        ]
+
     def ingest_partner(
         *,
         order_root: Path,
         suffix: str,
         firm_name: str,
         fund_name: str,
+        durable_args: list[str],
     ) -> tuple[str, str, dict[str, object], dict[str, object]]:
         bundle_parent = order_root / f"bundle_{suffix}"
         bundle_path = _write_score_bundle(
@@ -461,6 +469,7 @@ def test_unicode_partner_runs_export_distinct_identity_refs(tmp_path: Path) -> N
 
     for first, second in (("emile", "mile"), ("mile", "emile")):
         order_root = tmp_path / f"order_{first}_{second}"
+        order_durable_args = durable_args_for(order_root)
         partners = {
             "emile": ("Émile Partners", "Émile Opportunities"),
             "mile": ("Mile Partners", "Mile Opportunities"),
@@ -471,6 +480,7 @@ def test_unicode_partner_runs_export_distinct_identity_refs(tmp_path: Path) -> N
                 suffix=suffix,
                 firm_name=partners[suffix][0],
                 fund_name=partners[suffix][1],
+                durable_args=order_durable_args,
             )
             for suffix in (first, second)
         }
@@ -490,8 +500,8 @@ def test_unicode_partner_runs_export_distinct_identity_refs(tmp_path: Path) -> N
             run_pipeline(
                 bundle_path,
                 output_dir=replay_out,
-                registry_db=tmp_path / "registry" / "reg.sqlite",
-                document_store_root=tmp_path / "document-store",
+                registry_db=Path(order_durable_args[1]),
+                document_store_root=Path(order_durable_args[3]),
             )
             replayed_runs[suffix] = json.loads(
                 (replay_out / "run.json").read_text(encoding="utf-8")
@@ -505,8 +515,13 @@ def test_unicode_partner_runs_export_distinct_identity_refs(tmp_path: Path) -> N
         }
         assert len(replayed_refs) == 4
         for suffix in ("emile", "mile"):
-            fund_ref = replayed_runs[suffix]["identity_refs"][1]
-            assert fact_entity_refs(replayed_facts_by_suffix[suffix]) == {fund_ref}
+            original_run, original_facts = exports[suffix][2], exports[suffix][3]
+            replayed_run = replayed_runs[suffix]
+            replayed_facts = replayed_facts_by_suffix[suffix]
+            assert replayed_run["identity_refs"][:2] == original_run["identity_refs"][:2]
+            fund_ref = replayed_run["identity_refs"][1]
+            assert fact_entity_refs(replayed_facts) == {fund_ref}
+            assert fact_entity_refs(original_facts) == {original_run["identity_refs"][1]}
         assert emile_run["identity_refs"][:2] != mile_run["identity_refs"][:2]
 
 

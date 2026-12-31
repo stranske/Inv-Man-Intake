@@ -517,7 +517,12 @@ def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
 
     # Mirror every hashed on-disk artifact in manifest.json (facts, source copy,
     # etc.) except manifest.json itself; see docs/contracts/run-contract-v1.md.
-    late_artifact_refs = [ARTIFACT_FACTS, ARTIFACT_VISUALS]
+    late_artifact_refs = [
+        ARTIFACT_FACTS,
+        ARTIFACT_VISUALS,
+        ARTIFACT_IDENTITY_MAP_MANAGER,
+        ARTIFACT_IDENTITY_MAP_FUND,
+    ]
     primary_doc = artifacts.core_repository.get_document(extraction.source_doc_id)
     if primary_doc is not None:
         late_artifact_refs.append(f"{SOURCE_DIR_NAME}/{Path(primary_doc.file_name).name}")

@@ -270,6 +270,8 @@ def test_distinct_names_do_not_share_ascii_collapsed_firm_id(tmp_path: Path) -> 
         assert len(replayed_refs) == 4
         replayed_emile_facts = json.loads((replay_emile / "facts.json").read_text(encoding="utf-8"))
         replayed_mile_facts = json.loads((replay_mile / "facts.json").read_text(encoding="utf-8"))
+        assert replayed_emile["identity_refs"][:2] == emile_run["identity_refs"][:2]
+        assert replayed_mile["identity_refs"][:2] == mile_run["identity_refs"][:2]
         assert _fund_entity_refs(replayed_emile_facts) == {replayed_emile["identity_refs"][1]}
         assert _fund_entity_refs(replayed_mile_facts) == {replayed_mile["identity_refs"][1]}
 
