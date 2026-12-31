@@ -395,6 +395,40 @@ def test_packet_accepts_provider_confidence_boundaries(confidence: float) -> Non
     assert profile.scores["extraction_confidence"] == confidence
 
 
+def test_packet_classification_content_pdf_visible_without_doc_lineage_adapter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import builtins
+
+    from inv_man_intake.packet import PacketFile, _classification_content
+
+    real_import = builtins.__import__
+
+    def guarded_import(name: str, *args: object, **kwargs: object) -> object:
+        if name == "inv_man_intake.extraction.providers.doc_lineage_adapter":
+            raise ModuleNotFoundError(name)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", guarded_import)
+
+    fixture = Path("tests/fixtures/extraction/summit_arc_investment_update.pdf")
+    extraction = ExtractedDocumentResult(
+        source_doc_id="deck",
+        provider_name="packet-test",
+        fields=(),
+    )
+    content = _classification_content(
+        packet_file=PacketFile(
+            document_id="deck",
+            content=fixture.read_bytes(),
+            filename="deck.pdf",
+        ),
+        extraction=extraction,
+    )
+    classifier_text = "\n".join(content).casefold()
+    assert "strategy asset class" in classifier_text
+
+
 def test_packet_classification_content_uses_visible_pdf_text(tmp_path: Path) -> None:
     ensure_extraction_doc_lineage()
     from pypdf import PdfReader, PdfWriter

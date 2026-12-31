@@ -244,7 +244,8 @@ def visible_text_from_pdf(content: bytes) -> str:
         from inv_man_intake.extraction.providers.doc_lineage_adapter import (
             visible_text_from_pdf as _doc_lineage_visible_text_from_pdf,
         )
-    except ModuleNotFoundError:
+    except (ImportError, ModuleNotFoundError):
+        # Browser bundle ships pdf-primary, not Doc-Lineage.
         return _pdf_primary_visible_text(content)
 
     cached = classifier_visible_pdf_text_if_cached(content)

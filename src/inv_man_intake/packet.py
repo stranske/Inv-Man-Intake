@@ -174,6 +174,7 @@ def _classification_content(
     filename = (packet_file.filename,) if packet_file.filename else ()
     visible = _visible_packet_text(packet_file)
     if visible is not None:
+        # PDF/PPTX: use extractor-visible text only; never raw bytes (hidden metadata).
         return (visible, *field_values, *filename)
     content = packet_file.content.decode("utf-8", errors="ignore")
     return (content, *field_values, *filename)

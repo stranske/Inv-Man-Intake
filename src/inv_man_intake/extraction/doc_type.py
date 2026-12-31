@@ -101,7 +101,11 @@ def _library_doc_type_present(text: str, normalized_doc_type: str) -> bool:
 
 
 def _builtin_keyword_present(text: str, keyword: str) -> bool:
-    """Match built-in cues on token boundaries without underscore-glued false positives."""
+    """Match built-in cues on token boundaries without underscore-glued false positives.
+
+    Underscore- and hyphen-separated filename cues are normalized in
+    :func:`_normalize_content` before this runs.
+    """
 
     if re.search(r"[\s_-]", keyword):
         parts = [re.escape(part) for part in re.split(r"[\s_-]+", keyword.strip()) if part]
