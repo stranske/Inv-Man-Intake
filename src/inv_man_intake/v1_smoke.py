@@ -37,13 +37,13 @@ from inv_man_intake.extraction.confidence import (
 )
 from inv_man_intake.extraction.cross_check import CrossCheckReport, cross_check_extraction_results
 from inv_man_intake.extraction.doc_type import classify_doc_type
-from inv_man_intake.extraction.orchestrator import ExtractionOrchestrator
-from inv_man_intake.extraction.providers.base import ExtractedDocumentResult, ExtractedField
-from inv_man_intake.extraction.providers.doc_lineage_adapter import DocumentTextCoverage
-from inv_man_intake.extraction.providers.primary import (
+from inv_man_intake.extraction.management_fee_identity import (
     management_fee_dedup_key,
     management_fee_schedule_step,
 )
+from inv_man_intake.extraction.orchestrator import ExtractionOrchestrator
+from inv_man_intake.extraction.providers.base import ExtractedDocumentResult, ExtractedField
+from inv_man_intake.extraction.providers.doc_lineage_adapter import DocumentTextCoverage
 from inv_man_intake.extraction.service import (
     build_legacy_pdf_fixture_service,
     build_pyodide_light_service,
