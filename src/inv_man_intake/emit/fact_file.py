@@ -19,6 +19,7 @@ EVIDENCE_OBJECT_SCHEMA_VERSION = "evidence-object/v1"
 
 MANAGEMENT_FEE_FIELD_KEY = "terms.management_fee"
 MANAGEMENT_FEE_ONTOLOGY_KEY = "fees.management_fee_rate"
+FeeEvidenceLookupKey = tuple[str, str, int | None, Any]
 MANAGEMENT_FEE_UNIT = "ratio_per_year"
 MANAGEMENT_FEE_REPORTED_UNIT = "percent_per_year"
 MANAGEMENT_FEE_NO_PERCENT_WARNING = "facts:management_fee:no_percent_unit"
@@ -363,6 +364,33 @@ def build_fact_file(facts: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
         "dictionary_version": FACT_SET_DICTIONARY_VERSION,
         "facts": ordered,
     }
+
+
+def fee_evidence_lookup_key(field: Mapping[str, Any]) -> FeeEvidenceLookupKey | None:
+    """Stable key for binding a fee field to its exported evidence identifiers."""
+    if field.get("key") != MANAGEMENT_FEE_FIELD_KEY:
+        return None
+    source_doc_id = field.get("source_doc_id")
+    if not isinstance(source_doc_id, str) or not source_doc_id.strip():
+        raise ValueError("management fee field has no non-empty source document id")
+    step_value = field.get("step")
+    step = step_value if isinstance(step_value, int) and step_value >= 0 else None
+    return (MANAGEMENT_FEE_FIELD_KEY, source_doc_id, step, field.get("snippet"))
+
+
+def management_fee_variable_id(
+    *,
+    entity_ref: str,
+    file_hash: str,
+    step: int | None,
+) -> str:
+    """Return the canonical ``var:`` identifier for a management-fee fact."""
+    return _variable_id(
+        entity_ref=entity_ref,
+        ontology_key=MANAGEMENT_FEE_ONTOLOGY_KEY,
+        file_hash=file_hash,
+        step=step,
+    )
 
 
 def _variable_id(

@@ -1,0 +1,12 @@
+{
+  "confidence": 0.82,
+  "evidence_id": "evidence:sha256:a1741c8e04e212f0c99f2d6e2c050e094029d0b59f942a9fbbe499491683d082",
+  "excerpt": "AUM: $1.2bn",
+  "fact_ref": "operations.aum",
+  "locator": {
+    "page": 1
+  },
+  "method": "text",
+  "schema_version": "evidence-object/v1",
+  "source_id": "31b74f7a9b0643538362ccf886dddac2c160216a8a76b1fcdc411df9869477f4"
+}
