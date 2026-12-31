@@ -72,6 +72,52 @@ def test_document_dispositions_carry_review_coverage_from_failure() -> None:
     assert payload["text_basis"] == "native"
 
 
+def test_document_dispositions_omit_text_basis_when_no_readable_pages() -> None:
+    plan = type(
+        "Plan",
+        (),
+        {
+            "document": Document(
+                document_id="doc:0",
+                file_name="unreadable.pdf",
+                file_hash="ghi",
+                fund_id="fund",
+                received_at="2026-01-01T00:00:00+00:00",
+                version_date="2026-01-01",
+                source_channel="email",
+                created_at="2026-01-01T00:00:00+00:00",
+            ),
+            "role": ROLE_PRIMARY,
+            "reason": "primary",
+        },
+    )()
+    failure = ExtractionReviewRequiredError(
+        file_name="unreadable.pdf",
+        escalation_route="ops_review",
+        escalation_reason=INCOMPLETE_EXTRACTION_DISPOSITION,
+        errors=("incomplete",),
+        text_coverage=DocumentTextCoverage(
+            pages_with_text=0,
+            text_basis=None,
+            pages_with_text_layer=0,
+            pages_recognized=0,
+            pages_unreadable=2,
+        ),
+    )
+    dispositions = _document_dispositions(
+        document_plans=(plan,),  # type: ignore[arg-type]
+        primary_runs=[],
+        primary_failures=[(plan, failure)],  # type: ignore[list-item]
+        boundary_results={},
+        performance_available=False,
+        queue_items=(),
+    )
+    payload = dispositions[0].to_json()
+    assert payload["pages_with_text"] == 0
+    assert payload["text_basis"] is None
+    assert payload["pages_unreadable"] == 2
+
+
 def test_document_dispositions_carry_extracted_coverage() -> None:
     plan = type(
         "Plan",

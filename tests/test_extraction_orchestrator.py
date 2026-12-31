@@ -132,7 +132,7 @@ def test_incomplete_extraction_attempts_fallback_and_records_coverage() -> None:
     assert result.escalation_payload is not None
     assert result.escalation_payload["text_coverage"] == {
         "pages_with_text": 0,
-        "text_basis": "native",
+        "text_basis": None,
         "pages_with_text_layer": 0,
         "pages_recognized": 0,
         "pages_unreadable": 1,

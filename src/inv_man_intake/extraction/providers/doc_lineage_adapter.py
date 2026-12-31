@@ -73,7 +73,7 @@ class DocumentTextCoverage:
     """Measured PDF text basis and page counts for disposition reporting."""
 
     pages_with_text: int
-    text_basis: Literal["native", "ocr", "mixed"]
+    text_basis: Literal["native", "ocr", "mixed"] | None
     pages_with_text_layer: int
     pages_recognized: int
     pages_unreadable: int
@@ -93,8 +93,10 @@ def document_text_coverage_from_upstream(coverage: Any) -> DocumentTextCoverage:
     recognized = int(coverage.pages_recognized)
     unreadable = int(coverage.pages_unreadable)
     pages_with_text = native + recognized
-    if native and recognized:
-        basis: Literal["native", "ocr", "mixed"] = "mixed"
+    if pages_with_text == 0:
+        basis: Literal["native", "ocr", "mixed"] | None = None
+    elif native and recognized:
+        basis = "mixed"
     elif recognized:
         basis = "ocr"
     else:

@@ -62,6 +62,21 @@ def _mixed_pdf() -> bytes:
     return stream.getvalue()
 
 
+def test_document_text_coverage_from_upstream_no_readable_pages() -> None:
+    class _UpstreamCoverage:
+        pages_with_text_layer = 0
+        pages_recognized = 0
+        pages_unreadable = 3
+
+    assert document_text_coverage_from_upstream(_UpstreamCoverage()) == DocumentTextCoverage(
+        pages_with_text=0,
+        text_basis=None,
+        pages_with_text_layer=0,
+        pages_recognized=0,
+        pages_unreadable=3,
+    )
+
+
 def test_document_text_coverage_from_upstream_ocr_only() -> None:
     class _UpstreamCoverage:
         pages_with_text_layer = 0

@@ -1568,7 +1568,7 @@ def _text_coverage_from_escalation_payload(
     if not isinstance(raw, dict):
         return None
     basis = raw.get("text_basis")
-    if basis not in ("native", "ocr", "mixed"):
+    if basis is not None and basis not in ("native", "ocr", "mixed"):
         return None
     try:
         return DocumentTextCoverage(

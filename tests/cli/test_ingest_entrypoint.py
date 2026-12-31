@@ -4696,7 +4696,7 @@ def test_ingest_multi_primary_unreadable_second_primary_disposition(tmp_path: Pa
     )
     assert unreadable["field_count"] is None
     assert unreadable["pages_with_text"] == 0
-    assert unreadable["text_basis"] == "native"
+    assert unreadable["text_basis"] is None
     assert unreadable["pages_unreadable"] == 1
     assert readable["status"] == "analysed"
     assert readable["pages_with_text"] == 5
