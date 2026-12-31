@@ -39,11 +39,7 @@ from inv_man_intake.extraction.cross_check import CrossCheckReport, cross_check_
 from inv_man_intake.extraction.doc_type import classify_doc_type
 from inv_man_intake.extraction.orchestrator import ExtractionOrchestrator
 from inv_man_intake.extraction.providers.base import ExtractedDocumentResult
-from inv_man_intake.extraction.providers.doc_lineage_adapter import (
-    DocumentTextCoverage,
-    IncompleteExtractionError,
-    document_text_coverage_from_upstream,
-)
+from inv_man_intake.extraction.providers.doc_lineage_adapter import DocumentTextCoverage
 from inv_man_intake.extraction.service import (
     build_legacy_pdf_fixture_service,
     build_pyodide_light_service,
@@ -1565,6 +1561,27 @@ def _document_dispositions(
     return tuple(dispositions)
 
 
+def _text_coverage_from_escalation_payload(
+    payload: dict[str, Any],
+) -> DocumentTextCoverage | None:
+    raw = payload.get("text_coverage")
+    if not isinstance(raw, dict):
+        return None
+    basis = raw.get("text_basis")
+    if basis not in ("native", "ocr", "mixed"):
+        return None
+    try:
+        return DocumentTextCoverage(
+            pages_with_text=int(raw["pages_with_text"]),
+            text_basis=basis,
+            pages_with_text_layer=int(raw["pages_with_text_layer"]),
+            pages_recognized=int(raw["pages_recognized"]),
+            pages_unreadable=int(raw["pages_unreadable"]),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 class ExtractionReviewRequiredError(ValueError):
     """Production primary extraction did not resolve; route the document to review.
 
@@ -1639,30 +1656,15 @@ def _run_extraction_smoke(
     }
     if ordered_slides is not None:
         payload["ordered_slides"] = ordered_slides
-    try:
-        result = orchestrator.run(payload, trace_context=trace_context)
-    except IncompleteExtractionError as exc:
-        text_coverage = document_text_coverage_from_upstream(exc.coverage)
-        raise ExtractionReviewRequiredError(
-            file_name=primary_file_name,
-            escalation_route="ops_review",
-            escalation_reason=INCOMPLETE_EXTRACTION_DISPOSITION,
-            errors=(
-                f"{service.backend_name}: {exc}",
-                (
-                    f"{INCOMPLETE_EXTRACTION_DISPOSITION}: no production fallback extractor for "
-                    f"{source_doc_id!r}; route to extraction review"
-                ),
-            ),
-            text_coverage=text_coverage,
-        ) from exc
+    result = orchestrator.run(payload, trace_context=trace_context)
     if not result.resolved:
-        payload = result.escalation_payload or {}
+        escalation_payload = result.escalation_payload or {}
         raise ExtractionReviewRequiredError(
             file_name=primary_file_name,
             escalation_route=result.escalation_route,
             escalation_reason=result.escalation_reason,
-            errors=tuple(str(error) for error in payload.get("errors", ())),
+            errors=tuple(str(error) for error in escalation_payload.get("errors", ())),
+            text_coverage=_text_coverage_from_escalation_payload(escalation_payload),
         )
     if result.provider_used != service.backend_name or result.data is None:
         raise ValueError(f"primary document extraction unavailable for {primary_file_name!r}")
