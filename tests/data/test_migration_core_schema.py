@@ -68,6 +68,8 @@ def test_apply_core_schema_defines_required_columns() -> None:
     assert document_columns["version_date"] == ("TEXT", 1)
     assert document_columns["source_channel"] == ("TEXT", 1)
     assert document_columns["created_at"] == ("TEXT", 1)
+    assert document_columns["source_ref"] == ("TEXT", 0)
+    assert document_columns["received_page_hint"] == ("INTEGER", 0)
 
 
 def test_apply_core_schema_enforces_foreign_key_relationships() -> None:

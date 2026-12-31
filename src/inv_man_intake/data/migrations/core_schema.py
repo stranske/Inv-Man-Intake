@@ -5,6 +5,10 @@ from __future__ import annotations
 import sqlite3
 from importlib import resources
 
+from inv_man_intake.data.migrations.document_intake_lineage import (
+    ensure_document_intake_lineage_columns,
+)
+
 _UP_RESOURCE = "0001_core_firm_fund_document.up.sql"
 _DOWN_RESOURCE = "0001_core_firm_fund_document.down.sql"
 
@@ -26,6 +30,7 @@ def _read_sql(resource_name: str) -> str:
 def apply_core_schema(connection: sqlite3.Connection) -> None:
     """Apply the core schema migration to the provided sqlite connection."""
     connection.executescript(_read_sql(_UP_RESOURCE))
+    ensure_document_intake_lineage_columns(connection)
     connection.commit()
 
 

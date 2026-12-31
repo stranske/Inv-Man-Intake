@@ -845,9 +845,9 @@ def test_production_smoke_audit_classifies_boundaries_with_existing_tests() -> N
     classified: dict[str, set[str]] = {label: set() for label in _CLASSIFICATION_SUMMARY}
     for boundary_id, row in rows.items():
         evidence_class = row["evidence_class"].lower()
-        assert (
-            evidence_class in _EVIDENCE_CLASS_TO_SUMMARY
-        ), f"{boundary_id} has unknown evidence class {row['evidence_class']!r}"
+        assert evidence_class in _EVIDENCE_CLASS_TO_SUMMARY, (
+            f"{boundary_id} has unknown evidence class {row['evidence_class']!r}"
+        )
         summary_label = _EVIDENCE_CLASS_TO_SUMMARY[evidence_class]
         classified[summary_label].add(boundary_id)
 
@@ -922,9 +922,9 @@ def test_run_pipeline_disables_remote_tracing(
 
 
 def _assert_production_performance_source(run: dict) -> None:
-    assert (
-        run["performance"]["source"] == "submitted_workbook"
-    ), "production performance must use the submitted workbook"
+    assert run["performance"]["source"] == "submitted_workbook", (
+        "production performance must use the submitted workbook"
+    )
 
 
 def test_production_performance_source_deliberate_smoke_fixture_fails(
@@ -4338,6 +4338,68 @@ def test_ingest_mixed_pptx_xlsx_docx_disposition(tmp_path: Path) -> None:
     assert [item.document_id for item in document_items] == [ddq_id]
     assert document_items[0].escalation_reason == "unsupported_secondary"
     assert dispositions["harborline_ddq.docx"]["queue_item_id"] == document_items[0].item_id
+
+
+def test_ingest_metadata_preserves_source_ref_when_page_hint_missing(tmp_path: Path) -> None:
+    from tests.conftest import ensure_extraction_doc_lineage
+
+    ensure_extraction_doc_lineage()
+    bundle_path = _write_external_layout_bundle(tmp_path / "bundle")
+    payload = json.loads(bundle_path.read_text(encoding="utf-8"))
+    for entry in payload["files"]:
+        entry.pop("received_page_hint", None)
+        entry["source_ref"] = "email:trace-only"
+    bundle_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    output = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output)]) == 0
+    metadata = json.loads((output / "metadata.json").read_text(encoding="utf-8"))
+    for row in metadata["documents"]:
+        if row.get("source_ref") == "email:trace-only":
+            assert "received_page_hint" not in row
+
+
+def test_ingest_metadata_page_hint_does_not_override_extracted_page(tmp_path: Path) -> None:
+    from tests.conftest import ensure_extraction_doc_lineage
+
+    ensure_extraction_doc_lineage()
+    bundle_path = _write_external_layout_bundle(tmp_path / "bundle")
+    payload = json.loads(bundle_path.read_text(encoding="utf-8"))
+    primary = next(entry for entry in payload["files"] if str(entry["file_name"]).endswith(".pdf"))
+    primary["source_ref"] = "portal:upload-2001"
+    primary["received_page_hint"] = 9
+    bundle_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    output = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output)]) == 0
+    metadata = json.loads((output / "metadata.json").read_text(encoding="utf-8"))
+    primary_meta = next(
+        row for row in metadata["documents"] if str(row["file_name"]).endswith(".pdf")
+    )
+    assert primary_meta["source_ref"] == "portal:upload-2001"
+    assert primary_meta["received_page_hint"] == 9
+
+    run = json.loads((output / "run.json").read_text(encoding="utf-8"))
+    extracted_pages = [
+        int(field["source_page"]) for field in run["fields"] if field.get("source_page") is not None
+    ]
+    assert extracted_pages
+    assert all(page != 9 for page in extracted_pages)
+
+
+def test_ingest_bundle_without_optional_intake_provenance_still_loads(tmp_path: Path) -> None:
+    from tests.conftest import ensure_extraction_doc_lineage
+
+    ensure_extraction_doc_lineage()
+    bundle_path = _write_external_layout_bundle(tmp_path / "bundle")
+    payload = json.loads(bundle_path.read_text(encoding="utf-8"))
+    for entry in payload["files"]:
+        entry.pop("source_ref", None)
+        entry.pop("received_page_hint", None)
+    bundle_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    output = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output), *_durable_args(tmp_path)]) == 0
 
 
 @pytest.mark.parametrize(

@@ -110,6 +110,7 @@ def register_intake_bundle(
             file_name=_as_non_empty_str(entry.get("file_name")),
             role=_as_non_empty_str(entry.get("role")),
             source_ref=_as_non_empty_str(entry.get("source_ref")) or None,
+            received_page_hint=_optional_received_page_hint(entry.get("received_page_hint")),
             document_id=_as_non_empty_str(entry.get("document_id")) or None,
         )
         for entry in file_entries
@@ -371,6 +372,8 @@ def _persist_accepted_bundle(
     version_records: list[DocumentVersionRecord] = []
     for document_id, entry in zip(document_ids, file_entries, strict=True):
         file_name = _as_non_empty_str(entry.get("file_name"))
+        intake_source_ref = _as_non_empty_str(entry.get("source_ref")) or None
+        received_page_hint = _optional_received_page_hint(entry.get("received_page_hint"))
         document_key = _document_key(fund_id=resolved_fund_id, document_id=document_id)
         content = content_resolver(entry, package_id)
         existing_document = core_repository.get_document(document_id)
@@ -388,6 +391,8 @@ def _persist_accepted_bundle(
                 version_date=version_date,
                 source_channel=source_channel,
                 created_at=received_at,
+                source_ref=intake_source_ref,
+                received_page_hint=received_page_hint,
             )
             _ensure_document_invariants(existing=existing_document, incoming=prospective)
         version = document_store.put(
@@ -405,6 +410,8 @@ def _persist_accepted_bundle(
             version_date=version_date,
             source_channel=source_channel,
             created_at=received_at,
+            source_ref=intake_source_ref,
+            received_page_hint=received_page_hint,
         )
         if existing_document is None:
             core_repository.create_document(document)
@@ -417,6 +424,14 @@ def _persist_accepted_bundle(
 
 def _as_non_empty_str(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
+
+
+def _optional_received_page_hint(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    return None
 
 
 def normalize_entity_name(name: str) -> str:

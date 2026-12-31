@@ -15,6 +15,7 @@ class IntakeFile:
     file_name: str
     role: str
     source_ref: str | None = None
+    received_page_hint: int | None = None
     document_id: str | None = None
 
 

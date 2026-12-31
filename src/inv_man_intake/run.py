@@ -818,17 +818,20 @@ def _build_metadata(artifacts: V1SmokeArtifacts) -> dict[str, Any]:
                 {"document_id": document_id, "disposition": dispositions.get(document_id)}
             )
             continue
-        documents.append(
-            {
-                "document_id": document_id,
-                "file_name": document.file_name,
-                "file_hash": document.file_hash,
-                "fund_id": document.fund_id,
-                "received_at": document.received_at,
-                "source_channel": document.source_channel,
-                "disposition": dispositions.get(document_id),
-            }
-        )
+        entry: dict[str, Any] = {
+            "document_id": document_id,
+            "file_name": document.file_name,
+            "file_hash": document.file_hash,
+            "fund_id": document.fund_id,
+            "received_at": document.received_at,
+            "source_channel": document.source_channel,
+            "disposition": dispositions.get(document_id),
+        }
+        if document.source_ref is not None:
+            entry["source_ref"] = document.source_ref
+        if document.received_page_hint is not None:
+            entry["received_page_hint"] = document.received_page_hint
+        documents.append(entry)
     return {
         "package_id": record.package_id,
         "firm_id": record.firm_id,

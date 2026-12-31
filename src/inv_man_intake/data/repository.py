@@ -7,6 +7,9 @@ from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from typing import Any, TypeVar
 
+from inv_man_intake.data.migrations.document_intake_lineage import (
+    ensure_document_intake_lineage_columns,
+)
 from inv_man_intake.data.models import Document, Firm, Fund
 from inv_man_intake.data.provenance import (
     CorrectionRecord,
@@ -105,6 +108,7 @@ class CoreRepository:
         }
         if "aliases_json" not in fund_columns:
             self._connection.execute("ALTER TABLE funds ADD COLUMN aliases_json TEXT")
+        ensure_document_intake_lineage_columns(self._connection)
         self._maybe_commit()
 
     def create_firm(self, firm: Firm) -> None:
@@ -242,7 +246,8 @@ class CoreRepository:
         self._connection.execute(
             (
                 "INSERT INTO documents (document_id, fund_id, file_name, file_hash, received_at, "
-                "version_date, source_channel, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+                "version_date, source_channel, created_at, source_ref, received_page_hint) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             ),
             (
                 document.document_id,
@@ -253,6 +258,8 @@ class CoreRepository:
                 document.version_date,
                 document.source_channel,
                 document.created_at,
+                document.source_ref,
+                document.received_page_hint,
             ),
         )
         self._maybe_commit()
@@ -261,28 +268,21 @@ class CoreRepository:
         row = self._connection.execute(
             (
                 "SELECT document_id, fund_id, file_name, file_hash, received_at, version_date, "
-                "source_channel, created_at FROM documents WHERE document_id = ?"
+                "source_channel, created_at, source_ref, received_page_hint "
+                "FROM documents WHERE document_id = ?"
             ),
             (document_id,),
         ).fetchone()
         if row is None:
             return None
-        return Document(
-            document_id=str(row[0]),
-            fund_id=str(row[1]),
-            file_name=str(row[2]),
-            file_hash=str(row[3]),
-            received_at=str(row[4]),
-            version_date=str(row[5]),
-            source_channel=str(row[6]),
-            created_at=str(row[7]),
-        )
+        return _document_from_row(row)
 
     def update_document(self, document: Document) -> None:
         cursor = self._connection.execute(
             (
                 "UPDATE documents SET fund_id = ?, file_name = ?, file_hash = ?, received_at = ?, "
-                "version_date = ?, source_channel = ? WHERE document_id = ?"
+                "version_date = ?, source_channel = ?, source_ref = ?, received_page_hint = ? "
+                "WHERE document_id = ?"
             ),
             (
                 document.fund_id,
@@ -291,6 +291,8 @@ class CoreRepository:
                 document.received_at,
                 document.version_date,
                 document.source_channel,
+                document.source_ref,
+                document.received_page_hint,
                 document.document_id,
             ),
         )
@@ -302,24 +304,13 @@ class CoreRepository:
         rows = self._connection.execute(
             (
                 "SELECT document_id, fund_id, file_name, file_hash, received_at, version_date, "
-                "source_channel, created_at FROM documents WHERE fund_id = ? AND file_name = ? "
+                "source_channel, created_at, source_ref, received_page_hint "
+                "FROM documents WHERE fund_id = ? AND file_name = ? "
                 "ORDER BY version_date ASC, received_at ASC, document_id ASC"
             ),
             (fund_id, file_name),
         ).fetchall()
-        return tuple(
-            Document(
-                document_id=str(row[0]),
-                fund_id=str(row[1]),
-                file_name=str(row[2]),
-                file_hash=str(row[3]),
-                received_at=str(row[4]),
-                version_date=str(row[5]),
-                source_channel=str(row[6]),
-                created_at=str(row[7]),
-            )
-            for row in rows
-        )
+        return tuple(_document_from_row(row) for row in rows)
 
     def count_core_rows(self) -> tuple[int, int, int]:
         """Return deterministic (firms, funds, documents) row counts for smoke assertions."""
@@ -715,6 +706,21 @@ class VisualArtifactRepository:
             tuple(params),
         ).fetchall()
         return tuple(_feedback_from_row(row) for row in rows)
+
+
+def _document_from_row(row: sqlite3.Row | tuple[Any, ...]) -> Document:
+    return Document(
+        document_id=str(row[0]),
+        fund_id=str(row[1]),
+        file_name=str(row[2]),
+        file_hash=str(row[3]),
+        received_at=str(row[4]),
+        version_date=str(row[5]),
+        source_channel=str(row[6]),
+        created_at=str(row[7]),
+        source_ref=None if row[8] is None else str(row[8]),
+        received_page_hint=None if row[9] is None else int(row[9]),
+    )
 
 
 def _feedback_from_row(row: sqlite3.Row | tuple[Any, ...]) -> VisualArtifactFeedbackRecord:
