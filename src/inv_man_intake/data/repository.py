@@ -374,6 +374,72 @@ class FieldProvenanceRepository:
         )
         self._connection.commit()
 
+    def list_extracted_fields(self, document_id: str) -> tuple[ExtractedFieldRecord, ...]:
+        """Return all extracted field provenance rows for ``document_id``."""
+        rows = self._connection.execute(
+            (
+                "SELECT field_id, document_id, field_key, value, confidence, "
+                "source_page, source_snippet, extracted_at "
+                "FROM extracted_fields WHERE document_id = ? "
+                "ORDER BY field_key ASC, field_id ASC"
+            ),
+            (document_id,),
+        ).fetchall()
+        return tuple(
+            ExtractedFieldRecord(
+                field_id=str(row[0]),
+                document_id=str(row[1]),
+                field_key=str(row[2]),
+                value=str(row[3]),
+                confidence=float(row[4]),
+                source_page=int(row[5]),
+                source_snippet=None if row[6] is None else str(row[6]),
+                extracted_at=str(row[7]),
+            )
+            for row in rows
+        )
+
+    def update_uncorrected_extracted_field(self, record: ExtractedFieldRecord) -> bool:
+        """Refresh one extracted field row only when it has no recorded corrections."""
+        cursor = self._connection.execute(
+            (
+                "UPDATE extracted_fields "
+                "SET value = ?, confidence = ?, source_page = ?, source_snippet = ?, "
+                "extracted_at = ? "
+                "WHERE field_id = ? AND document_id = ? AND field_key = ? "
+                "AND NOT EXISTS ("
+                "SELECT 1 FROM field_corrections WHERE field_id = extracted_fields.field_id"
+                ")"
+            ),
+            (
+                record.value,
+                record.confidence,
+                record.source_page,
+                record.source_snippet,
+                record.extracted_at,
+                record.field_id,
+                record.document_id,
+                record.field_key,
+            ),
+        )
+        self._connection.commit()
+        return cursor.rowcount > 0
+
+    def delete_uncorrected_extracted_field(self, field_id: str) -> bool:
+        """Delete one stale extracted field row only when it has no recorded corrections."""
+        cursor = self._connection.execute(
+            (
+                "DELETE FROM extracted_fields "
+                "WHERE field_id = ? "
+                "AND NOT EXISTS ("
+                "SELECT 1 FROM field_corrections WHERE field_id = extracted_fields.field_id"
+                ")"
+            ),
+            (field_id,),
+        )
+        self._connection.commit()
+        return cursor.rowcount > 0
+
     def append_correction(
         self,
         field_id: str,

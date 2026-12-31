@@ -73,7 +73,12 @@ Reuse the same pair for every run of a fund. Then:
   funds, so a later bundle for the same fund resolves to the same `fund_id`.
 - Every field in `run.json` `fields` is written to `extracted_fields` with
   `field_id = "<document_id>:<field key>"`, its value, confidence, source page
-  and snippet. Re-running an identical document keeps the original rows.
+  and snippet. Re-running an identical document with unchanged extraction keeps
+  the original rows; if an extractor upgrade changes the extracted value or
+  provenance for a field without recorded `field_corrections`, that row is
+  refreshed (and uncorrected stale keys no longer extracted are removed), while
+  any corrected field keeps its original `extracted_fields` row and correction
+  history intact.
 - Visual artifact metadata is written to `visual_artifacts` by stable
   `artifact_id`. Re-running the same registered documents keeps the original
   rows and their reviewer feedback. A new `package_id` registers new
@@ -239,9 +244,11 @@ Reconciliation across primaries:
   `document_id`.
 - `run.json` `reconciliation` cross-checks key numeric fields (AUM, management
   fee, 1Y net return) across extracted primaries. Its `status` is
-  `not_applicable` (one primary), `consistent` or `conflict`. A conflict adds a
-  package-scoped `primary_field_conflict` queue item. The anchor's values are
-  still the ones scored; the conflict is for a reviewer, not resolved automatically.
+  `not_applicable` (one primary), `consistent` or `conflict`. Stepped management
+  fees are compared step by step across primaries; a document's own tiers are not
+  treated as a cross-document conflict. A conflict adds a package-scoped
+  `primary_field_conflict` queue item. The anchor's values are still the ones
+  scored; the conflict is for a reviewer, not resolved automatically.
 
 ## Data-zone constraint (privacy / LLM boundary)
 

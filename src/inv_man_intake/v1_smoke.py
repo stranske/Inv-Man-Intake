@@ -413,41 +413,83 @@ def _open_durable_registry(registry_db: Path) -> sqlite3.Connection:
     return connection
 
 
+def _extracted_field_matches(
+    existing: ExtractedFieldRecord, incoming: ExtractedFieldRecord
+) -> bool:
+    return (
+        existing.value == incoming.value
+        and existing.confidence == incoming.confidence
+        and existing.source_page == incoming.source_page
+        and existing.source_snippet == incoming.source_snippet
+    )
+
+
 def _persist_extracted_fields(
     *,
     field_provenance: FieldProvenanceRepository,
-    core_repository: CoreRepository,
+    core_repository: CoreRepository | None = None,
     extraction: ExtractedDocumentResult,
 ) -> None:
     """Write one ``extracted_fields`` row per extracted field, keyed by registered document.
 
-    Rows are append-only: re-ingesting an identical document keeps the original
-    rows (and their correction history) instead of overwriting them.
+    Identical re-extractions keep existing rows untouched. When a re-ingest after an
+    extractor change produces different values or provenance pointers, uncorrected rows
+    are refreshed (and stale uncorrected rows no longer extracted are removed), while
+    any field with recorded ``field_corrections`` keeps its original row and history.
     """
 
+    del core_repository
     extracted_at = datetime.now(UTC).isoformat()
-    existing_keys: dict[str, set[str]] = {}
+    document_ids = list(
+        dict.fromkeys(
+            (extraction.source_doc_id, *(field.source_doc_id for field in extraction.fields))
+        )
+    )
+    existing_rows_by_doc: dict[str, tuple[ExtractedFieldRecord, ...]] = {
+        document_id: field_provenance.list_extracted_fields(document_id)
+        for document_id in document_ids
+    }
+    existing_by_doc: dict[str, dict[str, ExtractedFieldRecord]] = {}
+    for document_id, rows in existing_rows_by_doc.items():
+        by_key: dict[str, ExtractedFieldRecord] = {}
+        for row in rows:
+            if row.field_key not in by_key or row.field_id == f"{document_id}:{row.field_key}":
+                by_key[row.field_key] = row
+        existing_by_doc[document_id] = by_key
+
+    seen_keys_by_doc: dict[str, set[str]] = {document_id: set() for document_id in document_ids}
+    retained_field_ids: dict[str, set[str]] = {document_id: set() for document_id in document_ids}
     for field in extraction.fields:
         document_id = field.source_doc_id
-        if document_id not in existing_keys:
-            existing_keys[document_id] = {
-                row[0] for row in core_repository.list_provenance_rows(document_id)
-            }
-        if field.key in existing_keys[document_id]:
+        if field.key in seen_keys_by_doc[document_id]:
             continue
-        field_provenance.insert_extracted_field(
-            ExtractedFieldRecord(
-                field_id=f"{document_id}:{field.key}",
-                document_id=document_id,
-                field_key=field.key,
-                value=field.value if isinstance(field.value, str) else json.dumps(field.value),
-                confidence=field.confidence,
-                source_page=field.source_page,
-                source_snippet=field.snippet,
-                extracted_at=extracted_at,
-            )
+        seen_keys_by_doc[document_id].add(field.key)
+        incoming = ExtractedFieldRecord(
+            field_id=f"{document_id}:{field.key}",
+            document_id=document_id,
+            field_key=field.key,
+            value=field.value if isinstance(field.value, str) else json.dumps(field.value),
+            confidence=field.confidence,
+            source_page=field.source_page,
+            source_snippet=field.snippet,
+            extracted_at=extracted_at,
         )
-        existing_keys[document_id].add(field.key)
+        existing = existing_by_doc[document_id].get(field.key)
+        if existing is None:
+            field_provenance.insert_extracted_field(incoming)
+            retained_field_ids[document_id].add(incoming.field_id)
+        else:
+            retained_field_ids[document_id].add(existing.field_id)
+            if not _extracted_field_matches(existing, incoming):
+                field_provenance.update_uncorrected_extracted_field(
+                    replace(incoming, field_id=existing.field_id)
+                )
+
+    for document_id in document_ids:
+        kept_ids = retained_field_ids[document_id]
+        for row in existing_rows_by_doc[document_id]:
+            if row.field_id not in kept_ids:
+                field_provenance.delete_uncorrected_extracted_field(row.field_id)
 
 
 def _run_pipeline_stages(
@@ -1365,6 +1407,7 @@ def _primary_reconciliation(
         "fields": [
             {
                 "key": decision.key,
+                "step": decision.step,
                 "escalate": decision.escalate,
                 "reason": decision.reason,
                 "observations": [

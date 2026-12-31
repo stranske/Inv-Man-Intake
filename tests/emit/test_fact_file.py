@@ -225,6 +225,30 @@ def test_stepped_management_fee_facts_use_distinct_variable_ids() -> None:
     assert fact1["value"] == 0.0125
 
 
+def test_management_fee_schedule_parses_nj_bpea_ix_basis_qualified_transition() -> None:
+    """Regression for NJ BPEA IX: basis before investment period and ``Thereafter,`` tier two."""
+
+    from inv_man_intake.extraction.providers.primary import parse_management_fee_schedule
+
+    fixture_root = Path(__file__).resolve().parents[1] / "fixtures" / "real_documents"
+    (source,) = json.loads((fixture_root / "SOURCES.json").read_text(encoding="utf-8"))
+    sentence = source["fee_sentence"]
+    context = (
+        f"{sentence} (First close $200 million commitment qualifies for 1.5% management fee) "
+        "Carry: 20% Hurdle: 8% Additional Expenses: 100% Management Fee Offset"
+    )
+    entries = parse_management_fee_schedule(context)
+    assert entries is not None
+    assert len(entries) == 2
+    assert entries[0].rate == "1.70%"
+    assert entries[1].rate == "1.35%"
+    assert entries[0].step_label == "during the investment period"
+    assert entries[1].step_label == "thereafter"
+    assert "capital commitments" in entries[0].snippet
+    assert "capital contributions" in entries[1].snippet
+    assert "1.5%" not in entries[0].snippet and "1.5%" not in entries[1].snippet
+
+
 def test_management_fee_schedule_regex_rejects_non_period_label2() -> None:
     """Schedule regex must not treat unrelated ``and <rate>`` prose as tier-two label2."""
 
