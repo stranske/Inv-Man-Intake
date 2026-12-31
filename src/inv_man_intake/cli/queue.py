@@ -7,7 +7,7 @@ Invocation forms (both supported):
 
     inv-man-queue list --queue <run_dir>/validation-queue.json ...
     inv-man-queue claim --queue <source> --review <review_copy> --item-id ID --analyst-id ID
-    inv-man-queue transition --review <review_copy> --item-id ID --analyst-id ID --to-state STATE
+    inv-man-queue transition --queue <source> --review <review_copy> --item-id ID --analyst-id ID --to-state STATE
     python -m inv_man_intake.cli.queue ...
 """
 
@@ -57,7 +57,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--review",
         default=None,
         metavar="PATH",
-        help="Optional review copy; when it exists, list reads this file instead of --queue.",
+        help="Review copy to list; must exist when set (no fallback to --queue).",
     )
     _add_query_arguments(list_parser)
 
@@ -81,10 +81,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Apply a workflow state transition on the review copy.",
     )
     transition_parser.add_argument(
+        "--queue",
+        required=True,
+        metavar="PATH",
+        help="Source run queue (read-only; guards the review path).",
+    )
+    transition_parser.add_argument(
         "--review",
         required=True,
         metavar="PATH",
-        help="Review queue file produced by a prior claim or transition.",
+        help="Review queue file (must not resolve to the source queue path).",
     )
     transition_parser.add_argument("--item-id", required=True, help="Queue item id to transition.")
     transition_parser.add_argument(
@@ -157,10 +163,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 def _cmd_list(args: argparse.Namespace) -> int:
     queue_path = Path(args.queue)
     review_path = Path(args.review) if args.review is not None else None
-    read_path = _path_for_list(queue=queue_path, review=review_path)
-    if not read_path.is_file():
-        print(f"error: validation queue not found: {read_path}", file=sys.stderr)
-        return 2
+    if review_path is not None:
+        if not review_path.is_file():
+            print(f"error: review queue not found: {review_path}", file=sys.stderr)
+            return 2
+        read_path = review_path
+    else:
+        read_path = queue_path
+        if not read_path.is_file():
+            print(f"error: validation queue not found: {read_path}", file=sys.stderr)
+            return 2
 
     query = ValidationQueueQuery(
         states=tuple(args.state),
@@ -209,12 +221,22 @@ def _cmd_claim(args: argparse.Namespace) -> int:
 
 
 def _cmd_transition(args: argparse.Namespace) -> int:
+    source_path = Path(args.queue)
     review_path = Path(args.review)
+    _reject_review_targets_source(source_path=source_path, review_path=review_path)
+    if not source_path.is_file():
+        print(f"error: validation queue not found: {source_path}", file=sys.stderr)
+        return 2
     if not review_path.is_file():
         print(f"error: validation queue not found: {review_path}", file=sys.stderr)
         return 2
 
+    source_items = load_validation_queue(source_path)
     items = load_validation_queue(review_path)
+    _require_review_aligned_with_source(
+        source_items=source_items,
+        review_items=items,
+    )
     updated = _replace_item(
         items,
         item_id=args.item_id,
@@ -230,18 +252,43 @@ def _cmd_transition(args: argparse.Namespace) -> int:
     return 0
 
 
-def _path_for_list(*, queue: Path, review: Path | None) -> Path:
-    if review is not None and review.is_file():
-        return review
-    return queue
-
-
 def _load_items_for_mutation(
     *, source_path: Path, review_path: Path
 ) -> tuple[ValidationQueueItem, ...]:
-    if review_path.is_file():
-        return load_validation_queue(review_path)
-    return load_validation_queue(source_path)
+    source_items = load_validation_queue(source_path)
+    if not review_path.is_file():
+        return source_items
+    review_items = load_validation_queue(review_path)
+    _require_review_aligned_with_source(
+        source_items=source_items,
+        review_items=review_items,
+    )
+    return review_items
+
+
+def _queue_item_baseline(item: ValidationQueueItem) -> tuple[object, ...]:
+    return (
+        item.item_id,
+        item.package_id,
+        item.escalation_reason,
+        item.created_at,
+        item.details,
+        item.document_id,
+    )
+
+
+def _require_review_aligned_with_source(
+    *,
+    source_items: Sequence[ValidationQueueItem],
+    review_items: Sequence[ValidationQueueItem],
+) -> None:
+    source_by_id = {item.item_id: item for item in source_items}
+    review_by_id = {item.item_id: item for item in review_items}
+    if source_by_id.keys() != review_by_id.keys():
+        raise ValueError("review file does not match the source validation queue")
+    for item_id, source_item in source_by_id.items():
+        if _queue_item_baseline(source_item) != _queue_item_baseline(review_by_id[item_id]):
+            raise ValueError("review file does not match the source validation queue")
 
 
 def _reject_review_targets_source(*, source_path: Path, review_path: Path) -> None:

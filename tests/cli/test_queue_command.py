@@ -124,6 +124,8 @@ def test_queue_cli_lists_claims_and_completes_without_touching_run_queue(tmp_pat
     transition_result = _run_queue(
         [
             "transition",
+            "--queue",
+            str(queue_file),
             "--review",
             str(review_path),
             "--item-id",
@@ -238,6 +240,8 @@ def test_queue_cli_rejects_invalid_claim_transition_and_source_overwrite(tmp_pat
     invalid_transition = _run_queue(
         [
             "transition",
+            "--queue",
+            str(queue_file),
             "--review",
             str(review_path),
             "--item-id",
@@ -255,6 +259,99 @@ def test_queue_cli_rejects_invalid_claim_transition_and_source_overwrite(tmp_pat
     assert claimed_only.state == "in_validation"
     assert queue_file.read_bytes() == source_queue_bytes
     assert manifest_file.read_bytes() == source_manifest_bytes
+
+
+def test_queue_cli_rejects_mismatched_review_and_source_overwrite_via_transition(
+    tmp_path: Path,
+) -> None:
+    _run_dir_a, queue_a, _manifest_a, _run_a = _ingest_escalating_run(tmp_path / "run-a")
+    run_b_dir, queue_b, manifest_b, _run_b = _ingest_escalating_run(tmp_path / "run-b")
+    source_b_bytes = queue_b.read_bytes()
+    source_manifest_b = manifest_b.read_bytes()
+    item_b = next(item for item in load_validation_queue(queue_b))
+
+    stale_review = tmp_path / "stale-review.json"
+    assert (
+        _run_queue(
+            [
+                "claim",
+                "--queue",
+                str(queue_a),
+                "--review",
+                str(stale_review),
+                "--item-id",
+                next(item for item in load_validation_queue(queue_a)).item_id,
+                "--analyst-id",
+                "explicit-owner",
+            ]
+        ).returncode
+        == 0
+    )
+
+    stale_claim = _run_queue(
+        [
+            "claim",
+            "--queue",
+            str(queue_b),
+            "--review",
+            str(stale_review),
+            "--item-id",
+            item_b.item_id,
+            "--analyst-id",
+            "explicit-owner",
+        ]
+    )
+    assert stale_claim.returncode != 0
+    assert queue_b.read_bytes() == source_b_bytes
+    assert manifest_b.read_bytes() == source_manifest_b
+
+    review_b = tmp_path / "review-b.json"
+    assert (
+        _run_queue(
+            [
+                "claim",
+                "--queue",
+                str(queue_b),
+                "--review",
+                str(review_b),
+                "--item-id",
+                item_b.item_id,
+                "--analyst-id",
+                "explicit-owner",
+            ]
+        ).returncode
+        == 0
+    )
+
+    transition_on_run_queue = _run_queue(
+        [
+            "transition",
+            "--queue",
+            str(queue_b),
+            "--review",
+            str(queue_b),
+            "--item-id",
+            item_b.item_id,
+            "--analyst-id",
+            "explicit-owner",
+            "--to-state",
+            "completed",
+        ]
+    )
+    assert transition_on_run_queue.returncode != 0
+    assert queue_b.read_bytes() == source_b_bytes
+    assert manifest_b.read_bytes() == source_manifest_b
+
+    missing_review_list = _run_queue(
+        [
+            "list",
+            "--queue",
+            str(queue_b),
+            "--review",
+            str(run_b_dir / "no-such-review.json"),
+        ]
+    )
+    assert missing_review_list.returncode != 0
 
 
 def test_queue_cli_deliberate_break_without_claim_persists_review(
