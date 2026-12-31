@@ -4344,7 +4344,12 @@ def test_ingest_multi_primary_pdf_first_conflicting_pptx_reaches_queue(tmp_path:
     run = json.loads((output / "run.json").read_text())
     metadata = json.loads((output / "metadata.json").read_text())
     ids = _ids_by_file_name(run)
+    hashes_by_name = {row["file_name"]: row["file_hash"] for row in run["documents"]}
     pdf_id, deck_id = ids["summit_arc_investment_update.pdf"], ids[_DECK_NAME]
+    pdf_hash, deck_hash = (
+        hashes_by_name["summit_arc_investment_update.pdf"],
+        hashes_by_name[_DECK_NAME],
+    )
 
     dispositions = {row["document_id"]: row["disposition"] for row in run["documents"]}
     assert len(dispositions) == 3 == len(run["inputs"]["document_ids"])
@@ -4363,7 +4368,7 @@ def test_ingest_multi_primary_pdf_first_conflicting_pptx_reaches_queue(tmp_path:
         if item.get("schema_version") == "evidence-object/v1"
     }
     assert set(run["evidence_refs"]) == set(evidence_by_id)
-    assert {item["source_id"] for item in evidence_by_id.values()} == {pdf_id, deck_id}
+    assert {item["source_id"] for item in evidence_by_id.values()} == {pdf_hash, deck_hash}
     assert run["reconciliation"]["document_ids"] == [pdf_id, deck_id]
 
     comparisons = {
