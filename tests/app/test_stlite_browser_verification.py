@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from scripts.verify_static_spa_pyodide import (
     DEFAULT_LOG_NAME,
     DEFAULT_SCREENSHOT_NAME,
     build_artifact_paths,
     is_local_browser_url,
     parse_args,
+    validate_browser_observations,
 )
 
 
@@ -36,6 +38,18 @@ def test_cli_accepts_offline_mode() -> None:
     args = parse_args(["--offline"])
 
     assert args.offline is True
+
+
+def test_validate_browser_observations_rejects_wrong_score() -> None:
+    with pytest.raises(RuntimeError, match="score"):
+        validate_browser_observations(
+            expected_score="0.9100",
+            upload_count=1,
+            observed_packet_path="inv-man-intake.ingest_packet",
+            observed_upload_name="pdf_primary_mixed_bundle.json",
+            observed_score="0.7809",
+            observed_explanation="extraction_confidence",
+        )
 
 
 def test_offline_url_filter_allows_only_local_browser_urls() -> None:

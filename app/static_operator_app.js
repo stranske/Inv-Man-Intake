@@ -508,6 +508,9 @@ async function selectedFiles(input) {
 document.getElementById("packet-upload").addEventListener("change", async (event) => {
   const files = await selectedFiles(event.target);
   document.getElementById("upload-count").textContent = `Uploaded file count: ${files.length}`;
+  if (testControls().stallPacketReload) {
+    return;
+  }
   await loadProfile(files);
 });
 

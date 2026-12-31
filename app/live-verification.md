@@ -12,8 +12,11 @@ uv run --extra dev python scripts/verify_static_spa_pyodide.py --browser-channel
 ```
 
 The command starts a local static server, opens `app/index.html` in a real
-headless Chrome/Chromium browser, waits for Packet upload / Pyodide-ready
-markers plus a visible Final score, and writes durable artifacts:
+headless Chrome/Chromium browser, waits for the seeded Pyodide render, selects
+`tests/fixtures/intake/pdf_primary_mixed_bundle.json` through `#packet-upload`,
+waits for a fresh upload-driven packet result (score `0.9100`,
+`extraction_confidence`, path `inv-man-intake.ingest_packet`, upload count `1`),
+and writes durable artifacts:
 
 - `app/live-verification-artifacts/browser-demo-score.png`
 - `app/live-verification-artifacts/browser-demo-score.json`
@@ -37,9 +40,12 @@ Use either option for manual review:
 
 1. Confirm the page loads with the `Inv-Man-Intake` title.
 2. Confirm `Packet upload` and `Pyodide packet pipeline ready` are visible.
-3. Confirm `Final score` is visible (SPA default fixture score).
-4. Confirm `Explainability` / provenance surfaces render.
-5. Confirm the Exception queue and Assistant panel are present.
+3. Upload `tests/fixtures/intake/pdf_primary_mixed_bundle.json` through the
+   Packet upload control and confirm `Uploaded file count: 1`.
+4. Confirm `Final score` is `0.9100` with `extraction_confidence` in
+   `Explainability` after the upload finishes.
+5. Confirm `Explainability` / provenance surfaces render and the Exception
+   queue and Assistant panel are present.
 
 ## Legacy Screenshot Evidence
 
