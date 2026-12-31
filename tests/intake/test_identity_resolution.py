@@ -5,8 +5,6 @@ from __future__ import annotations
 import copy
 import json
 import sqlite3
-import subprocess
-import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -118,16 +116,13 @@ def _fund_entity_refs(facts_payload: dict[str, Any]) -> set[str]:
 
 
 def _validate_identity_maps(paths: list[Path]) -> None:
-    args = [
-        sys.executable,
-        "scripts/validate_run_contract.py",
-        "--schema-dir",
-        "docs/contracts/schemas",
-        "--identity-map",
-        *[str(path) for path in paths],
-    ]
-    result = subprocess.run(args, capture_output=True, text=True, check=False)
-    assert result.returncode == 0, result.stderr
+    from scripts.validate_run_contract import validate_identity_maps
+
+    report = validate_identity_maps(
+        paths=paths,
+        schema_dir=Path("docs/contracts/schemas"),
+    )
+    assert report.conformant, [f"{item.path}: {item.message}" for item in report.violations]
 
 
 def _export_unicode_partner_runs(

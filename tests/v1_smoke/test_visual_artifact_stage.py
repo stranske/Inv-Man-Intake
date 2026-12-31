@@ -34,7 +34,8 @@ def test_run_py_registers_visual_artifacts_named_artifact() -> None:
 
     build_source = inspect.getsource(run_module._build_run_result)
     assert "ARTIFACT_VISUALS" in build_source
-    assert "late_artifact_refs = [ARTIFACT_FACTS, ARTIFACT_VISUALS]" in build_source
+    assert "late_artifact_refs = [" in build_source
+    assert "ARTIFACT_FACTS,\n        ARTIFACT_VISUALS," in build_source
     assert "artifacts.visual_warnings" in build_source
 
 
