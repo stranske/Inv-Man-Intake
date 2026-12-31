@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import tempfile
+import warnings
+from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -29,6 +32,9 @@ _FIELD_LABELS = (
     "performance fee",
     "net return 1y",
     "aum",
+    "inception date",
+    "market update",
+    "market commentary",
     "key person risk",
     "strategy",
     "benchmark",
@@ -37,6 +43,40 @@ _FIELD_BOUNDARY = re.compile(
     r"\s+(?=(?:" + "|".join(re.escape(label) for label in _FIELD_LABELS) + r")\s*[:\-])",
     re.IGNORECASE,
 )
+_CLASSIFIER_VISIBLE_BY_DIGEST: OrderedDict[str, str] = OrderedDict()
+_CLASSIFIER_VISIBLE_MAX = 16
+
+
+def _pdf_content_digest(content: bytes) -> str:
+    return hashlib.sha256(content).hexdigest()
+
+
+def classifier_visible_pdf_text_if_cached(content: bytes) -> str | None:
+    """Return classifier-visible PDF text when extraction already loaded the same bytes."""
+
+    return _CLASSIFIER_VISIBLE_BY_DIGEST.get(_pdf_content_digest(content))
+
+
+def remember_classifier_visible_pdf_text(content: bytes, text: str) -> None:
+    """Cache classifier-visible text scoped to one PDF payload."""
+
+    digest = _pdf_content_digest(content)
+    _CLASSIFIER_VISIBLE_BY_DIGEST[digest] = text
+    _CLASSIFIER_VISIBLE_BY_DIGEST.move_to_end(digest)
+    while len(_CLASSIFIER_VISIBLE_BY_DIGEST) > _CLASSIFIER_VISIBLE_MAX:
+        _CLASSIFIER_VISIBLE_BY_DIGEST.popitem(last=False)
+
+
+def visible_text_from_document_spans(document: Any) -> str:
+    spans = sorted(
+        (
+            span
+            for span in document.spans
+            if isinstance(span.page, int) and not isinstance(span.page, bool) and span.page >= 1
+        ),
+        key=lambda item: item.page,
+    )
+    return "\n".join(span.text for span in spans if span.text)
 
 
 class IncompleteExtractionError(RuntimeError):
@@ -75,13 +115,19 @@ class DocLineageExtractionProvider:
     def name(self) -> str:
         return "doc-lineage"
 
-    def extract(self, source_doc_id: str, content: bytes) -> ExtractedDocumentResult:
-        """Extract PDF bytes; never persist source bytes or extracted text to a home cache."""
+    def _load_document(self, content: bytes) -> Any:
         with tempfile.TemporaryDirectory(prefix="imi-doc-lineage-") as directory:
             with tempfile.NamedTemporaryFile(dir=directory, suffix=".pdf", delete=False) as stream:
                 stream.write(content)
                 path = Path(stream.name)
-            document = self._extractor(path, ocr_enabled=True, cache=self._cache_factory())
+            return self._extractor(path, ocr_enabled=True, cache=self._cache_factory())
+
+    def extract(self, source_doc_id: str, content: bytes) -> ExtractedDocumentResult:
+        """Extract PDF bytes; never persist source bytes or extracted text to a home cache."""
+        document = self._load_document(content)
+        visible_text = visible_text_from_document_spans(document)
+        if visible_text.strip():
+            remember_classifier_visible_pdf_text(content, visible_text)
 
         fields: list[ExtractedField] = []
         seen_keys: set[str] = set()
@@ -200,4 +246,33 @@ class DocLineageExtractionProvider:
         return result
 
 
-__all__ = ["DocLineageExtractionProvider", "IncompleteExtractionError"]
+def visible_text_from_pdf(content: bytes) -> str:
+    """Return page text used for field parsing without persisting source bytes or text."""
+
+    cached = classifier_visible_pdf_text_if_cached(content)
+    if cached:
+        return cached
+    try:
+        provider = DocLineageExtractionProvider()
+        document = provider._load_document(content)
+    except Exception:
+        warnings.warn(
+            "classifier_visible_text:pdf:extraction_failed",
+            UserWarning,
+            stacklevel=2,
+        )
+        return ""
+    text = visible_text_from_document_spans(document)
+    if text.strip():
+        remember_classifier_visible_pdf_text(content, text)
+    return text
+
+
+__all__ = [
+    "DocLineageExtractionProvider",
+    "IncompleteExtractionError",
+    "classifier_visible_pdf_text_if_cached",
+    "remember_classifier_visible_pdf_text",
+    "visible_text_from_document_spans",
+    "visible_text_from_pdf",
+]

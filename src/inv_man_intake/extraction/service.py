@@ -234,6 +234,47 @@ def build_future_remote_service(endpoint: str) -> ExtractionService:
     )
 
 
+def visible_text_from_pdf(content: bytes) -> str:
+    """Visible PDF text for document classification (not persisted)."""
+
+    try:
+        from inv_man_intake.extraction.providers.doc_lineage_adapter import (
+            classifier_visible_pdf_text_if_cached,
+        )
+        from inv_man_intake.extraction.providers.doc_lineage_adapter import (
+            visible_text_from_pdf as _doc_lineage_visible_text_from_pdf,
+        )
+    except (ImportError, ModuleNotFoundError):
+        # Browser bundle ships pdf-primary, not Doc-Lineage.
+        return _pdf_primary_visible_text(content)
+
+    cached = classifier_visible_pdf_text_if_cached(content)
+    if cached:
+        return cached
+    visible = _doc_lineage_visible_text_from_pdf(content)
+    if visible.strip():
+        return visible
+    return _pdf_primary_visible_text(content)
+
+
+def _pdf_primary_visible_text(content: bytes) -> str:
+    from inv_man_intake.extraction.providers.pdf_primary import PdfPrimaryExtractionProvider
+
+    if not PdfPrimaryExtractionProvider._is_supported_pdf(content):
+        return ""
+    return PdfPrimaryExtractionProvider._extract_literal_text(content)
+
+
+def visible_text_from_pptx(content: bytes) -> str:
+    """Visible PPTX text for document classification (not persisted)."""
+
+    from inv_man_intake.extraction.providers.pptx_primary import (
+        visible_text_from_pptx as _visible_text_from_pptx,
+    )
+
+    return _visible_text_from_pptx(content)
+
+
 def extraction_service_extractor(
     service: ExtractionService,
 ) -> Callable[[dict[str, object]], dict[str, ExtractedDocumentResult]]:
@@ -285,4 +326,6 @@ __all__ = [
     "extraction_service_extractor",
     "read_pptx_monthly_return_rows",
     "read_pptx_ordered_slides",
+    "visible_text_from_pdf",
+    "visible_text_from_pptx",
 ]

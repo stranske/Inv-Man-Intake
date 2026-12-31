@@ -69,7 +69,7 @@ def classify_doc_type(
             return library_match
 
     for document_type, keywords in _DOCUMENT_TYPE_KEYWORDS:
-        if any(keyword in text for keyword in keywords):
+        if any(_builtin_keyword_present(text, keyword) for keyword in keywords):
             return document_type
 
     return DocumentType.UNKNOWN
@@ -98,6 +98,22 @@ def _library_doc_type_present(text: str, normalized_doc_type: str) -> bool:
         _strip_stub_prefix(normalized_doc_type).replace("_", "-"),
     }
     return any(variant and _contains_delimited_term(text, variant) for variant in variants)
+
+
+def _builtin_keyword_present(text: str, keyword: str) -> bool:
+    """Match built-in cues on token boundaries without underscore-glued false positives.
+
+    Underscore- and hyphen-separated filename cues are normalized in
+    :func:`_normalize_content` before this runs.
+    """
+
+    if re.search(r"[\s_-]", keyword):
+        parts = [re.escape(part) for part in re.split(r"[\s_-]+", keyword.strip()) if part]
+        if not parts:
+            return False
+        pattern = r"(?<![a-z0-9])" + r"\s+".join(parts) + r"(?![a-z0-9])"
+        return re.search(pattern, text) is not None
+    return _contains_delimited_term(text, keyword)
 
 
 def _contains_delimited_term(text: str, term: str) -> bool:
@@ -147,9 +163,25 @@ def _tokens_contain_alias(tokens: tuple[str, ...], alias_tokens: tuple[str, ...]
     return not any(token in {"no", "non", "not"} for token in tokens[: -len(alias_tokens)])
 
 
+_FILENAME_CUE_SUFFIX = re.compile(
+    r"\.(?:pdf|pptx|docx|xlsx|eml|txt|md)$",
+    re.IGNORECASE,
+)
+
+
+def _normalize_filename_cue(value: str) -> str:
+    return value.replace("_", " ").replace("-", " ")
+
+
 def _normalize_content(content: str | bytes | Iterable[str]) -> str:
     if isinstance(content, bytes):
         return content.decode("utf-8", errors="ignore").casefold()
     if isinstance(content, str):
         return content.casefold()
-    return "\n".join(content).casefold()
+    normalized_parts: list[str] = []
+    for part in content:
+        part_text = part if isinstance(part, str) else str(part)
+        if _FILENAME_CUE_SUFFIX.search(part_text):
+            part_text = _normalize_filename_cue(part_text)
+        normalized_parts.append(part_text)
+    return "\n".join(normalized_parts).casefold()

@@ -11,6 +11,7 @@ import pytest
 from inv_man_intake.extraction.providers.doc_lineage_adapter import (
     DocLineageExtractionProvider,
     IncompleteExtractionError,
+    visible_text_from_pdf,
 )
 
 
@@ -369,6 +370,30 @@ def test_adapter_reports_unreadable_pages_and_cleans_temporary_pdf() -> None:
     assert caught.value.coverage.pages_unreadable == 1
     assert caught.value.partial_result.fields[0].source_page == 1
     assert paths and not paths[0].exists()
+
+
+def test_visible_text_from_pdf_warns_on_extraction_failure() -> None:
+    with pytest.warns(UserWarning, match="classifier_visible_text:pdf:extraction_failed"):
+        assert visible_text_from_pdf(b"not-a-valid-pdf") == ""
+
+
+def test_visible_text_reuses_pdf_loaded_during_extract() -> None:
+    document = _Document(
+        spans=[_Span("Strategy asset class: Equity", 1)],
+        coverage=_Coverage(1, 0, 0),
+    )
+    loads = 0
+
+    def extract(_path: Path, **_kwargs: object) -> _Document:
+        nonlocal loads
+        loads += 1
+        return document
+
+    provider = DocLineageExtractionProvider(extractor=extract, cache_factory=lambda: object())
+    provider.extract("doc-cache", b"%PDF-test")
+    assert loads == 1
+    assert visible_text_from_pdf(b"%PDF-test") == "Strategy asset class: Equity"
+    assert loads == 1
 
 
 def test_adapter_cleans_temporary_pdf_after_upstream_failure() -> None:

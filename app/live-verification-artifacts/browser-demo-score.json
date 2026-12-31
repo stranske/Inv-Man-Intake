@@ -1,13 +1,18 @@
 {
   "status": "pass",
-  "verified_at": "2026-07-25T01:50:06.127477+00:00",
-  "url": "http://127.0.0.1:54866/app/index.html",
-  "expected_score": "0.7809",
+  "verified_at": "2026-12-31T08:08:50.176407+00:00",
+  "url": "http://127.0.0.1:60610/app/index.html",
+  "expected_score": "0.9100",
   "page_title": "Inv-Man-Intake Operator App",
   "screenshot_path": "app/live-verification-artifacts/browser-demo-score.png",
   "log_path": "app/live-verification-artifacts/browser-demo-score.json",
-  "body_excerpt": "Tier A local bundle\n\nOperator intake console\n\nPyodide packet pipeline ready (inv-man-intake.ingest_packet). Deterministic outbound calls: 0\n\nPacket upload\n\nStatic SPA surface backed by the browser-local packet pipeline.\n\nPacket upload \nUploaded file count: 0\nPacket coverage\nDOCUMENT\tTYPE\tCOVERAGE\nupload_1\tunknown\t0/0\nManager profile: Summit Arc Capital\nManager\nSummit Arc Capital\nFinal score\n0.9100\nExplainability\nextraction_confidence\nProvenance\nupload_1:identity.manager:p1:browser-native-text\nGraphics gallery\nGRAPHIC\tSTATUS\tACTION\nupload_1:visual:coverage\tReady\tOpen graphic\nReturn stream\nPERIOD\tRETURN\tSOURCE\nperformance.net_return_1y\tNot supplied\tpacket\nException queue\nSeed deterministic conflict\nITEM\tREASON\tOWNER\noperator-browser-packet:validation:1\toperator_packet_review:coverage_complete\tanalyst\nAssistant panel\n\nApply manually: review packet exceptions before promotion; citations upload_1:identity.manager:p1:browser-native-text.\n\nRefresh recommendation",
-  "console_messages": [],
+  "body_excerpt": "Tier A local bundle\n\nOperator intake console\n\nPyodide packet pipeline ready (inv-man-intake.ingest_packet). Deterministic outbound calls: 0\n\nSave as PDF\n\nInk & Air manager brief\n\nSummit Arc Capital strategy summary\n\nFinal score: 0.9100\n\nIdentity\nManager: Summit Arc Capital\nCoverage\nDocuments: 1\nDocument types: unknown\nStandard elements: 0/0\nExplainability\nExtraction Confidence: 0.9100\nReturn stats\nTop provenance citations\nupload_1:identity.manager:p1:browser-native-text\nExported graphics\nPacket upload\n\nStatic SPA surface backed by the browser-local packet pipeline.\n\nPacket upload \nUploaded file count: 0\nPacket coverage\nDOCUMENT\tTYPE\tCOVERAGE\nupload_1\tunknown\t0/0\nManager profile: Summit Arc Capital\nManager\nSummit Arc Capital\nFinal score\n0.9100\nExplainability\nextraction_confidence\nProvenance\nupload_1:identity.manager:p1:browser-native-text\nGraphics gallery\nGRAPHIC\tSTATUS\tACTION\nupload_1:visual:coverage\tReady\tOpen graphic\nExport panel\n\nSelect artifacts, preview graphics from local bytes, and download individually or as one offline zip.\n\nSelect all artifacts\nClear selection\nExport selected\nDownload zip\nSELECT\tARTIFACT\tTYPE\tACTION\n\treturn-series.xlsx\tspreadsheet\tDownload\n\tone-pager-summ",
+  "console_messages": [
+    {
+      "type": "error",
+      "text": "Failed to load resource: the server responded with a status of 404 (File not found)"
+    }
+  ],
   "failed_requests": [],
   "page_errors": [],
   "external_requests": []

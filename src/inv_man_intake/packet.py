@@ -170,10 +170,27 @@ def _classification_content(
     packet_file: PacketFile,
     extraction: ExtractedDocumentResult,
 ) -> tuple[str, ...]:
-    content = packet_file.content.decode("utf-8", errors="ignore")
     field_values = tuple(str(field.value) for field in extraction.fields)
     filename = (packet_file.filename,) if packet_file.filename else ()
+    visible = _visible_packet_text(packet_file)
+    if visible is not None:
+        # PDF/PPTX: use extractor-visible text only; never raw bytes (hidden metadata).
+        return (visible, *field_values, *filename)
+    content = packet_file.content.decode("utf-8", errors="ignore")
     return (content, *field_values, *filename)
+
+
+def _visible_packet_text(packet_file: PacketFile) -> str | None:
+    filename = (packet_file.filename or "").casefold()
+    if filename.endswith(".pdf"):
+        from inv_man_intake.extraction.service import visible_text_from_pdf
+
+        return visible_text_from_pdf(packet_file.content)
+    if filename.endswith(".pptx"):
+        from inv_man_intake.extraction.service import visible_text_from_pptx
+
+        return visible_text_from_pptx(packet_file.content)
+    return None
 
 
 def _library_doc_type_from_content(
