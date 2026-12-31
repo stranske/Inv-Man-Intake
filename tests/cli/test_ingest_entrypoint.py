@@ -1254,6 +1254,47 @@ def test_headless_pptx_visible_ddq_title_selects_ddq_threshold_profile(
     assert summary["escalation_reason"] == "low_key_field_coverage"
 
 
+def _write_harborline_deck_with_management_fee_line(target: Path, fee_line: str) -> None:
+    source = _FIXTURE_EXTRACTION / "harborline_strategy_review.pptx"
+    with ZipFile(source) as original, ZipFile(target, "w") as updated:
+        for info in original.infolist():
+            data = original.read(info.filename)
+            if info.filename == "ppt/slides/slide1.xml":
+                slide1 = data.decode()
+                slide1 = slide1.replace("Management fee: 1.25%", fee_line)
+                data = slide1.encode()
+            updated.writestr(info, data)
+
+
+def test_headless_harborline_pptx_stepped_management_fee_emits_two_facts(tmp_path: Path) -> None:
+    stepped_fee_line = "Management Fee: 1.75% during the Commitment Period and 1.25% thereafter"
+    deck_name = "harborline_strategy_review.pptx"
+    _write_harborline_deck_with_management_fee_line(tmp_path / deck_name, stepped_fee_line)
+
+    bundle = json.loads(
+        Path("tests/fixtures/intake/pptx_primary_mixed_bundle.json").read_text(encoding="utf-8")
+    )
+    bundle["files"] = [entry for entry in bundle["files"] if entry["file_name"] == deck_name]
+    bundle_path = tmp_path / "bundle.json"
+    bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
+    output_dir = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output_dir)]) == 0
+
+    facts_payload = json.loads((output_dir / "facts.json").read_text(encoding="utf-8"))
+    fee_facts = [
+        fact
+        for fact in facts_payload["facts"]
+        if fact["ontology_key"] == "fees.management_fee_rate"
+    ]
+    assert len(fee_facts) == 2
+    by_step = {int(fact["step"]): fact for fact in fee_facts}
+    assert by_step[0]["value"] == 0.0175
+    assert by_step[1]["value"] == 0.0125
+    assert by_step[0]["variable_id"] != by_step[1]["variable_id"]
+    assert by_step[0]["evidence"]["locator"]["page"] == 0
+    assert by_step[1]["evidence"]["locator"]["page"] == 0
+
+
 def test_production_pdf_routes_to_doc_lineage_not_legacy_fixture(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

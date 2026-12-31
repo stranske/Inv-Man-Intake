@@ -19,12 +19,30 @@ from inv_man_intake.extraction.providers.pptx_primary import (
     PptxPrimaryExtractionProvider,
     visible_text_from_pptx,
 )
+from inv_man_intake.extraction.providers.primary import management_fee_schedule_step
 from inv_man_intake.extraction.service import (
     read_pptx_monthly_return_rows,
     read_pptx_ordered_slides,
 )
 
 _FIXTURE_ROOT = Path("tests/fixtures/extraction")
+_STEPPED_MANAGEMENT_FEE_LINE = (
+    "Management Fee: 1.75% during the Commitment Period and 1.25% thereafter"
+)
+
+
+def _harborline_pptx_with_management_fee_line(fee_line: str) -> bytes:
+    deck = _FIXTURE_ROOT / "harborline_strategy_review.pptx"
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(deck) as original, zipfile.ZipFile(buffer, "w") as updated:
+        for member in original.infolist():
+            data = original.read(member.filename)
+            if member.filename == "ppt/slides/slide1.xml":
+                slide1 = data.decode()
+                slide1 = slide1.replace("Management fee: 1.25%", fee_line)
+                data = slide1.encode()
+            updated.writestr(member, data)
+    return buffer.getvalue()
 
 
 def test_pptx_primary_provider_satisfies_extraction_protocol() -> None:
@@ -63,6 +81,51 @@ def test_pptx_primary_provider_extracts_real_pptx_bytes_with_provenance(net_retu
     assert fields["operations.aum"].value == "$750M"
     assert fields["operations.aum"].source_page == 2
     assert all(field.source_page >= 1 for field in result.fields)
+
+
+def test_pptx_primary_provider_extracts_stepped_management_fee_on_one_slide() -> None:
+    provider = PptxPrimaryExtractionProvider()
+    result = provider.extract(
+        source_doc_id="doc_pptx_stepped_fee",
+        content=_harborline_pptx_with_management_fee_line(_STEPPED_MANAGEMENT_FEE_LINE),
+    )
+
+    fee_fields = [field for field in result.fields if field.key == "terms.management_fee"]
+    assert len(fee_fields) == 2
+    fee_fields.sort(key=lambda field: management_fee_schedule_step(field)[0])
+    assert fee_fields[0].value == "1.75%"
+    assert fee_fields[1].value == "1.25%"
+    assert management_fee_schedule_step(fee_fields[0]) == (0, "during the Commitment Period")
+    assert management_fee_schedule_step(fee_fields[1]) == (1, "thereafter")
+    assert fee_fields[0].snippet == "1.75% during the Commitment Period"
+    assert fee_fields[1].snippet == "1.25% thereafter"
+    assert fee_fields[0].source_page == fee_fields[1].source_page == 1
+
+
+@pytest.mark.parametrize(
+    ("fee_line", "expected_fee_count"),
+    [
+        pytest.param("Management fee: 1.25%", 1, id="flat-fee"),
+        pytest.param(
+            "Management Fee: 1.75% during the Commitment Period and 20% of profits",
+            1,
+            id="unrelated-percentage",
+        ),
+    ],
+)
+def test_pptx_primary_provider_keeps_single_fee_for_flat_and_unrelated_controls(
+    fee_line: str, expected_fee_count: int
+) -> None:
+    provider = PptxPrimaryExtractionProvider()
+    result = provider.extract(
+        source_doc_id="doc_pptx_fee_control",
+        content=_harborline_pptx_with_management_fee_line(fee_line),
+    )
+
+    fee_fields = [field for field in result.fields if field.key == "terms.management_fee"]
+    assert len(fee_fields) == expected_fee_count
+    if expected_fee_count == 1:
+        assert management_fee_schedule_step(fee_fields[0]) is None
 
 
 def test_pptx_primary_provider_rejects_non_pptx_bytes() -> None:

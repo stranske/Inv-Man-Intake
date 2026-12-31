@@ -23,6 +23,11 @@ from inv_man_intake.extraction.providers.base import (
     validate_extracted_document_result,
 )
 from inv_man_intake.extraction.providers.pdf_primary import UnsupportedDocumentFormatError
+from inv_man_intake.extraction.providers.primary import (
+    build_management_fee_schedule_fields,
+    management_fee_dedup_key,
+    parse_management_fee_schedule,
+)
 
 _DRAWINGML_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
 _TEXT_TAG = f"{{{_DRAWINGML_NS}}}t"
@@ -160,33 +165,59 @@ class PptxPrimaryExtractionProvider:
         fields: list[ExtractedField] = []
         seen_keys: set[str] = set()
         for slide in slides:
+            schedule_entries = parse_management_fee_schedule(slide.text)
+            if schedule_entries is not None:
+                location = SourceLocation(
+                    source_doc_id=source_doc_id,
+                    source_page=slide.position,
+                )
+                for schedule_field in build_management_fee_schedule_fields(
+                    schedule_entries,
+                    source_doc_id=source_doc_id,
+                    method=self.name,
+                    pages=tuple(slide.position for _ in schedule_entries),
+                    locations=tuple(location for _ in schedule_entries),
+                ):
+                    dedup_key = management_fee_dedup_key(schedule_field)
+                    if dedup_key in seen_keys:
+                        continue
+                    seen_keys.add(dedup_key)
+                    fields.append(schedule_field)
+
             for key, pattern, confidence in self._PATTERNS:
-                if key in seen_keys:
+                if key == "terms.management_fee" and schedule_entries is not None:
+                    continue
+                if key != "terms.management_fee" and key in seen_keys:
                     continue
                 match = re.search(pattern, slide.text, flags=re.IGNORECASE)
                 if not match:
                     continue
-                seen_keys.add(key)
-                fields.append(
-                    ExtractedField(
-                        key=key,
-                        value=match.group(1).strip().rstrip("."),
-                        confidence=confidence,
+                field = ExtractedField(
+                    key=key,
+                    value=match.group(1).strip().rstrip("."),
+                    confidence=confidence,
+                    source_doc_id=source_doc_id,
+                    source_page=slide.position,
+                    method=self.name,
+                    location=SourceLocation(
                         source_doc_id=source_doc_id,
                         source_page=slide.position,
-                        method=self.name,
-                        location=SourceLocation(
-                            source_doc_id=source_doc_id,
-                            source_page=slide.position,
-                        ),
-                        snippet=match.group(0).strip(),
-                        snippet_metadata=SnippetMetadata(
-                            kind="regex-match",
-                            char_start=match.start(),
-                            char_end=match.end(),
-                        ),
-                    )
+                    ),
+                    snippet=match.group(0).strip(),
+                    snippet_metadata=SnippetMetadata(
+                        kind="regex-match",
+                        char_start=match.start(),
+                        char_end=match.end(),
+                    ),
                 )
+                if key == "terms.management_fee":
+                    dedup_key = management_fee_dedup_key(field)
+                    if dedup_key in seen_keys:
+                        continue
+                    seen_keys.add(dedup_key)
+                else:
+                    seen_keys.add(key)
+                fields.append(field)
 
         result = ExtractedDocumentResult(
             source_doc_id=source_doc_id,
