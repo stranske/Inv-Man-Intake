@@ -20,6 +20,8 @@
     "evidence-e8f695d745a93b476c29f5fe163001a077944db229797eefa0c27af7c64f54e3.json",
     "facts.json",
     "visual-artifacts.json",
+    "identity-map-manager.json",
+    "identity-map-fund.json",
     "source/summit_arc_investment_update.pdf"
   ],
   "confidence_state": {
@@ -33,10 +35,13 @@
         "document_id": "pkg_pdf_mixed_001:doc:0",
         "field_count": 5,
         "file_name": "summit_arc_investment_update.pdf",
+        "pages_unreadable": 0,
+        "pages_with_text": 5,
         "queue_item_id": null,
         "reason": "primary_extracted",
         "role": "primary",
-        "status": "analysed"
+        "status": "analysed",
+        "text_basis": "native"
       },
       "document_id": "pkg_pdf_mixed_001:doc:0",
       "file_name": "summit_arc_investment_update.pdf"
@@ -46,10 +51,13 @@
         "document_id": "pkg_pdf_mixed_001:doc:1",
         "field_count": null,
         "file_name": "summit_arc_track_record.xlsx",
+        "pages_unreadable": null,
+        "pages_with_text": null,
         "queue_item_id": null,
         "reason": "performance_unavailable",
         "role": "performance_workbook",
-        "status": "unavailable"
+        "status": "unavailable",
+        "text_basis": null
       },
       "document_id": "pkg_pdf_mixed_001:doc:1",
       "file_name": "summit_arc_track_record.xlsx"
@@ -238,9 +246,9 @@
     "validated": true
   },
   "latency": {
-    "wall_ms": 0
+    "wall_ms": 4
   },
-  "latency_ms": 0,
+  "latency_ms": 4,
   "manifest": "artifact:manifest.json",
   "outputs": {
     "artifact_ids": [
@@ -259,6 +267,8 @@
       "evidence-e8f695d745a93b476c29f5fe163001a077944db229797eefa0c27af7c64f54e3.json",
       "facts.json",
       "visual-artifacts.json",
+      "identity-map-manager.json",
+      "identity-map-fund.json",
       "source/summit_arc_investment_update.pdf"
     ],
     "manifest_ref": "artifact:manifest.json",
@@ -269,6 +279,7 @@
     }
   },
   "performance": {
+    "annual_return_comparison": null,
     "benchmark_available": false,
     "comparison": {
       "audit": [],
@@ -445,9 +456,9 @@
         "source_page": 3
       }
     },
-    "platform": "Linux-7.0.0-1020-azure-x86_64-with-glibc2.43",
+    "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O",
     "provider": "doc-lineage",
-    "python_version": "3.14.10",
+    "python_version": "3.14.3",
     "tool": "inv-man-ingest",
     "tool_version": "0.1.0"
   },
@@ -466,7 +477,7 @@
   "status": "partial",
   "tool": "inv-man-ingest",
   "trace_refs": [
-    "trace:trace_95ed4f0078fa4b86a084cc53748f513e"
+    "trace:trace_3f3f038a492f43a9b87ac0140ecb6137"
   ],
   "visual_artifacts": {
     "artifacts": [],

@@ -10,7 +10,9 @@ import pytest
 
 from inv_man_intake.extraction.providers.doc_lineage_adapter import (
     DocLineageExtractionProvider,
+    DocumentTextCoverage,
     IncompleteExtractionError,
+    document_text_coverage_from_upstream,
     visible_text_from_pdf,
 )
 
@@ -58,6 +60,105 @@ def _mixed_pdf() -> bytes:
     pdf.showPage()
     pdf.save()
     return stream.getvalue()
+
+
+def test_document_text_coverage_from_upstream_no_readable_pages() -> None:
+    class _UpstreamCoverage:
+        pages_with_text_layer = 0
+        pages_recognized = 0
+        pages_unreadable = 3
+
+    assert document_text_coverage_from_upstream(_UpstreamCoverage()) == DocumentTextCoverage(
+        pages_with_text=0,
+        text_basis=None,
+        pages_with_text_layer=0,
+        pages_recognized=0,
+        pages_unreadable=3,
+    )
+
+
+def test_document_text_coverage_from_upstream_ocr_only() -> None:
+    class _UpstreamCoverage:
+        pages_with_text_layer = 0
+        pages_recognized = 2
+        pages_unreadable = 0
+
+    assert document_text_coverage_from_upstream(_UpstreamCoverage()) == DocumentTextCoverage(
+        pages_with_text=2,
+        text_basis="ocr",
+        pages_with_text_layer=0,
+        pages_recognized=2,
+        pages_unreadable=0,
+    )
+
+
+def test_adapter_reports_native_only_coverage() -> None:
+    document = _Document(
+        spans=[_Span("Strategy asset class: Equity", 1)],
+        coverage=_Coverage(1, 0, 0),
+    )
+    provider = DocLineageExtractionProvider(
+        extractor=lambda *_args, **_kwargs: document,
+        cache_factory=lambda: object(),
+    )
+
+    result = provider.extract("doc-native", b"%PDF-test")
+
+    assert result.coverage == DocumentTextCoverage(
+        pages_with_text=1,
+        text_basis="native",
+        pages_with_text_layer=1,
+        pages_recognized=0,
+        pages_unreadable=0,
+    )
+
+
+def test_adapter_reports_mixed_text_basis_coverage() -> None:
+    document = _Document(
+        spans=[
+            _Span("Strategy asset class: Equity", 1),
+            _Span("Supplementary disclosure only", 2, source="ocr"),
+        ],
+        coverage=_Coverage(1, 1, 0),
+    )
+    provider = DocLineageExtractionProvider(
+        extractor=lambda *_args, **_kwargs: document,
+        cache_factory=lambda: object(),
+    )
+
+    result = provider.extract("doc-mixed", b"%PDF-test")
+
+    assert len(result.fields) == 1
+    assert result.coverage == DocumentTextCoverage(
+        pages_with_text=2,
+        text_basis="mixed",
+        pages_with_text_layer=1,
+        pages_recognized=1,
+        pages_unreadable=0,
+    )
+
+
+def test_adapter_excludes_unreadable_pages_from_measurable_text() -> None:
+    document = _Document(
+        spans=[_Span("AUM: $42M", 1)],
+        coverage=_Coverage(1, 0, 1),
+    )
+    provider = DocLineageExtractionProvider(
+        extractor=lambda *_args, **_kwargs: document,
+        cache_factory=lambda: object(),
+    )
+
+    with pytest.raises(IncompleteExtractionError) as caught:
+        provider.extract("doc-partial", b"%PDF-test")
+
+    partial = caught.value.partial_result
+    assert partial.coverage == DocumentTextCoverage(
+        pages_with_text=1,
+        text_basis="native",
+        pages_with_text_layer=1,
+        pages_recognized=0,
+        pages_unreadable=1,
+    )
 
 
 def test_adapter_emits_page_pointers(monkeypatch: pytest.MonkeyPatch) -> None:

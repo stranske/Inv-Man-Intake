@@ -1376,6 +1376,9 @@ def test_production_incomplete_extraction_routes_to_review(
     assert failure.errors[0].startswith("pyodide-light: Doc-Lineage left unreadable PDF pages")
     assert failure.errors[1].startswith("incomplete-extraction: no production fallback")
     assert "doc-unreadable" in failure.errors[1]
+    assert failure.text_coverage is not None
+    assert failure.text_coverage.pages_with_text == 0
+    assert failure.text_coverage.pages_unreadable == 1
 
 
 @pytest.mark.parametrize(
@@ -3372,6 +3375,9 @@ def test_ingest_retains_artifacts_when_workbook_dates_normalize_to_duplicate_per
         "status": "unavailable",
         "reason": "performance_unavailable",
         "field_count": None,
+        "pages_with_text": None,
+        "text_basis": None,
+        "pages_unreadable": None,
         "queue_item_id": None,
     }
     assert performance["comparison"]["status"] == "unavailable"
@@ -4176,6 +4182,107 @@ def _ids_by_file_name(run: dict) -> dict[str, str]:
     return {row["file_name"]: row["document_id"] for row in run["documents"]}
 
 
+def _mixed_single_tracked_field_pdf_bytes() -> bytes:
+    from io import BytesIO
+
+    from reportlab.pdfgen import canvas
+
+    stream = BytesIO()
+    pdf = canvas.Canvas(stream)
+    pdf.drawString(72, 720, "Strategy asset class: Equity")
+    pdf.showPage()
+    pdf.showPage()
+    pdf.save()
+    return stream.getvalue()
+
+
+def test_ingest_reports_mixed_pdf_text_basis(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1259: mixed native/OCR pages are summarized even with one tracked field."""
+    from inv_man_intake.extraction.providers import doc_lineage_adapter
+
+    upstream = pytest.importorskip("doc_lineage.extract")
+    pytest.importorskip("pypdfium2")
+
+    class Recognizer:
+        def recognize(self, _image: object, *, rotation: int) -> str:
+            assert rotation == 0
+            return "Supplementary disclosure only"
+
+    def extract(path, **kwargs: object) -> object:
+        return upstream.extract(path, ocr_backend=Recognizer(), **kwargs)
+
+    provider_type = doc_lineage_adapter.DocLineageExtractionProvider
+
+    def _mixed_coverage_provider(
+        **kwargs: object,
+    ) -> doc_lineage_adapter.DocLineageExtractionProvider:
+        return provider_type(
+            extractor=extract,
+            cache_factory=upstream.ExtractCache,
+        )
+
+    monkeypatch.setattr(
+        doc_lineage_adapter, "DocLineageExtractionProvider", _mixed_coverage_provider
+    )
+
+    bundle = _write_external_layout_bundle(tmp_path / "bundle")
+    (bundle.parent / "summit_arc_investment_update.pdf").write_bytes(
+        _mixed_single_tracked_field_pdf_bytes()
+    )
+    output = tmp_path / "out"
+    assert main([str(bundle), "--out", str(output)]) == 0
+    run = json.loads((output / "run.json").read_text(encoding="utf-8"))
+    metadata = json.loads((output / "metadata.json").read_text(encoding="utf-8"))
+    disposition = next(
+        row["disposition"]
+        for row in run["documents"]
+        if row["file_name"] == "summit_arc_investment_update.pdf"
+    )
+    assert disposition["text_basis"] == "mixed"
+    assert disposition["pages_with_text"] == 2
+    assert disposition["pages_unreadable"] == 0
+    assert disposition["field_count"] == 1
+    meta_disposition = next(
+        entry["disposition"]
+        for entry in metadata["documents"]
+        if entry["file_name"] == "summit_arc_investment_update.pdf"
+    )
+    assert meta_disposition == disposition
+
+
+def test_ingest_two_pdf_primaries_have_independent_text_coverage(tmp_path: Path) -> None:
+    """#1259: each primary PDF reports its own readable page count and text basis."""
+    bundle_path = _write_two_primary_stepped_fee_pdf_bundle(
+        tmp_path,
+        anchor_fee_line=_MATCHING_FEE_SCHEDULE_LINE,
+        second_fee_line=_MATCHING_FEE_SCHEDULE_LINE,
+    )
+    output = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output)]) == 0
+    run = json.loads((output / "run.json").read_text(encoding="utf-8"))
+    metadata = json.loads((output / "metadata.json").read_text(encoding="utf-8"))
+    by_name = {
+        row["file_name"]: row["disposition"]
+        for row in run["documents"]
+        if row["disposition"]["role"] == "primary" and row["file_name"].endswith(".pdf")
+    }
+    assert len(by_name) == 2
+    for disposition in by_name.values():
+        assert disposition["status"] == "analysed"
+        assert disposition["text_basis"] == "native"
+        assert disposition["pages_with_text"] == 5
+        assert disposition["pages_unreadable"] == 0
+    meta_by_name = {
+        entry["file_name"]: entry["disposition"]
+        for entry in metadata["documents"]
+        if entry.get("disposition", {}).get("role") == "primary"
+        and entry["file_name"].endswith(".pdf")
+    }
+    assert meta_by_name == by_name
+
+
 def test_ingest_multi_primary_pdf_first_conflicting_pptx_reaches_queue(tmp_path: Path) -> None:
     """#1125: the PPTX's >5% MONTHLY_RETURN conflict is queued even though the PDF sorts first."""
     from inv_man_intake.workflow_validation import load_validation_queue
@@ -4588,7 +4695,12 @@ def test_ingest_multi_primary_unreadable_second_primary_disposition(tmp_path: Pa
         "incomplete-extraction",
     )
     assert unreadable["field_count"] is None
+    assert unreadable["pages_with_text"] == 0
+    assert unreadable["text_basis"] is None
+    assert unreadable["pages_unreadable"] == 1
     assert readable["status"] == "analysed"
+    assert readable["pages_with_text"] == 5
+    assert readable["text_basis"] == "native"
     assert {field["source_doc_id"] for field in run["fields"]} == {readable["document_id"]}
     items = [
         item

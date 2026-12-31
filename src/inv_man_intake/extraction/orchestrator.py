@@ -12,6 +12,10 @@ from inv_man_intake.extraction.cross_check import (
     cross_check_extraction_results,
 )
 from inv_man_intake.extraction.providers.base import ExtractedDocumentResult
+from inv_man_intake.extraction.providers.doc_lineage_adapter import (
+    IncompleteExtractionError,
+    document_text_coverage_from_upstream,
+)
 from inv_man_intake.observability import TraceContext, Tracer, new_trace_context
 from inv_man_intake.workflow_validation import ValidationQueueItem
 
@@ -89,6 +93,7 @@ class ExtractionOrchestrator:
         retry_count = 0
         fallback_attempts = 0
         last_error: str | None = None
+        incomplete_extraction: IncompleteExtractionError | None = None
         context = trace_context or new_trace_context(tags={"pipeline_stage": "extract"})
         correlation_id = self._resolve_correlation_id(payload=payload, context=context)
 
@@ -102,7 +107,11 @@ class ExtractionOrchestrator:
                 context=context,
                 metadata={"provider": self._primary.name, "correlation_id": correlation_id},
             ):
-                primary_result, primary_error = self._attempt(self._primary, payload)
+                primary_result, primary_error, primary_incomplete = self._attempt(
+                    self._primary, payload
+                )
+            if primary_incomplete is not None:
+                incomplete_extraction = primary_incomplete
             attempts.append(
                 AttemptRecord(
                     provider=self._primary.name,
@@ -137,6 +146,7 @@ class ExtractionOrchestrator:
                     retry_count=retry_count,
                     reason=last_error,
                     correlation_id=correlation_id,
+                    incomplete_extraction=incomplete_extraction,
                 )
                 self._emit_metrics(result)
                 return result
@@ -149,7 +159,11 @@ class ExtractionOrchestrator:
                     context=context,
                     metadata={"provider": self._fallback.name, "correlation_id": correlation_id},
                 ):
-                    fallback_result, fallback_error = self._attempt(self._fallback, payload)
+                    fallback_result, fallback_error, fallback_incomplete = self._attempt(
+                        self._fallback, payload
+                    )
+                if fallback_incomplete is not None and incomplete_extraction is None:
+                    incomplete_extraction = fallback_incomplete
                 fallback_attempts += 1
                 retry_count += 1
                 attempts.append(
@@ -184,6 +198,7 @@ class ExtractionOrchestrator:
                 retry_count=retry_count,
                 reason=last_error,
                 correlation_id=correlation_id,
+                incomplete_extraction=incomplete_extraction,
             )
             self._emit_metrics(result)
             return result
@@ -201,11 +216,13 @@ class ExtractionOrchestrator:
     @staticmethod
     def _attempt(
         provider: _Provider, payload: dict[str, Any]
-    ) -> tuple[dict[str, Any] | None, str | None]:
+    ) -> tuple[dict[str, Any] | None, str | None, IncompleteExtractionError | None]:
         try:
-            return provider.extractor(payload), None
+            return provider.extractor(payload), None, None
+        except IncompleteExtractionError as exc:
+            return None, f"{provider.name}: {exc}", exc
         except Exception as exc:  # noqa: BLE001
-            return None, f"{provider.name}: {exc}"
+            return None, f"{provider.name}: {exc}", None
 
     @staticmethod
     def _escalate(
@@ -215,6 +232,7 @@ class ExtractionOrchestrator:
         retry_count: int,
         reason: str | None,
         correlation_id: str | None,
+        incomplete_extraction: IncompleteExtractionError | None = None,
     ) -> OrchestrationResult:
         escalation_reason = reason or "extraction-unresolved"
         escalation_route = ExtractionOrchestrator._resolve_escalation_route(attempts=attempts)
@@ -235,6 +253,7 @@ class ExtractionOrchestrator:
                 escalation_route=escalation_route,
                 escalation_reason=escalation_reason,
                 correlation_id=correlation_id,
+                incomplete_extraction=incomplete_extraction,
             ),
         )
 
@@ -247,9 +266,10 @@ class ExtractionOrchestrator:
         escalation_route: str,
         escalation_reason: str,
         correlation_id: str | None,
+        incomplete_extraction: IncompleteExtractionError | None = None,
     ) -> dict[str, Any]:
         failed_attempts = [attempt for attempt in attempts if not attempt.success]
-        return {
+        escalation: dict[str, Any] = {
             "item_id": payload.get("id"),
             "input_payload": dict(payload),
             "escalation_route": escalation_route,
@@ -260,6 +280,16 @@ class ExtractionOrchestrator:
             "failed_providers": [attempt.provider for attempt in failed_attempts],
             "errors": [attempt.error for attempt in failed_attempts if attempt.error],
         }
+        if incomplete_extraction is not None:
+            coverage = document_text_coverage_from_upstream(incomplete_extraction.coverage)
+            escalation["text_coverage"] = {
+                "pages_with_text": coverage.pages_with_text,
+                "text_basis": coverage.text_basis,
+                "pages_with_text_layer": coverage.pages_with_text_layer,
+                "pages_recognized": coverage.pages_recognized,
+                "pages_unreadable": coverage.pages_unreadable,
+            }
+        return escalation
 
     @staticmethod
     def _resolve_correlation_id(*, payload: dict[str, Any], context: TraceContext) -> str | None:

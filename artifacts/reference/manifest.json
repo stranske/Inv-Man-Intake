@@ -81,20 +81,36 @@
       "sha256": "10a893ac037e424b8662d011f9265fb12b1703526aaee9bb75f08057731d73a3"
     },
     {
+      "artifact_id": "identity-map-fund.json",
+      "bytes": 424,
+      "kind": "other",
+      "name": "identity-map-fund.json",
+      "path": "identity-map-fund.json",
+      "sha256": "6479003db8d25fe6f8edc11a39e2a5f9ed10659fb8f8a50b658aabc6151d92a9"
+    },
+    {
+      "artifact_id": "identity-map-manager.json",
+      "bytes": 400,
+      "kind": "other",
+      "name": "identity-map-manager.json",
+      "path": "identity-map-manager.json",
+      "sha256": "da922142b04b4b9a98720e89c068b88d9c99d7e639050ea93b32dcabdf585a32"
+    },
+    {
       "artifact_id": "metadata.json",
-      "bytes": 1577,
+      "bytes": 1841,
       "kind": "data",
       "name": "metadata.json",
       "path": "metadata.json",
-      "sha256": "8ce899d7dd7ec0321cfae0da0d48c33b42c66aa859bf532f41d3c73a9bcdcf00"
+      "sha256": "a19cf00a03bf9d944cdfc8d6eb153604b9b94798cb80eae1686d266ee87391aa"
     },
     {
       "artifact_id": "run.json",
-      "bytes": 14940,
+      "bytes": 15286,
       "kind": "envelope",
       "name": "run.json",
       "path": "run.json",
-      "sha256": "b167d8e5610cc753be208eb574f497d647c44c6532a74c4c6948277e56f7359b"
+      "sha256": "e9b69c727ab2963d3d9a73c1e3862e8eb7079ef6e9591001b8af23f9a5fa992d"
     },
     {
       "artifact_id": "source/summit_arc_investment_update.pdf",
@@ -132,5 +148,5 @@
   "run_id": "run_af8053a8fc4866d9dab2cd32c2ced21b",
   "schema_version": "artifact-manifest/v1",
   "tool": "inv-man-ingest",
-  "trace_id": "trace_95ed4f0078fa4b86a084cc53748f513e"
+  "trace_id": "trace_3f3f038a492f43a9b87ac0140ecb6137"
 }
