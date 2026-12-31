@@ -5041,13 +5041,57 @@ def test_persist_extracted_fields_refreshes_in_memory_registry_and_cleans_duplic
             "doc_pptx:performance.net_return_1y",
             "doc_pptx:operations.administrator",
         }
-        assert by_id["doc_pptx:terms.management_fee"].value == "1.25%"
-        assert by_id["doc_pptx:terms.management_fee"].source_page == 1
-        assert by_id["doc_pptx:terms.management_fee"].source_snippet == "Management fee: 1.25%"
+        fee = by_id["doc_pptx:terms.management_fee"]
+        assert (fee.value, fee.confidence, fee.source_page, fee.source_snippet) == (
+            "1.25%",
+            0.90,
+            1,
+            "Management fee: 1.25%",
+        )
         assert by_id["doc_pptx:performance.net_return_1y"].value == "8.40%"
         assert by_id["doc_pptx:performance.net_return_1y"].source_page == 1
         assert by_id["doc_pptx:operations.administrator"].value == "orphan-admin"
         assert provenance.get_latest_value("doc_pptx:operations.administrator") == "Northern Trust"
+
+        def reingest_fee(*, confidence: float, snippet: str) -> ExtractedFieldRecord:
+            _persist_extracted_fields(
+                field_provenance=provenance,
+                core_repository=core_repo,
+                extraction=ExtractedDocumentResult(
+                    source_doc_id="doc_pptx",
+                    provider_name="pptx-primary",
+                    fields=(
+                        ExtractedField(
+                            key="terms.management_fee",
+                            value="1.25%",
+                            confidence=confidence,
+                            source_doc_id="doc_pptx",
+                            source_page=1,
+                            method="pptx-primary",
+                            snippet=snippet,
+                        ),
+                        v2_extraction.fields[1],
+                    ),
+                ),
+            )
+            (row,) = (
+                row
+                for row in provenance.list_extracted_fields("doc_pptx")
+                if row.field_key == "terms.management_fee"
+            )
+            return row
+
+        # Confidence-only change refreshes the row; an identical repeat is a no-op.
+        refreshed = reingest_fee(confidence=0.95, snippet="Management fee: 1.25%")
+        assert refreshed.confidence == 0.95
+        repeated = reingest_fee(confidence=0.95, snippet="Management fee: 1.25%")
+        assert repeated.extracted_at == refreshed.extracted_at
+
+        # Snippet-only change refreshes the row; an identical repeat is a no-op.
+        refreshed = reingest_fee(confidence=0.95, snippet="Management fee: 1.25% (net)")
+        assert refreshed.source_snippet == "Management fee: 1.25% (net)"
+        repeated = reingest_fee(confidence=0.95, snippet="Management fee: 1.25% (net)")
+        assert repeated.extracted_at == refreshed.extracted_at
     finally:
         connection.close()
 
