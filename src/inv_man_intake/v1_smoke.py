@@ -1407,6 +1407,7 @@ def _primary_reconciliation(
         "fields": [
             {
                 "key": decision.key,
+                "step": decision.step,
                 "escalate": decision.escalate,
                 "reason": decision.reason,
                 "observations": [

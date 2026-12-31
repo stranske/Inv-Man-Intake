@@ -244,9 +244,11 @@ Reconciliation across primaries:
   `document_id`.
 - `run.json` `reconciliation` cross-checks key numeric fields (AUM, management
   fee, 1Y net return) across extracted primaries. Its `status` is
-  `not_applicable` (one primary), `consistent` or `conflict`. A conflict adds a
-  package-scoped `primary_field_conflict` queue item. The anchor's values are
-  still the ones scored; the conflict is for a reviewer, not resolved automatically.
+  `not_applicable` (one primary), `consistent` or `conflict`. Stepped management
+  fees are compared step by step across primaries; a document's own tiers are not
+  treated as a cross-document conflict. A conflict adds a package-scoped
+  `primary_field_conflict` queue item. The anchor's values are still the ones
+  scored; the conflict is for a reviewer, not resolved automatically.
 
 ## Data-zone constraint (privacy / LLM boundary)
 
