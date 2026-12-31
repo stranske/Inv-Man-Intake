@@ -107,7 +107,8 @@ closed until an operator explicitly confirms the series:
 
    - `run.json` records `"final_score": null`,
      `"explainability": {"status": "unavailable", "overall_score": null, "reason": "operator_confirmation_required"}`,
-     and a `scoring:unavailable` warning.
+     and a `scoring:unavailable` warning. Its `run_id` is derived from the
+     bundle and threshold config only (no operator-confirmation bytes yet).
    - `validation-queue.json` contains a `pending_triage` item with
      `escalation_reason: "operator_confirmation_required"` and `details`
      carrying the characterization `tag`, `rationale`, `confidence`, `evidence`,
@@ -154,7 +155,12 @@ closed until an operator explicitly confirms the series:
      `operator_confirmation_required` queue item, and records
      `explainability.operator_confirmation` (`reviewer`, `decided_at`,
      `evidence_hash`, `source_path`, and optional `note`) in both `run.json` and
-     `explainability.json`. Confirmed backfilled series also retain gap metadata:
+     `explainability.json`. The pending and confirmed passes use different
+     `run_id` values: identity hashes bundle inputs, threshold config, and the
+     raw operator-confirmation JSON bytes when supplied (never the confirmation
+     file path). A replay consumer must not treat the pending `run_id` as proof
+     that the confirmed scoring pass already ran.
+     Confirmed backfilled series also retain gap metadata:
      `explainability.confirmed_missing_months` lists the same ISO month-end dates
      from the queue evidence, and `warnings` includes a non-blocking
      `performance:confirmed_missing_months:<comma-separated-dates>` entry so
