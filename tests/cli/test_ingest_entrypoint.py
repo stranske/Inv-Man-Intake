@@ -4344,7 +4344,7 @@ def test_ingest_multi_primary_pdf_first_conflicting_pptx_reaches_queue(tmp_path:
     run = json.loads((output / "run.json").read_text())
     metadata = json.loads((output / "metadata.json").read_text())
     ids = _ids_by_file_name(run)
-    hashes_by_name = {row["file_name"]: row["file_hash"] for row in run["documents"]}
+    hashes_by_name = {row["file_name"]: row["file_hash"] for row in metadata["documents"]}
     pdf_id, deck_id = ids["summit_arc_investment_update.pdf"], ids[_DECK_NAME]
     pdf_hash, deck_hash = (
         hashes_by_name["summit_arc_investment_update.pdf"],
