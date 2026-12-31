@@ -349,17 +349,34 @@ def test_split_fee_schedule_keeps_other_fields_on_both_pages() -> None:
         pytest.param(" and", "", id="after-and"),
     ],
 )
+@pytest.mark.parametrize(
+    "span_sources",
+    [
+        pytest.param(("text_layer", "text_layer"), id="native-native"),
+        pytest.param(("text_layer", "ocr"), id="native-then-ocr"),
+        pytest.param(("ocr", "text_layer"), id="ocr-then-native"),
+    ],
+)
 def test_adapter_split_span_stepped_management_fee_emits_per_span_provenance(
-    first_span_ending: str, second_span_opening: str
+    first_span_ending: str,
+    second_span_opening: str,
+    span_sources: tuple[str, str],
 ) -> None:
+    first_source, second_source = span_sources
     document = _Document(
         spans=[
             _Span(
                 f"Management Fee: 1.75% during the Commitment Period{first_span_ending}",
                 1,
                 (1, 2, 3, 4),
+                source=first_source,
             ),
-            _Span(f"{second_span_opening}1.25% thereafter", 2, (5, 6, 7, 8)),
+            _Span(
+                f"{second_span_opening}1.25% thereafter",
+                2,
+                (5, 6, 7, 8),
+                source=second_source,
+            ),
         ],
         coverage=_Coverage(2, 0, 0),
     )
@@ -373,8 +390,10 @@ def test_adapter_split_span_stepped_management_fee_emits_per_span_provenance(
     by_page = {field.source_page: field for field in fee_fields}
     assert by_page[1].value == "1.75%"
     assert by_page[1].location.bbox == (1, 2, 3, 4)
+    assert by_page[1].method == f"doc-lineage:{first_source}"
     assert by_page[2].value == "1.25%"
     assert by_page[2].location.bbox == (5, 6, 7, 8)
+    assert by_page[2].method == f"doc-lineage:{second_source}"
 
 
 def test_adapter_ignores_unrelated_percentages_near_fee_text() -> None:
