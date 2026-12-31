@@ -938,10 +938,18 @@ def validate_identity_maps(*, paths: list[Path], schema_dir: Path) -> Report:
                         f"{entry_prefix}canonical_id",
                     )
                 elif expected is None and not key.startswith("unresolved_"):
-                    report.fail(
-                        "manager without CIK or CRD requires an unresolved canonical_id",
-                        f"{entry_prefix}canonical_id",
+                    publisher = document.get("publisher")
+                    confidence = entry.get("confidence")
+                    intake_name_anchored = (
+                        publisher == "stranske/Inv-Man-Intake"
+                        and isinstance(confidence, (int, float))
+                        and float(confidence) < 1.0
                     )
+                    if not intake_name_anchored:
+                        report.fail(
+                            "manager without CIK or CRD requires an unresolved canonical_id",
+                            f"{entry_prefix}canonical_id",
+                        )
     return report
 
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 import copy
 import json
 import sqlite3
+import subprocess
+import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -23,7 +25,9 @@ from inv_man_intake.intake.integration import (
     register_intake_bundle,
 )
 from inv_man_intake.intake.service import IngestionService
+from inv_man_intake.run import run_pipeline
 from inv_man_intake.storage.document_store import InMemoryDocumentStore
+from tests.conftest import ensure_extraction_doc_lineage
 
 
 def _registry() -> tuple[CoreRepository, InMemoryDocumentStore]:
@@ -105,7 +109,70 @@ def test_name_variant_reuses_existing_firm_and_records_aliases() -> None:
     } in fund_aliases
 
 
-def test_distinct_names_do_not_share_ascii_collapsed_firm_id() -> None:
+def _fund_entity_refs(facts_payload: dict[str, Any]) -> set[str]:
+    return {
+        str(fact["entity_ref"])
+        for fact in facts_payload.get("facts", [])
+        if isinstance(fact, dict) and fact.get("entity_ref")
+    }
+
+
+def _validate_identity_maps(paths: list[Path]) -> None:
+    args = [
+        sys.executable,
+        "scripts/validate_run_contract.py",
+        "--schema-dir",
+        "docs/contracts/schemas",
+        "--identity-map",
+        *[str(path) for path in paths],
+    ]
+    result = subprocess.run(args, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
+def _export_unicode_partner_runs(
+    tmp_path: Path,
+    *,
+    registration_order: tuple[tuple[str, str, str], tuple[str, str, str]],
+) -> tuple[dict[str, tuple[str, str, dict[str, Any], dict[str, Any]]], Path, Path]:
+    from tests.cli.test_ingest_entrypoint import _write_score_bundle
+
+    ensure_extraction_doc_lineage()
+    registry_db = tmp_path / "registry.sqlite"
+    document_store_root = tmp_path / "document-store"
+    registry_db.parent.mkdir(parents=True, exist_ok=True)
+
+    exports: dict[str, tuple[str, str, dict[str, Any], dict[str, Any]]] = {}
+    for suffix, firm_name, fund_name in registration_order:
+        bundle_parent = tmp_path / f"bundle_{suffix}"
+        bundle_path = _write_score_bundle(
+            bundle_parent,
+            name=suffix,
+            include_return_basis=True,
+            include_currency=True,
+        )
+        payload = json.loads(bundle_path.read_text(encoding="utf-8"))
+        package_id = f"pkg_unicode_{suffix}"
+        payload["package_id"] = package_id
+        payload["metadata"]["firm_name"] = firm_name
+        payload["metadata"]["fund_name"] = fund_name
+        bundle_path.write_text(json.dumps(payload), encoding="utf-8")
+
+        output_dir = tmp_path / f"out_{suffix}"
+        run_pipeline(
+            bundle_path,
+            output_dir=output_dir,
+            registry_db=registry_db,
+            document_store_root=document_store_root,
+        )
+        run = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
+        facts = json.loads((output_dir / "facts.json").read_text(encoding="utf-8"))
+        manager_ref, fund_ref = run["identity_refs"][:2]
+        exports[suffix] = (manager_ref, fund_ref, run, facts)
+    return exports, registry_db, document_store_root
+
+
+def test_distinct_names_do_not_share_ascii_collapsed_firm_id(tmp_path: Path) -> None:
     service = IngestionService()
     repository, store = _registry()
 
@@ -144,6 +211,67 @@ def test_distinct_names_do_not_share_ascii_collapsed_firm_id() -> None:
     assert "__" not in emile_firm_id
     assert "__" not in mile_firm_id
     assert repository.count_core_rows()[0] == 2
+
+    for registration_order in (
+        (
+            ("emile", "Émile Partners", "Émile Opportunities"),
+            ("mile", "Mile Partners", "Mile Opportunities"),
+        ),
+        (
+            ("mile", "Mile Partners", "Mile Opportunities"),
+            ("emile", "Émile Partners", "Émile Opportunities"),
+        ),
+    ):
+        exports, registry_db, document_store_root = _export_unicode_partner_runs(
+            tmp_path / registration_order[0][0],
+            registration_order=registration_order,
+        )
+        emile_manager, emile_fund, emile_run, emile_facts = exports["emile"]
+        mile_manager, mile_fund, mile_run, mile_facts = exports["mile"]
+        refs = {emile_manager, mile_manager, emile_fund, mile_fund}
+        assert len(refs) == 4
+        assert emile_manager != mile_manager
+        assert emile_fund != mile_fund
+        assert ".u_" in emile_manager
+        assert emile_fund.startswith("fund:mile_opportunities")
+        assert mile_fund.startswith("fund:mile_opportunities")
+        assert _fund_entity_refs(emile_facts) == {emile_fund}
+        assert _fund_entity_refs(mile_facts) == {mile_fund}
+        export_root = tmp_path / registration_order[0][0]
+        emile_out = export_root / "out_emile"
+        _validate_identity_maps(
+            [
+                emile_out / "identity-map-manager.json",
+                emile_out / "identity-map-fund.json",
+            ]
+        )
+        replay_emile = export_root / "replay_emile"
+        replay_mile = export_root / "replay_mile"
+        emile_bundle = export_root / "bundle_emile" / "emile" / "external_intake_bundle.json"
+        mile_bundle = export_root / "bundle_mile" / "mile" / "external_intake_bundle.json"
+        run_pipeline(
+            emile_bundle,
+            output_dir=replay_emile,
+            registry_db=registry_db,
+            document_store_root=document_store_root,
+        )
+        run_pipeline(
+            mile_bundle,
+            output_dir=replay_mile,
+            registry_db=registry_db,
+            document_store_root=document_store_root,
+        )
+        replayed_emile = json.loads((replay_emile / "run.json").read_text(encoding="utf-8"))
+        replayed_mile = json.loads((replay_mile / "run.json").read_text(encoding="utf-8"))
+        replayed_refs = {
+            *replayed_emile["identity_refs"][:2],
+            *replayed_mile["identity_refs"][:2],
+        }
+        assert len(replayed_refs) == 4
+        replayed_emile_facts = json.loads((replay_emile / "facts.json").read_text(encoding="utf-8"))
+        replayed_mile_facts = json.loads((replay_mile / "facts.json").read_text(encoding="utf-8"))
+        assert _fund_entity_refs(replayed_emile_facts) == {replayed_emile["identity_refs"][1]}
+        assert _fund_entity_refs(replayed_mile_facts) == {replayed_mile["identity_refs"][1]}
 
     jp_service = IngestionService()
     jp_repository, jp_store = _registry()
