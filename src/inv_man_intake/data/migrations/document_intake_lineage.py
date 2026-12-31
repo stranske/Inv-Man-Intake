@@ -22,6 +22,24 @@ def _document_columns(connection: sqlite3.Connection) -> set[str]:
     return {str(row[1]) for row in connection.execute("PRAGMA table_info(documents)").fetchall()}
 
 
+def _add_documents_column_if_missing(
+    connection: sqlite3.Connection,
+    *,
+    column: str,
+    ddl: str,
+) -> None:
+    if column in _document_columns(connection):
+        return
+    try:
+        connection.execute(ddl)
+    except sqlite3.OperationalError as exc:
+        message = str(exc).lower()
+        if "duplicate column name" not in message:
+            raise
+        if column not in _document_columns(connection):
+            raise
+
+
 def ensure_document_intake_lineage_columns(connection: sqlite3.Connection) -> None:
     """Ensure intake provenance columns exist on ``documents`` (idempotent)."""
     table_exists = connection.execute(
@@ -30,11 +48,16 @@ def ensure_document_intake_lineage_columns(connection: sqlite3.Connection) -> No
     if table_exists is None:
         return
 
-    columns = _document_columns(connection)
-    if "source_ref" not in columns:
-        connection.execute("ALTER TABLE documents ADD COLUMN source_ref TEXT")
-    if "received_page_hint" not in columns:
-        connection.execute("ALTER TABLE documents ADD COLUMN received_page_hint INTEGER")
+    _add_documents_column_if_missing(
+        connection,
+        column="source_ref",
+        ddl="ALTER TABLE documents ADD COLUMN source_ref TEXT",
+    )
+    _add_documents_column_if_missing(
+        connection,
+        column="received_page_hint",
+        ddl="ALTER TABLE documents ADD COLUMN received_page_hint INTEGER",
+    )
 
 
 def apply_document_intake_lineage_schema(connection: sqlite3.Connection) -> None:

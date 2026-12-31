@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 
 from inv_man_intake.data.migrations.core_schema import apply_core_schema
 from inv_man_intake.data.migrations.document_intake_lineage import (
     apply_document_intake_lineage_schema,
+    ensure_document_intake_lineage_columns,
     rollback_document_intake_lineage_schema,
 )
 
@@ -20,6 +22,34 @@ def _connection() -> sqlite3.Connection:
 def _table_columns(connection: sqlite3.Connection, table_name: str) -> dict[str, tuple[str, int]]:
     rows = connection.execute(f"PRAGMA table_info('{table_name}')").fetchall()
     return {row[1]: (row[2], row[3]) for row in rows}
+
+
+def test_concurrent_ensure_document_intake_lineage_columns_is_idempotent() -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.execute("PRAGMA foreign_keys = ON")
+    apply_core_schema(conn)
+    rollback_document_intake_lineage_schema(conn)
+
+    barrier = threading.Barrier(2)
+    errors: list[BaseException] = []
+
+    def _ensure_lineage() -> None:
+        try:
+            barrier.wait(timeout=30.0)
+            ensure_document_intake_lineage_columns(conn)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_ensure_lineage) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30.0)
+
+    assert not errors
+    document_columns = _table_columns(conn, "documents")
+    assert "source_ref" in document_columns
+    assert "received_page_hint" in document_columns
 
 
 def test_rollback_document_intake_lineage_schema_drops_lineage_columns() -> None:
