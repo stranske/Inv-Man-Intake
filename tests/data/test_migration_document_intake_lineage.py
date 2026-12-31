@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
+from pathlib import Path
+from typing import Any
 
 from inv_man_intake.data.migrations.core_schema import apply_core_schema
 from inv_man_intake.data.migrations.document_intake_lineage import (
     apply_document_intake_lineage_schema,
+    ensure_document_intake_lineage_columns,
     rollback_document_intake_lineage_schema,
 )
 
@@ -20,6 +24,59 @@ def _connection() -> sqlite3.Connection:
 def _table_columns(connection: sqlite3.Connection, table_name: str) -> dict[str, tuple[str, int]]:
     rows = connection.execute(f"PRAGMA table_info('{table_name}')").fetchall()
     return {row[1]: (row[2], row[3]) for row in rows}
+
+
+def test_concurrent_ensure_document_intake_lineage_columns_is_idempotent(tmp_path: Path) -> None:
+    db_path = tmp_path / "lineage_race.sqlite"
+    setup = sqlite3.connect(db_path)
+    apply_core_schema(setup)
+    rollback_document_intake_lineage_schema(setup)
+    setup.close()
+
+    # Both workers reach each ALTER only after both have seen the column missing.
+    before_alter = threading.Barrier(2)
+    duplicate_errors: list[str] = []
+    errors: list[BaseException] = []
+
+    class _RacingConnection(sqlite3.Connection):
+        def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
+            if not sql.startswith("ALTER TABLE"):
+                return super().execute(sql, parameters)
+            before_alter.wait(timeout=30.0)
+            try:
+                return super().execute(sql, parameters)
+            except sqlite3.OperationalError as exc:
+                duplicate_errors.append(str(exc))
+                raise
+
+    def _ensure_lineage() -> None:
+        try:
+            connection = sqlite3.connect(db_path, timeout=30.0, factory=_RacingConnection)
+            try:
+                ensure_document_intake_lineage_columns(connection)
+            finally:
+                connection.close()
+        except BaseException as exc:
+            errors.append(exc)
+            before_alter.abort()
+
+    threads = [threading.Thread(target=_ensure_lineage, daemon=True) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60.0)
+
+    assert not any(thread.is_alive() for thread in threads)
+    assert not errors
+    assert sorted(duplicate_errors) == [
+        "duplicate column name: received_page_hint",
+        "duplicate column name: source_ref",
+    ]
+    inspect_connection = sqlite3.connect(db_path)
+    document_columns = _table_columns(inspect_connection, "documents")
+    inspect_connection.close()
+    assert "source_ref" in document_columns
+    assert "received_page_hint" in document_columns
 
 
 def test_rollback_document_intake_lineage_schema_drops_lineage_columns() -> None:
