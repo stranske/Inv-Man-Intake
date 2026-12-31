@@ -146,6 +146,20 @@ def test_negative_provider_page_is_rejected() -> None:
         build_evidence_objects([_paged_field(-1)])
 
 
+def test_distinct_documents_with_identical_content_emit_one_evidence_object() -> None:
+    shared_hash = "ab" * 32
+    document_hashes = {"doc_copy_a": shared_hash, "doc_copy_b": shared_hash}
+    fields = [
+        {**_paged_field(1, key="terms.management_fee"), "source_doc_id": doc_id}
+        for doc_id in ("doc_copy_a", "doc_copy_b")
+    ]
+    evidence_objects = build_evidence_objects(fields, document_hashes=document_hashes)
+    evidence_ids = [item["evidence_id"] for item in evidence_objects]
+    assert len(evidence_ids) == len(set(evidence_ids)) == 1
+    (only,) = evidence_objects
+    assert only["source_id"] == shared_hash
+
+
 def test_pptx_provider_slides_emit_zero_based_locators_deterministically() -> None:
     result = PptxPrimaryExtractionProvider().extract(
         source_doc_id="doc_pptx_1",

@@ -35,7 +35,7 @@ def build_evidence_objects(
     equivalent fields remain deterministic.
     """
 
-    objects: list[dict[str, Any]] = []
+    by_evidence_id: dict[str, dict[str, Any]] = {}
     for field in fields:
         internal_fact_ref = _required_string(field, "key")
         location = field.get("location")
@@ -73,10 +73,10 @@ def build_evidence_objects(
 
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         digest = hashlib.sha256(canonical).hexdigest()
-        evidence = {"evidence_id": f"{_EVIDENCE_ID_PREFIX}{digest}", **payload}
-        objects.append(evidence)
+        evidence_id = f"{_EVIDENCE_ID_PREFIX}{digest}"
+        by_evidence_id.setdefault(evidence_id, {"evidence_id": evidence_id, **payload})
 
-    return sorted(objects, key=lambda item: str(item["evidence_id"]))
+    return sorted(by_evidence_id.values(), key=lambda item: str(item["evidence_id"]))
 
 
 def evidence_object_filename(evidence: Mapping[str, Any]) -> str:
