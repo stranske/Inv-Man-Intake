@@ -2384,7 +2384,10 @@ def _workbook_performance_series(
                 names = [str(cell).strip().lower() if cell is not None else "" for cell in header]
                 if not {"as_of", "value"}.issubset(names):
                     continue
-                if any(names.count(key) > 1 for key in ("as_of", "value", "frequency")):
+                if any(
+                    names.count(key) > 1
+                    for key in ("as_of", "value", "frequency", "currency", "return_basis")
+                ):
                     return None
                 parsed = []
                 monthly_metadata: dict[str, dict[str, Any]] = {}

@@ -18,10 +18,15 @@ from collections.abc import Sequence
 from datetime import UTC, date, datetime
 from itertools import permutations
 from pathlib import Path
+from typing import Literal
 from zipfile import ZipFile
 
 import pytest
 from scripts.validate_run_contract import main as validate_shared_run_contract
+from tests.emit.test_period_return_facts import (
+    _DUPLICATE_METADATA_CASES,
+    _build_duplicate_metadata_workbook,
+)
 
 from inv_man_intake import v1_smoke
 from inv_man_intake.cli.ingest import main
@@ -3281,6 +3286,52 @@ def test_ingest_performance_unavailable_for_unparseable_rows(tmp_path: Path, row
     assert run["performance"]["metrics"] is None
     assert run["final_score"] is None
     assert any(warning["code"] == "performance:unavailable" for warning in run["warnings"])
+
+
+@pytest.mark.parametrize(
+    ("duplicate_field", "column_order", "duplicate_header"),
+    _DUPLICATE_METADATA_CASES,
+)
+def test_ingest_duplicate_metadata_workbook_headers_make_performance_unavailable(
+    tmp_path: Path,
+    duplicate_field: Literal["currency", "return_basis"],
+    column_order: Literal["basis_currency", "currency_basis"],
+    duplicate_header: str,
+) -> None:
+    bundle_path = _write_external_layout_bundle(tmp_path / "bundle-root")
+    workbook_path = bundle_path.parent / "summit_arc_track_record.xlsx"
+    _build_duplicate_metadata_workbook(
+        workbook_path,
+        duplicate_field=duplicate_field,
+        column_order=column_order,
+        duplicate_header=duplicate_header,
+    )
+
+    output_dir = tmp_path / "output"
+    durable_args = _durable_args(tmp_path)
+    assert main([str(bundle_path), "--out", str(output_dir), *durable_args]) == 0
+
+    for name in (*_ARTIFACT_FILES, "facts.json", "manifest.json"):
+        assert (output_dir / name).is_file(), f"missing artifact on disk: {name}"
+
+    run = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
+    facts_payload = json.loads((output_dir / "facts.json").read_text(encoding="utf-8"))
+    manifest = json.loads((output_dir / "manifest.json").read_text(encoding="utf-8"))
+
+    performance = run["performance"]
+    assert performance["status"] == "unavailable"
+    assert performance["monthly"] is None
+    assert performance["metrics"] is None
+    assert run["final_score"] is None
+    assert any(warning["code"] == "performance:unavailable" for warning in run["warnings"])
+    assert not any(fact["ontology_key"] == "perf.period_return" for fact in facts_payload["facts"])
+    assert any(
+        fact["ontology_key"] == "fees.management_fee_rate" for fact in facts_payload["facts"]
+    )
+
+    manifest_paths = {entry["path"] for entry in manifest["artifacts"]}
+    assert {*_ARTIFACT_FILES, "facts.json"} <= manifest_paths
+    assert run["evidence_refs"]
 
 
 @pytest.mark.parametrize(
