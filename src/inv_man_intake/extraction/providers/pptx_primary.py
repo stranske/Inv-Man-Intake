@@ -23,6 +23,14 @@ from inv_man_intake.extraction.providers.base import (
     validate_extracted_document_result,
 )
 from inv_man_intake.extraction.providers.pdf_primary import UnsupportedDocumentFormatError
+from inv_man_intake.extraction.providers.primary import (
+    _MANAGEMENT_FEE_SCHEDULE_CONTINUATION_RE,
+    ManagementFeeScheduleEntry,
+    build_management_fee_schedule_fields,
+    management_fee_dedup_key,
+    management_fee_schedule_is_partial,
+    parse_management_fee_schedule,
+)
 
 _DRAWINGML_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
 _TEXT_TAG = f"{{{_DRAWINGML_NS}}}t"
@@ -54,6 +62,39 @@ def _pptx_content_digest(content: bytes) -> str:
 
 def _classifier_visible_from_slides(slides: Sequence[OrderedPptxSlide]) -> str:
     return "\n".join(line for slide in slides for line in slide.logical_lines if line.strip())
+
+
+def _management_fee_schedule_from_slide(
+    slide: OrderedPptxSlide,
+) -> tuple[ManagementFeeScheduleEntry, ...] | None:
+    """Parse a schedule from paragraph-joined lines, not run-newline ``slide.text``."""
+
+    for line in slide.logical_lines:
+        entries = parse_management_fee_schedule(line)
+        if entries is not None:
+            return entries
+    combined = " ".join(part.strip() for part in slide.logical_lines if part.strip())
+    if combined:
+        return parse_management_fee_schedule(combined)
+    return None
+
+
+def _deck_suppresses_single_management_fee(slides: Sequence[OrderedPptxSlide]) -> bool:
+    """True when any slide carries a complete schedule or a partial line with schedule continuation."""
+
+    for slide in slides:
+        if _management_fee_schedule_from_slide(slide) is not None:
+            return True
+    for slide in slides:
+        lines = slide.logical_lines
+        for index, line in enumerate(lines):
+            if not management_fee_schedule_is_partial(line):
+                continue
+            if index + 1 >= len(lines):
+                continue
+            if _MANAGEMENT_FEE_SCHEDULE_CONTINUATION_RE.match(lines[index + 1].lstrip()):
+                return True
+    return False
 
 
 def remember_classifier_visible_pptx_text(content: bytes, text: str) -> None:
@@ -159,34 +200,61 @@ class PptxPrimaryExtractionProvider:
 
         fields: list[ExtractedField] = []
         seen_keys: set[str] = set()
+        suppress_single_management_fee = _deck_suppresses_single_management_fee(slides)
         for slide in slides:
+            schedule_entries = _management_fee_schedule_from_slide(slide)
+            if schedule_entries is not None:
+                location = SourceLocation(
+                    source_doc_id=source_doc_id,
+                    source_page=slide.position,
+                )
+                for schedule_field in build_management_fee_schedule_fields(
+                    schedule_entries,
+                    source_doc_id=source_doc_id,
+                    method=self.name,
+                    pages=tuple(slide.position for _ in schedule_entries),
+                    locations=tuple(location for _ in schedule_entries),
+                ):
+                    dedup_key = management_fee_dedup_key(schedule_field)
+                    if dedup_key in seen_keys:
+                        continue
+                    seen_keys.add(dedup_key)
+                    fields.append(schedule_field)
+
             for key, pattern, confidence in self._PATTERNS:
-                if key in seen_keys:
+                if key == "terms.management_fee" and suppress_single_management_fee:
+                    continue
+                if key != "terms.management_fee" and key in seen_keys:
                     continue
                 match = re.search(pattern, slide.text, flags=re.IGNORECASE)
                 if not match:
                     continue
-                seen_keys.add(key)
-                fields.append(
-                    ExtractedField(
-                        key=key,
-                        value=match.group(1).strip().rstrip("."),
-                        confidence=confidence,
+                field = ExtractedField(
+                    key=key,
+                    value=match.group(1).strip().rstrip("."),
+                    confidence=confidence,
+                    source_doc_id=source_doc_id,
+                    source_page=slide.position,
+                    method=self.name,
+                    location=SourceLocation(
                         source_doc_id=source_doc_id,
                         source_page=slide.position,
-                        method=self.name,
-                        location=SourceLocation(
-                            source_doc_id=source_doc_id,
-                            source_page=slide.position,
-                        ),
-                        snippet=match.group(0).strip(),
-                        snippet_metadata=SnippetMetadata(
-                            kind="regex-match",
-                            char_start=match.start(),
-                            char_end=match.end(),
-                        ),
-                    )
+                    ),
+                    snippet=match.group(0).strip(),
+                    snippet_metadata=SnippetMetadata(
+                        kind="regex-match",
+                        char_start=match.start(),
+                        char_end=match.end(),
+                    ),
                 )
+                if key == "terms.management_fee":
+                    dedup_key = management_fee_dedup_key(field)
+                    if dedup_key in seen_keys:
+                        continue
+                    seen_keys.add(dedup_key)
+                else:
+                    seen_keys.add(key)
+                fields.append(field)
 
         result = ExtractedDocumentResult(
             source_doc_id=source_doc_id,
