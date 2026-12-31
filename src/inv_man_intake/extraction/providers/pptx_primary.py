@@ -24,8 +24,10 @@ from inv_man_intake.extraction.providers.base import (
 )
 from inv_man_intake.extraction.providers.pdf_primary import UnsupportedDocumentFormatError
 from inv_man_intake.extraction.providers.primary import (
+    ManagementFeeScheduleEntry,
     build_management_fee_schedule_fields,
     management_fee_dedup_key,
+    management_fee_schedule_is_partial,
     parse_management_fee_schedule,
 )
 
@@ -59,6 +61,34 @@ def _pptx_content_digest(content: bytes) -> str:
 
 def _classifier_visible_from_slides(slides: Sequence[OrderedPptxSlide]) -> str:
     return "\n".join(line for slide in slides for line in slide.logical_lines if line.strip())
+
+
+def _management_fee_schedule_from_slide(
+    slide: OrderedPptxSlide,
+) -> tuple[ManagementFeeScheduleEntry, ...] | None:
+    """Parse a schedule from paragraph-joined lines, not run-newline ``slide.text``."""
+
+    for line in slide.logical_lines:
+        entries = parse_management_fee_schedule(line)
+        if entries is not None:
+            return entries
+    combined = " ".join(part.strip() for part in slide.logical_lines if part.strip())
+    if combined:
+        return parse_management_fee_schedule(combined)
+    return None
+
+
+def _deck_suppresses_single_management_fee(slides: Sequence[OrderedPptxSlide]) -> bool:
+    """True when any slide carries a complete or partial two-tier schedule."""
+
+    for slide in slides:
+        if _management_fee_schedule_from_slide(slide) is not None:
+            return True
+    for slide in slides:
+        for line in slide.logical_lines:
+            if management_fee_schedule_is_partial(line):
+                return True
+    return False
 
 
 def remember_classifier_visible_pptx_text(content: bytes, text: str) -> None:
@@ -164,8 +194,9 @@ class PptxPrimaryExtractionProvider:
 
         fields: list[ExtractedField] = []
         seen_keys: set[str] = set()
+        suppress_single_management_fee = _deck_suppresses_single_management_fee(slides)
         for slide in slides:
-            schedule_entries = parse_management_fee_schedule(slide.text)
+            schedule_entries = _management_fee_schedule_from_slide(slide)
             if schedule_entries is not None:
                 location = SourceLocation(
                     source_doc_id=source_doc_id,
@@ -185,7 +216,7 @@ class PptxPrimaryExtractionProvider:
                     fields.append(schedule_field)
 
             for key, pattern, confidence in self._PATTERNS:
-                if key == "terms.management_fee" and schedule_entries is not None:
+                if key == "terms.management_fee" and suppress_single_management_fee:
                     continue
                 if key != "terms.management_fee" and key in seen_keys:
                     continue
