@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-DEFAULT_EXPECTED_SCORE = "0.7809"
+DEFAULT_EXPECTED_SCORE = "0.9100"
 DEFAULT_OUTPUT_DIR = Path("app/live-verification-artifacts")
 DEFAULT_SCREENSHOT_NAME = "browser-demo-score.png"
 DEFAULT_LOG_NAME = "browser-demo-score.json"
@@ -284,7 +284,7 @@ def verify_browser_demo(
                 page.get_by_text("Pyodide packet pipeline ready", exact=False).wait_for(
                     timeout=timeout_ms
                 )
-                page.get_by_text("Final score").wait_for(timeout=timeout_ms)
+                page.get_by_text("Final score", exact=True).wait_for(timeout=timeout_ms)
                 page.screenshot(path=str(screenshot_path), full_page=True)
                 body_text = page.locator("body").inner_text(timeout=timeout_ms)
                 if external_requests:

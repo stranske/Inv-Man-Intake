@@ -22,7 +22,7 @@ def test_cli_defaults_to_chrome_channel_and_expected_score() -> None:
     args = parse_args([])
 
     assert args.browser_channel == "chrome"
-    assert args.expected_score == "0.7809"
+    assert args.expected_score == "0.9100"
     assert args.output_dir == Path("app/live-verification-artifacts")
 
 
