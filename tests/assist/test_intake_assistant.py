@@ -363,6 +363,7 @@ def _manager_profile() -> ManagerProfile:
             fields=(
                 FieldCrossCheck(
                     key="operations.aum",
+                    step=None,
                     observations=(),
                     accepted_value="$100M",
                     accepted_source="stub:text:ppm-1:p3",

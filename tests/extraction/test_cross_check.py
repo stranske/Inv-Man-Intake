@@ -11,6 +11,150 @@ from inv_man_intake.extraction.cross_check import (
     cross_check_observations,
 )
 from inv_man_intake.extraction.providers.base import ExtractedDocumentResult, ExtractedField
+from inv_man_intake.extraction.providers.primary import (
+    ManagementFeeScheduleEntry,
+    build_management_fee_schedule_fields,
+)
+
+
+def test_matching_stepped_management_fee_schedules_across_documents_do_not_escalate() -> None:
+    schedule = (
+        ManagementFeeScheduleEntry(
+            step_index=0,
+            step_label="during the Commitment Period",
+            rate="1.75%",
+            snippet="1.75% during the Commitment Period",
+            char_start=0,
+            char_end=4,
+        ),
+        ManagementFeeScheduleEntry(
+            step_index=1,
+            step_label="thereafter",
+            rate="1.25%",
+            snippet="1.25% thereafter",
+            char_start=0,
+            char_end=4,
+        ),
+    )
+    pdf = ExtractedDocumentResult(
+        source_doc_id="deck-a",
+        provider_name="primary",
+        fields=tuple(
+            build_management_fee_schedule_fields(
+                schedule, source_doc_id="deck-a", method="doc-lineage"
+            )
+        ),
+    )
+    deck = ExtractedDocumentResult(
+        source_doc_id="deck-b",
+        provider_name="primary",
+        fields=tuple(
+            build_management_fee_schedule_fields(
+                schedule, source_doc_id="deck-b", method="pptx-primary"
+            )
+        ),
+    )
+
+    report = cross_check_extraction_results((pdf, deck))
+
+    assert report.escalate is False
+    assert len(report.fields) == 2
+    assert all(not field.escalate for field in report.fields)
+
+
+def test_conflicting_stepped_management_fee_step_escalates_once() -> None:
+    base = (
+        ManagementFeeScheduleEntry(
+            step_index=0,
+            step_label="during the Commitment Period",
+            rate="1.75%",
+            snippet="1.75% during the Commitment Period",
+            char_start=0,
+            char_end=4,
+        ),
+        ManagementFeeScheduleEntry(
+            step_index=1,
+            step_label="thereafter",
+            rate="1.25%",
+            snippet="1.25% thereafter",
+            char_start=0,
+            char_end=4,
+        ),
+    )
+    conflict = (
+        base[0],
+        ManagementFeeScheduleEntry(
+            step_index=1,
+            step_label="thereafter",
+            rate="2.00%",
+            snippet="2.00% thereafter",
+            char_start=0,
+            char_end=4,
+        ),
+    )
+    pdf = ExtractedDocumentResult(
+        source_doc_id="deck-a",
+        provider_name="primary",
+        fields=tuple(
+            build_management_fee_schedule_fields(base, source_doc_id="deck-a", method="doc-lineage")
+        ),
+    )
+    deck = ExtractedDocumentResult(
+        source_doc_id="deck-b",
+        provider_name="primary",
+        fields=tuple(
+            build_management_fee_schedule_fields(
+                conflict, source_doc_id="deck-b", method="pptx-primary"
+            )
+        ),
+    )
+
+    report = cross_check_extraction_results((pdf, deck))
+
+    assert report.escalate is True
+    escalated = [field for field in report.fields if field.escalate]
+    assert len(escalated) == 1
+    decision = escalated[0]
+    assert decision.key == "terms.management_fee"
+    assert decision.step == 1
+    assert decision.reason is not None
+    assert "deck-a" in decision.reason and "deck-b" in decision.reason
+    assert decision.reason.startswith("cross_check_disagreement:terms.management_fee")
+
+
+def test_single_document_stepped_schedule_does_not_self_conflict() -> None:
+    schedule = (
+        ManagementFeeScheduleEntry(
+            step_index=0,
+            step_label="during the Commitment Period",
+            rate="1.75%",
+            snippet="1.75% during the Commitment Period",
+            char_start=0,
+            char_end=4,
+        ),
+        ManagementFeeScheduleEntry(
+            step_index=1,
+            step_label="thereafter",
+            rate="1.25%",
+            snippet="1.25% thereafter",
+            char_start=0,
+            char_end=4,
+        ),
+    )
+    deck = ExtractedDocumentResult(
+        source_doc_id="deck-a",
+        provider_name="primary",
+        fields=tuple(
+            build_management_fee_schedule_fields(
+                schedule, source_doc_id="deck-a", method="doc-lineage"
+            )
+        ),
+    )
+
+    report = cross_check_extraction_results((deck,))
+
+    assert report.escalate is False
+    assert report.fields == ()
 
 
 def test_disagreeing_sources_escalate() -> None:
@@ -69,16 +213,42 @@ def test_disagreeing_sources_escalate() -> None:
 def test_cross_check_accepts_within_tolerance_and_supports_provider_results() -> None:
     primary = _result(
         provider_name="primary",
+        source_doc_id="primary-doc",
         fields=(
-            _field("operations.aum", "$100,000,000", "primary-regex", confidence=0.87),
-            _field("terms.management_fee", "1.25%", "primary-regex", confidence=0.92),
+            _field(
+                "operations.aum",
+                "$100,000,000",
+                "primary-regex",
+                confidence=0.87,
+                source_doc_id="primary-doc",
+            ),
+            _field(
+                "terms.management_fee",
+                "1.25%",
+                "primary-regex",
+                confidence=0.92,
+                source_doc_id="primary-doc",
+            ),
         ),
     )
     secondary = _result(
         provider_name="docling",
+        source_doc_id="secondary-doc",
         fields=(
-            _field("operations.aum", "$101.0M", "docling", confidence=0.82),
-            _field("terms.management_fee", "1.24%", "docling", confidence=0.81),
+            _field(
+                "operations.aum",
+                "$101.0M",
+                "docling",
+                confidence=0.82,
+                source_doc_id="secondary-doc",
+            ),
+            _field(
+                "terms.management_fee",
+                "1.24%",
+                "docling",
+                confidence=0.81,
+                source_doc_id="secondary-doc",
+            ),
         ),
     )
 
@@ -164,9 +334,10 @@ def _result(
     *,
     provider_name: str,
     fields: tuple[ExtractedField, ...],
+    source_doc_id: str = "manager-doc",
 ) -> ExtractedDocumentResult:
     return ExtractedDocumentResult(
-        source_doc_id="manager-doc",
+        source_doc_id=source_doc_id,
         provider_name=provider_name,
         fields=fields,
     )
@@ -178,12 +349,13 @@ def _field(
     method: str,
     *,
     confidence: float,
+    source_doc_id: str = "manager-doc",
 ) -> ExtractedField:
     return ExtractedField(
         key=key,
         value=value,
         confidence=confidence,
-        source_doc_id="manager-doc",
+        source_doc_id=source_doc_id,
         source_page=1,
         method=method,
     )

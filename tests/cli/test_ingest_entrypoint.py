@@ -3793,6 +3793,125 @@ def test_production_bad_crc_presentation_part_leaves_comparison_unavailable(
 # --- #1125: every supported primary is processed; every document gets a disposition ---
 
 _DECK_NAME = "summit_arc_strategy_deck.pptx"  # sorts after summit_arc_investment_update.pdf
+_SECOND_PRIMARY_PDF = "zz_summit_arc_supplement.pdf"
+_MATCHING_FEE_SCHEDULE_LINE = (
+    "Management Fee: 1.75% during the Commitment Period and 1.25% thereafter"
+)
+
+
+def _conforming_pdf_bytes_with_management_fee_line(management_fee_line: str) -> bytes:
+    source = (_FIXTURE_EXTRACTION / "summit_arc_investment_update_conforming.pdf").read_bytes()
+    return source.replace(b"Management Fee: 1.25%", management_fee_line.encode("ascii"))
+
+
+def _write_reconciled_primary_deck(
+    target: Path,
+    *,
+    fee_line: str | None,
+    monthly_conflicts: int,
+) -> None:
+    import zipfile
+    from xml.sax.saxutils import escape
+
+    def _paragraph_xml(line: str) -> str:
+        return f"<a:p><a:r><a:t>{escape(line)}</a:t></a:r></a:p>"
+
+    paragraphs = "".join(_paragraph_xml(line) for line in _monthly_return_lines(monthly_conflicts))
+    slide3 = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+        "<p:cSld><p:spTree><p:sp><p:txBody><a:bodyPr/>"
+        f"{paragraphs}</p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+    )
+    source = _FIXTURE_EXTRACTION / "harborline_strategy_review.pptx"
+    with zipfile.ZipFile(source) as original, zipfile.ZipFile(target, "w") as updated:
+        for info in original.infolist():
+            data = original.read(info.filename)
+            if info.filename == "ppt/slides/slide1.xml":
+                slide1 = data.decode()
+                if fee_line is None:
+                    slide1 = slide1.replace(
+                        "Management fee: 1.25%",
+                        "Strategy focus: credit opportunities",
+                    )
+                else:
+                    slide1 = slide1.replace("Management fee: 1.25%", fee_line)
+                slide1 = slide1.replace("Net return 1y: 8.40%", "Net return 1y: 8.4%")
+                data = slide1.encode()
+            elif info.filename == "ppt/slides/slide2.xml":
+                data = data.decode().replace("AUM: $750M", "AUM: $1.2bn").encode()
+            elif info.filename == "ppt/presentation.xml":
+                data = data.replace(
+                    b"</p:sldIdLst>", b'<p:sldId id="258" r:id="rId3"/></p:sldIdLst>'
+                )
+            elif info.filename == "ppt/_rels/presentation.xml.rels":
+                data = data.replace(
+                    b"</Relationships>",
+                    b'<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/'
+                    b'officeDocument/2006/relationships/slide" Target="slides/slide3.xml"/>'
+                    b"</Relationships>",
+                )
+            updated.writestr(info, data)
+        updated.writestr("ppt/slides/slide3.xml", slide3)
+
+
+def _write_multi_primary_stepped_fee_bundle(
+    tmp_path: Path,
+    *,
+    pdf_fee_line: str = _MATCHING_FEE_SCHEDULE_LINE,
+    deck_fee_line: str | None = _MATCHING_FEE_SCHEDULE_LINE,
+    extra_files: dict[str, bytes] | None = None,
+) -> Path:
+    bundle_path = _write_external_layout_bundle(tmp_path / "bundle")
+    (bundle_path.parent / "summit_arc_investment_update.pdf").write_bytes(
+        _conforming_pdf_bytes_with_management_fee_line(pdf_fee_line)
+    )
+    _write_reconciled_primary_deck(
+        bundle_path.parent / _DECK_NAME,
+        fee_line=deck_fee_line,
+        monthly_conflicts=2,
+    )
+    _write_performance_workbook(
+        bundle_path.parent / "summit_arc_track_record.xlsx",
+        list(zip(_CONFLICT_WORKBOOK_DATES, _CONFLICT_WORKBOOK_VALUES, strict=True)),
+    )
+    payload = json.loads(bundle_path.read_text())
+    payload["files"].append(
+        {"file_name": _DECK_NAME, "role": "investment_deck", "source_ref": "email:deck"}
+    )
+    for name, content in (extra_files or {}).items():
+        (bundle_path.parent / name).write_bytes(content)
+        payload["files"].append(
+            {"file_name": name, "role": "supporting_material", "source_ref": "email:extra"}
+        )
+    bundle_path.write_text(json.dumps(payload))
+    return bundle_path
+
+
+def _write_two_primary_stepped_fee_pdf_bundle(
+    tmp_path: Path,
+    *,
+    anchor_fee_line: str,
+    second_fee_line: str,
+) -> Path:
+    bundle_path = _write_external_layout_bundle(tmp_path / "bundle")
+    (bundle_path.parent / "summit_arc_investment_update.pdf").write_bytes(
+        _conforming_pdf_bytes_with_management_fee_line(anchor_fee_line)
+    )
+    (bundle_path.parent / _SECOND_PRIMARY_PDF).write_bytes(
+        _conforming_pdf_bytes_with_management_fee_line(second_fee_line)
+    )
+    payload = json.loads(bundle_path.read_text())
+    payload["files"].append(
+        {
+            "file_name": _SECOND_PRIMARY_PDF,
+            "role": "investment_deck",
+            "source_ref": "email:supplement",
+        }
+    )
+    bundle_path.write_text(json.dumps(payload))
+    return bundle_path
 
 
 def _write_multi_primary_bundle(
@@ -3873,6 +3992,70 @@ def test_ingest_multi_primary_pdf_first_conflicting_pptx_reaches_queue(tmp_path:
     assert conflicts[0].document_id == deck_id
     assert conflicts[0].details == comparisons[deck_id]
     assert dispositions[deck_id]["queue_item_id"] == conflicts[0].item_id
+
+
+def test_ingest_multi_primary_matching_fee_schedules_reconcile_consistent(tmp_path: Path) -> None:
+    """#1246: matching stepped schedules across primaries are not primary_field_conflicts."""
+    from inv_man_intake.workflow_validation import load_validation_queue
+
+    bundle_path = _write_multi_primary_stepped_fee_bundle(tmp_path)
+    output = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output)]) == 0
+    run = json.loads((output / "run.json").read_text())
+    queue = load_validation_queue(output / "validation-queue.json")
+
+    assert run["reconciliation"]["status"] == "consistent"
+    assert run["reconciliation"]["escalate"] is False
+    assert "primary_field_conflict" not in {item.escalation_reason for item in queue}
+
+
+def test_ingest_multi_primary_stepped_fee_without_second_primary_fee(tmp_path: Path) -> None:
+    """#1246: a schedule on one primary alone does not cross-check its own tiers."""
+    from inv_man_intake.workflow_validation import load_validation_queue
+
+    bundle_path = _write_multi_primary_stepped_fee_bundle(tmp_path, deck_fee_line=None)
+    output = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output)]) == 0
+    run = json.loads((output / "run.json").read_text())
+    queue = load_validation_queue(output / "validation-queue.json")
+
+    assert run["reconciliation"]["status"] == "consistent"
+    assert "primary_field_conflict" not in {item.escalation_reason for item in queue}
+
+
+@pytest.mark.parametrize("conflict_on_anchor_pdf", (False, True))
+def test_ingest_multi_primary_conflicting_management_fee_step_queues_primary_field_conflict(
+    tmp_path: Path, conflict_on_anchor_pdf: bool
+) -> None:
+    """#1246: one disputed schedule step queues a single package-scoped reconciliation item."""
+    from inv_man_intake.workflow_validation import load_validation_queue
+
+    conflicting_step1 = "Management Fee: 1.75% during the Commitment Period and 2.00% thereafter"
+    bundle_path = _write_two_primary_stepped_fee_pdf_bundle(
+        tmp_path,
+        anchor_fee_line=(
+            conflicting_step1 if conflict_on_anchor_pdf else _MATCHING_FEE_SCHEDULE_LINE
+        ),
+        second_fee_line=(
+            _MATCHING_FEE_SCHEDULE_LINE if conflict_on_anchor_pdf else conflicting_step1
+        ),
+    )
+    output = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output)]) == 0
+    run = json.loads((output / "run.json").read_text())
+    queue = load_validation_queue(output / "validation-queue.json")
+
+    assert run["reconciliation"]["status"] == "conflict"
+    field_conflicts = [item for item in queue if item.escalation_reason == "primary_field_conflict"]
+    assert len(field_conflicts) == 1
+    reconciliation = field_conflicts[0].details
+    assert reconciliation is not None
+    disputed = [field for field in reconciliation["fields"] if field["escalate"]]
+    assert len(disputed) == 1
+    assert disputed[0]["key"] == "terms.management_fee"
+    assert disputed[0]["step"] == 1
+    assert len(disputed[0]["observations"]) == 2
+    assert all(":step1" in observation["source"] for observation in disputed[0]["observations"])
 
 
 def test_ingest_mixed_pptx_xlsx_docx_disposition(tmp_path: Path) -> None:

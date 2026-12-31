@@ -36,6 +36,8 @@ class FieldObservation:
     value: str
     source: str
     confidence: float = 0.0
+    step: int | None = None
+    source_doc_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -43,6 +45,7 @@ class FieldCrossCheck:
     """Field-level cross-check decision and escalation reason."""
 
     key: str
+    step: int | None
     observations: tuple[FieldObservation, ...]
     accepted_value: str | None
     accepted_source: str | None
@@ -123,46 +126,82 @@ def cross_check_observations(
     )
     validate_percentage_threshold(resolved_tolerance_percent, name="tolerance_percent")
 
-    fields_by_key: dict[str, list[FieldObservation]] = {key: [] for key in key_fields}
+    keyed_fields = frozenset(key_fields)
+    fields_by_key_step: dict[tuple[str, int | None], list[FieldObservation]] = {}
     for observation in observations:
-        if observation.key in fields_by_key:
-            fields_by_key[observation.key].append(observation)
+        if observation.key not in keyed_fields:
+            continue
+        bucket_key = (observation.key, observation.step)
+        fields_by_key_step.setdefault(bucket_key, []).append(observation)
 
-    decisions = tuple(
-        _cross_check_field(
-            key=key,
-            observations=tuple(field_observations),
-            tolerance_percent=resolved_tolerance_percent,
-            disable_discrepancy_check=disable_discrepancy_check,
+    decisions: list[FieldCrossCheck] = []
+    for (key, step), field_observations in fields_by_key_step.items():
+        if len(field_observations) < 2:
+            continue
+        document_ids = {
+            _observation_source_doc_id(observation) for observation in field_observations
+        }
+        if len(document_ids) < 2:
+            continue
+        decisions.append(
+            _cross_check_field(
+                key=key,
+                step=step,
+                observations=tuple(field_observations),
+                tolerance_percent=resolved_tolerance_percent,
+                disable_discrepancy_check=disable_discrepancy_check,
+            )
         )
-        for key, field_observations in fields_by_key.items()
-        if len(field_observations) > 1
-    )
-    return CrossCheckReport(fields=decisions)
+    return CrossCheckReport(fields=tuple(decisions))
 
 
 def _observations_from_result(result: ExtractedDocumentResult) -> list[FieldObservation]:
+    from inv_man_intake.extraction.providers.primary import management_fee_schedule_step
+
     observations: list[FieldObservation] = []
     for field in result.fields:
+        schedule_step = management_fee_schedule_step(field)
         observations.append(
             FieldObservation(
                 key=field.key,
                 value=field.value,
-                source=_field_source(result=result, field=field),
+                source=_field_source(result=result, field=field, step=schedule_step),
                 confidence=field.confidence,
+                step=schedule_step[0] if schedule_step is not None else None,
+                source_doc_id=field.source_doc_id,
             )
         )
     return observations
 
 
-def _field_source(*, result: ExtractedDocumentResult, field: ExtractedField) -> str:
+def _field_source(
+    *,
+    result: ExtractedDocumentResult,
+    field: ExtractedField,
+    step: tuple[int, str] | None,
+) -> str:
     method = field.method.strip() or result.provider_name
-    return f"{result.provider_name}:{method}:{field.source_doc_id}:p{field.source_page}"
+    base = f"{result.provider_name}:{method}:{field.source_doc_id}:p{field.source_page}"
+    if step is not None:
+        return f"{base}:step{step[0]}"
+    return base
+
+
+def _observation_source_doc_id(observation: FieldObservation) -> str:
+    if observation.source_doc_id:
+        return observation.source_doc_id
+    source = observation.source
+    page_marker = source.rfind(":p")
+    if page_marker <= 0:
+        return source
+    prefix = source[:page_marker]
+    return prefix.rsplit(":", 1)[-1]
 
 
 def _cross_check_field(
     *,
     key: str,
+    step: int | None,
     observations: tuple[FieldObservation, ...],
     tolerance_percent: float,
     disable_discrepancy_check: bool,
@@ -181,6 +220,7 @@ def _cross_check_field(
         accepted = _select_accepted_observation(tuple(observation for observation, _ in parsed))
         return FieldCrossCheck(
             key=key,
+            step=step,
             observations=observations,
             accepted_value=accepted.value if accepted is not None else None,
             accepted_source=accepted.source if accepted is not None else None,
@@ -192,6 +232,7 @@ def _cross_check_field(
     if disable_discrepancy_check:
         return FieldCrossCheck(
             key=key,
+            step=step,
             observations=observations,
             accepted_value=accepted.value,
             accepted_source=accepted.source,
@@ -203,6 +244,7 @@ def _cross_check_field(
     if disagreement is None:
         return FieldCrossCheck(
             key=key,
+            step=step,
             observations=observations,
             accepted_value=accepted.value,
             accepted_source=accepted.source,
@@ -213,6 +255,7 @@ def _cross_check_field(
     left, right, percent_difference = disagreement
     return FieldCrossCheck(
         key=key,
+        step=step,
         observations=observations,
         accepted_value=accepted.value,
         accepted_source=accepted.source,
@@ -243,6 +286,10 @@ def _first_disagreement(
 ) -> tuple[FieldObservation, FieldObservation, float] | None:
     for left_index, (left_observation, left_value) in enumerate(parsed):
         for right_observation, right_value in parsed[left_index + 1 :]:
+            if _observation_source_doc_id(left_observation) == _observation_source_doc_id(
+                right_observation
+            ):
+                continue
             exceeds_tolerance, percent_difference = _values_exceed_tolerance(
                 left_value,
                 right_value,
