@@ -41,6 +41,39 @@ of `--registry-db` / `--document-store` is given, `1` if the bundle is
 structurally invalid, registration is rejected, or a supplied
 `--operator-confirmation` file path cannot be read.
 
+## Validation-queue review copy (`inv-man-queue`)
+
+After a run emits `validation-queue.json`, analysts triage with the separate
+`inv-man-queue` command. It never overwrites the run's queue file or manifest;
+claim and transition actions are written to an explicit review path you choose.
+
+```bash
+QUEUE="./.run-out/validation-queue.json"
+REVIEW="./.run-out/review-validation-queue.json"
+
+# Filter/paginate rows (reads the run queue until a review copy exists)
+inv-man-queue list --queue "$QUEUE" --package-id pkg_pdf_mixed_001 --state pending_triage
+
+# Claim one item into the review copy (first claim copies all items from the run queue)
+inv-man-queue claim --queue "$QUEUE" --review "$REVIEW" \
+  --item-id validation:… --analyst-id analyst-42 --note "Review started"
+
+# Complete from the review copy (later invocations reload --review only)
+inv-man-queue transition --review "$REVIEW" --item-id validation:… \
+  --analyst-id analyst-42 --to-state completed --note "Evidence verified"
+```
+
+- `list` accepts the same filters as `ValidationQueueQuery` (`--state`, `--package-id`,
+  `--limit`, `--offset`, and related flags) and prints a JSON page to stdout.
+- `claim` requires distinct `--queue` and `--review` paths; a review path that resolves
+  to the source queue exits nonzero without writing either file.
+- `transition` reloads the review copy, appends workflow events, and writes the full
+  queue back to `--review`.
+- Invalid transitions or a second claim on an owned item exit nonzero and leave both
+  the run queue and manifest byte-identical.
+
+Equivalent module form: `python -m inv_man_intake.cli.queue …`
+
 ## Durable runs
 
 By default every run uses a throwaway in-memory registry and document store, so
