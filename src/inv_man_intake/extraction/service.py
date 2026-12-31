@@ -248,7 +248,7 @@ def visible_text_from_pdf(content: bytes) -> str:
         return _pdf_primary_visible_text(content)
 
     cached = classifier_visible_pdf_text_if_cached(content)
-    if cached is not None:
+    if cached:
         return cached
     visible = _doc_lineage_visible_text_from_pdf(content)
     if visible.strip():

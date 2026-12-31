@@ -122,10 +122,9 @@ class DocLineageExtractionProvider:
     def extract(self, source_doc_id: str, content: bytes) -> ExtractedDocumentResult:
         """Extract PDF bytes; never persist source bytes or extracted text to a home cache."""
         document = self._load_document(content)
-        remember_classifier_visible_pdf_text(
-            content,
-            visible_text_from_document_spans(document),
-        )
+        visible_text = visible_text_from_document_spans(document)
+        if visible_text.strip():
+            remember_classifier_visible_pdf_text(content, visible_text)
 
         fields: list[ExtractedField] = []
         seen_keys: set[str] = set()
@@ -248,7 +247,7 @@ def visible_text_from_pdf(content: bytes) -> str:
     """Return page text used for field parsing without persisting source bytes or text."""
 
     cached = classifier_visible_pdf_text_if_cached(content)
-    if cached is not None:
+    if cached:
         return cached
     try:
         provider = DocLineageExtractionProvider()
@@ -261,7 +260,8 @@ def visible_text_from_pdf(content: bytes) -> str:
         )
         return ""
     text = visible_text_from_document_spans(document)
-    remember_classifier_visible_pdf_text(content, text)
+    if text.strip():
+        remember_classifier_visible_pdf_text(content, text)
     return text
 
 
