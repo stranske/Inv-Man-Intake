@@ -51,7 +51,7 @@ from inv_man_intake.emit.fact_file import (
     build_management_fee_fact,
     build_period_return_facts,
 )
-from inv_man_intake.emit.identity_map import IdentityResolver
+from inv_man_intake.emit.identity_map import IdentityResolver, filter_identity_map_to_native_id
 from inv_man_intake.emit.identity_refs import entity_identity_refs
 from inv_man_intake.extraction.confidence import ThresholdDecision, load_threshold_config
 from inv_man_intake.extraction.providers.base import ExtractedField, SnippetMetadata, SourceLocation
@@ -138,6 +138,9 @@ class RunResult:
         fund_id = self.inputs["fund_id"]
         if self.manager_identity_ref and self.fund_identity_ref:
             identity_refs = [self.manager_identity_ref, self.fund_identity_ref]
+        elif len(self.identity_maps) == 2:
+            resolver = IdentityResolver.from_maps(self.identity_maps[0], self.identity_maps[1])
+            identity_refs = list(entity_identity_refs(firm_id, fund_id, resolver=resolver))
         else:
             identity_refs = list(entity_identity_refs(firm_id, fund_id))
         asset_class = next(
@@ -362,6 +365,16 @@ def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
     manager_identity_ref, fund_identity_ref = identity_resolver.entity_refs(
         record.firm_id,
         record.fund_id,
+    )
+    scoped_manager_map = filter_identity_map_to_native_id(
+        manager_map,
+        native_key="firm_id",
+        native_id=record.firm_id,
+    )
+    scoped_fund_map = filter_identity_map_to_native_id(
+        fund_map,
+        native_key="fund_id",
+        native_id=record.fund_id,
     )
     score = cast(ScoreResult | None, artifacts.score)
     decision = cast(ThresholdDecision, artifacts.threshold_decision)
@@ -596,7 +609,7 @@ def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
         ),
         manager_identity_ref=manager_identity_ref,
         fund_identity_ref=fund_identity_ref,
-        identity_maps=(manager_map, fund_map),
+        identity_maps=(scoped_manager_map, scoped_fund_map),
     )
 
 
@@ -617,8 +630,14 @@ def _with_performance_report_return_facts(
         return result
 
     record = cast(IngestRecord, artifacts.record)
-    fund_entity_ref = result.fund_identity_ref
-    if not fund_entity_ref:
+    if result.fund_identity_ref:
+        fund_entity_ref = result.fund_identity_ref
+    elif len(result.identity_maps) == 2:
+        fund_entity_ref = IdentityResolver.from_maps(
+            result.identity_maps[0],
+            result.identity_maps[1],
+        ).fund_ref(record.fund_id)
+    else:
         fund_entity_ref = entity_identity_refs(record.firm_id, record.fund_id)[1]
     pdf_return_points: list[dict[str, Any]] = []
     pdf_warnings: list[str] = []

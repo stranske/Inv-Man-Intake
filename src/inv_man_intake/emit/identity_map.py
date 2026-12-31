@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import unicodedata
 from collections.abc import Mapping, Sequence
@@ -20,6 +21,7 @@ _LEI_FUND_ID = re.compile(r"^fund:lei_([A-Za-z0-9]{20})$", re.IGNORECASE)
 _NATIVE_KEY_FIRM = "firm_id"
 _NATIVE_KEY_FUND = "fund_id"
 _QUALIFIER_DIGEST_LEN = 12
+_LOGGER = logging.getLogger(__name__)
 
 
 class AmbiguousIdentityError(ValueError):
@@ -65,7 +67,12 @@ def _aliases_for_entity(*, legal_name: str, aliases_json: str | None) -> list[st
     if aliases_json:
         try:
             loaded = json.loads(aliases_json)
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as exc:
+            _LOGGER.warning(
+                "Ignoring malformed aliases_json for %r (%s); using legal-name aliases only",
+                legal_name,
+                exc,
+            )
             loaded = None
         if isinstance(loaded, list):
             for item in loaded:
@@ -266,6 +273,28 @@ def build_identity_maps(
         "entries": fund_entries,
     }
     return manager_map, fund_map
+
+
+def filter_identity_map_to_native_id(
+    identity_map: dict[str, Any],
+    *,
+    native_key: str,
+    native_id: str,
+) -> dict[str, Any]:
+    """Return a per-run identity-map/v1 view containing only ``native_id``."""
+    entries = identity_map.get("entries")
+    if not isinstance(entries, list):
+        raise ValueError("identity map is missing entries")
+    filtered = [
+        entry
+        for entry in entries
+        if isinstance(entry, dict)
+        and isinstance(entry.get("native_keys"), dict)
+        and entry["native_keys"].get(native_key) == native_id
+    ]
+    if not filtered:
+        raise KeyError(f"identity map has no entry for native {native_key}={native_id!r}")
+    return {**identity_map, "entries": filtered}
 
 
 @dataclass(frozen=True)

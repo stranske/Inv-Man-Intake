@@ -234,10 +234,25 @@ def test_distinct_names_do_not_share_ascii_collapsed_firm_id(tmp_path: Path) -> 
         assert _fund_entity_refs(mile_facts) == {mile_fund}
         export_root = tmp_path / registration_order[0][0]
         emile_out = export_root / "out_emile"
+        mile_out = export_root / "out_mile"
+        for run_out, native_firm_id, native_fund_id in (
+            (emile_out, emile_run["inputs"]["firm_id"], emile_run["inputs"]["fund_id"]),
+            (mile_out, mile_run["inputs"]["firm_id"], mile_run["inputs"]["fund_id"]),
+        ):
+            manager_map = json.loads(
+                (run_out / "identity-map-manager.json").read_text(encoding="utf-8")
+            )
+            fund_map = json.loads((run_out / "identity-map-fund.json").read_text(encoding="utf-8"))
+            assert len(manager_map["entries"]) == 1
+            assert len(fund_map["entries"]) == 1
+            assert manager_map["entries"][0]["native_keys"]["firm_id"] == native_firm_id
+            assert fund_map["entries"][0]["native_keys"]["fund_id"] == native_fund_id
         _validate_identity_maps(
             [
                 emile_out / "identity-map-manager.json",
                 emile_out / "identity-map-fund.json",
+                mile_out / "identity-map-manager.json",
+                mile_out / "identity-map-fund.json",
             ]
         )
         replay_emile = export_root / "replay_emile"
@@ -615,6 +630,72 @@ def test_explicit_fund_id_reused_across_firms_is_rejected() -> None:
     assert tuple(connection.iterdump()) == original_rows
     assert store.list_versions(original_version.document_key) == (original_version,)
     assert store.list_versions("fund_global_opportunities/doc_beta") == ()
+
+
+def test_normalize_legacy_identity_refs_keep_unicode_partners_distinct() -> None:
+    from inv_man_intake.emit.identity_refs import normalize_legacy_identity_refs
+
+    def legacy_envelope(firm_id: str, fund_id: str) -> dict[str, Any]:
+        return {
+            "schema_version": "run-contract/v1",
+            "repo": "stranske/Inv-Man-Intake",
+            "tool": "inv-man-ingest",
+            "inputs": {"firm_id": firm_id, "fund_id": fund_id},
+            "identity_refs": [f"firm:{firm_id}", f"fund:{fund_id}"],
+        }
+
+    emile = normalize_legacy_identity_refs(
+        legacy_envelope("firm_émile_partners", "fund_émile_opportunities")
+    )
+    mile = normalize_legacy_identity_refs(
+        legacy_envelope("firm_mile_partners", "fund_mile_opportunities")
+    )
+    emile_refs = emile["identity_refs"][:2]
+    mile_refs = mile["identity_refs"][:2]
+    assert emile_refs[0] != mile_refs[0]
+    assert emile_refs[1] != mile_refs[1]
+
+
+def test_identity_map_rejects_ambiguous_native_keys() -> None:
+    from inv_man_intake.emit.identity_map import AmbiguousIdentityError, IdentityResolver
+
+    published_at = "1970-01-01T00:00:00+00:00"
+    manager_map = {
+        "schema_version": "identity-map/v1",
+        "entity_type": "manager",
+        "publisher": "stranske/Inv-Man-Intake",
+        "published_at": published_at,
+        "entries": [
+            {
+                "canonical_id": "manager:first",
+                "aliases": ["alpha"],
+                "native_keys": {"firm_id": "firm_shared"},
+                "confidence": 0.82,
+            },
+            {
+                "canonical_id": "manager:second",
+                "aliases": ["alpha"],
+                "native_keys": {"firm_id": "firm_shared"},
+                "confidence": 0.82,
+            },
+        ],
+    }
+    fund_map = {
+        "schema_version": "identity-map/v1",
+        "entity_type": "fund",
+        "publisher": "stranske/Inv-Man-Intake",
+        "published_at": published_at,
+        "entries": [
+            {
+                "canonical_id": "fund:only",
+                "aliases": ["beta"],
+                "native_keys": {"fund_id": "fund_only"},
+                "confidence": 0.82,
+            }
+        ],
+    }
+    with pytest.raises(AmbiguousIdentityError, match="firm_shared"):
+        IdentityResolver.from_maps(manager_map, fund_map)
 
 
 def test_stable_identifier_mints_distinct_unicode_fallback_ids() -> None:
