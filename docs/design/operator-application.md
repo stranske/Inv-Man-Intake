@@ -36,6 +36,14 @@ The application must treat this repo as a library and artifact producer. It may
 call public Python APIs and read output artifacts, but it must not require a new
 FastAPI, Gradio, or cloud service server in `src/inv_man_intake`.
 
+Production analyst triage on committed run output uses the headless `inv-man-queue`
+command (`src/inv_man_intake/cli/queue.py`): it lists with
+`validation_queue_api.list_validation_queue`, applies `workflow_validation` claim
+and transition helpers, and persists changes only to a separate review queue file
+so `validation-queue.json` and `manifest.json` from `inv-man-ingest` stay immutable.
+The browser packet view (`app/pyodide_packet_bridge.py`) remains a fixture/demo
+consumer and does not write the production run queue.
+
 The local app can live under `app/` or a thin external shell. If it stays in this
 repo, it remains a consumer of the headless package. The backend package should
 continue to expose deterministic functions, dataclasses, and run artifacts that
