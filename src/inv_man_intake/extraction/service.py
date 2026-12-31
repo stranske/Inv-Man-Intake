@@ -234,6 +234,26 @@ def build_future_remote_service(endpoint: str) -> ExtractionService:
     )
 
 
+def visible_text_from_pdf(content: bytes) -> str:
+    """Visible PDF text for document classification (not persisted)."""
+
+    from inv_man_intake.extraction.providers.doc_lineage_adapter import (
+        visible_text_from_pdf as _visible_text_from_pdf,
+    )
+
+    return _visible_text_from_pdf(content)
+
+
+def visible_text_from_pptx(content: bytes) -> str:
+    """Visible PPTX text for document classification (not persisted)."""
+
+    from inv_man_intake.extraction.providers.pptx_primary import (
+        visible_text_from_pptx as _visible_text_from_pptx,
+    )
+
+    return _visible_text_from_pptx(content)
+
+
 def extraction_service_extractor(
     service: ExtractionService,
 ) -> Callable[[dict[str, object]], dict[str, ExtractedDocumentResult]]:
@@ -285,4 +305,6 @@ __all__ = [
     "extraction_service_extractor",
     "read_pptx_monthly_return_rows",
     "read_pptx_ordered_slides",
+    "visible_text_from_pdf",
+    "visible_text_from_pptx",
 ]

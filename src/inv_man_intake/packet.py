@@ -182,11 +182,11 @@ def _classification_content(
 def _visible_packet_text(packet_file: PacketFile) -> str | None:
     filename = (packet_file.filename or "").casefold()
     if filename.endswith(".pdf"):
-        from inv_man_intake.extraction.providers.doc_lineage_adapter import visible_text_from_pdf
+        from inv_man_intake.extraction.service import visible_text_from_pdf
 
         return visible_text_from_pdf(packet_file.content)
     if filename.endswith(".pptx"):
-        from inv_man_intake.extraction.providers.pptx_primary import visible_text_from_pptx
+        from inv_man_intake.extraction.service import visible_text_from_pptx
 
         return visible_text_from_pptx(packet_file.content)
     return None

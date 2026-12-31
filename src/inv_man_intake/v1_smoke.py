@@ -1902,12 +1902,12 @@ def _primary_doc_type_content(
         if ordered_slides is not None:
             visible = "\n".join(slide.text for slide in ordered_slides if slide.text.strip())
         else:
-            from inv_man_intake.extraction.providers.pptx_primary import visible_text_from_pptx
+            from inv_man_intake.extraction.service import visible_text_from_pptx
 
             visible = visible_text_from_pptx(content if isinstance(content, bytes) else b"")
         return (visible, *filename_cue)
     if filename.endswith(".pdf") and isinstance(content, bytes):
-        from inv_man_intake.extraction.providers.doc_lineage_adapter import visible_text_from_pdf
+        from inv_man_intake.extraction.service import visible_text_from_pdf
 
         visible = visible_text_from_pdf(content)
         if visible.strip() or not smoke_mode:
