@@ -291,14 +291,32 @@ def read_upload_count(page: Any) -> int:
     return int(match.group(1))
 
 
+def read_selected_upload_filename(page: Any) -> str:
+    name = page.evaluate("""() => {
+      const input = document.getElementById("packet-upload");
+      if (!input || !input.files || input.files.length === 0) {
+        return "";
+      }
+      return input.files[0].name || "";
+    }""")
+    return str(name)
+
+
 def read_browser_observations(page: Any) -> dict[str, Any]:
     return {
         "observed_score": read_profile_list_field(page, "Final score"),
         "observed_explanation": read_profile_list_field(page, "Explainability"),
         "observed_packet_path": page.locator("main").get_attribute("data-packet-path") or "",
-        "observed_upload_name": DEFAULT_EXPECTED_UPLOAD_NAME,
+        "observed_upload_name": read_selected_upload_filename(page),
         "upload_count": read_upload_count(page),
     }
+
+
+def try_read_browser_observations(page: Any) -> tuple[dict[str, Any], str | None]:
+    try:
+        return read_browser_observations(page), None
+    except Exception as exc:
+        return _empty_browser_observations(), str(exc)
 
 
 def validate_browser_observations(
@@ -313,7 +331,7 @@ def validate_browser_observations(
     failures: list[str] = []
     if observations["upload_count"] != expected_upload_count:
         failures.append(
-            "upload_count " f"{observations['upload_count']} != expected {expected_upload_count}"
+            f"upload_count {observations['upload_count']} != expected {expected_upload_count}"
         )
     if observations["observed_packet_path"] != expected_packet_path:
         failures.append(
@@ -326,13 +344,10 @@ def validate_browser_observations(
             f"{observations['observed_upload_name']!r} != expected {expected_upload_name!r}"
         )
     if observations["observed_score"] != expected_score:
-        failures.append(
-            "score " f"{observations['observed_score']!r} != expected {expected_score!r}"
-        )
+        failures.append(f"score {observations['observed_score']!r} != expected {expected_score!r}")
     if expected_explanation not in observations["observed_explanation"]:
         failures.append(
-            "explanation "
-            f"{observations['observed_explanation']!r} missing {expected_explanation!r}"
+            f"explanation {observations['observed_explanation']!r} missing {expected_explanation!r}"
         )
     if failures:
         raise RuntimeError("Browser verification observations failed: " + "; ".join(failures))
@@ -390,6 +405,39 @@ def write_browser_verification_result(log_path: Path, result: BrowserVerificatio
     log_path.write_text(json.dumps(asdict(result), indent=2) + "\n", encoding="utf-8")
 
 
+def write_pre_browser_failure_receipt(
+    *,
+    repo_root: Path,
+    output_dir: Path,
+    expected_score: str,
+    error_message: str,
+) -> None:
+    repo_root = repo_root.resolve()
+    output_dir = (repo_root / output_dir).resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    screenshot_path, log_path = build_artifact_paths(output_dir)
+    result = BrowserVerificationResult(
+        status="fail",
+        verified_at=datetime.now(UTC).isoformat(),
+        url="",
+        expected_score=expected_score,
+        page_title="",
+        screenshot_path=str(screenshot_path.relative_to(repo_root)),
+        log_path=str(log_path.relative_to(repo_root)),
+        body_excerpt="",
+        console_messages=[],
+        failed_requests=[],
+        page_errors=[error_message],
+        external_requests=[],
+        observed_score="",
+        observed_explanation="",
+        observed_packet_path="",
+        observed_upload_name="",
+        upload_count=0,
+    )
+    write_browser_verification_result(log_path, result)
+
+
 def verify_browser_demo(
     *,
     repo_root: Path,
@@ -412,6 +460,9 @@ def verify_browser_demo(
     output_dir = (repo_root / output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     screenshot_path, log_path = build_artifact_paths(output_dir)
+    packet_fixture = repo_root / DEFAULT_PACKET_FIXTURE
+    if not packet_fixture.is_file():
+        raise RuntimeError(f"Missing browser packet fixture: {packet_fixture}")
     port = find_free_port()
     url = f"http://127.0.0.1:{port}/app/index.html"
     server = start_static_server(repo_root, port)
@@ -419,9 +470,6 @@ def verify_browser_demo(
     failed_requests: list[dict[str, str]] = []
     page_errors: list[str] = []
     external_requests: list[str] = []
-    packet_fixture = repo_root / DEFAULT_PACKET_FIXTURE
-    if not packet_fixture.is_file():
-        raise RuntimeError(f"Missing browser packet fixture: {packet_fixture}")
 
     try:
         time.sleep(0.5)
@@ -509,9 +557,9 @@ def verify_browser_demo(
             except PlaywrightTimeoutError as exc:
                 page.screenshot(path=str(screenshot_path), full_page=True)
                 body_text = page.locator("body").inner_text(timeout=5_000)
-                observations = _empty_browser_observations()
-                with suppress(Exception):
-                    observations = read_browser_observations(page)
+                observations, capture_error = try_read_browser_observations(page)
+                if capture_error is not None:
+                    page_errors.append(f"observation capture failed: {capture_error}")
                 result = build_browser_verification_result(
                     status="fail",
                     url=url,
@@ -537,9 +585,9 @@ def verify_browser_demo(
                 if "Browser verification observations failed" in str(exc):
                     page.screenshot(path=str(screenshot_path), full_page=True)
                     body_text = page.locator("body").inner_text(timeout=5_000)
-                    observations = _empty_browser_observations()
-                    with suppress(Exception):
-                        observations = read_browser_observations(page)
+                    observations, capture_error = try_read_browser_observations(page)
+                    if capture_error is not None:
+                        page_errors.append(f"observation capture failed: {capture_error}")
                     result = build_browser_verification_result(
                         status="fail",
                         url=url,
@@ -612,6 +660,19 @@ def main(argv: list[str] | None = None) -> int:
             offline=False,
         )
     except RuntimeError as exc:
+        _, log_path = build_artifact_paths((args.repo_root / args.output_dir).resolve())
+        write_failure_receipt = True
+        if log_path.is_file():
+            with suppress(json.JSONDecodeError, OSError):
+                if json.loads(log_path.read_text(encoding="utf-8")).get("status") == "fail":
+                    write_failure_receipt = False
+        if write_failure_receipt:
+            write_pre_browser_failure_receipt(
+                repo_root=args.repo_root,
+                output_dir=args.output_dir,
+                expected_score=args.expected_score,
+                error_message=str(exc),
+            )
         print(f"Browser static-spa-pyodide verification failed: {exc}", file=sys.stderr)
         return 1
     print(json.dumps(asdict(result), indent=2))

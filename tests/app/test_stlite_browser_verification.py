@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ from scripts.verify_static_spa_pyodide import (
     is_local_browser_url,
     parse_args,
     validate_browser_observations,
+    write_pre_browser_failure_receipt,
 )
 
 
@@ -40,16 +42,54 @@ def test_cli_accepts_offline_mode() -> None:
     assert args.offline is True
 
 
-def test_validate_browser_observations_rejects_wrong_score() -> None:
-    with pytest.raises(RuntimeError, match="score"):
-        validate_browser_observations(
-            expected_score="0.9100",
-            upload_count=1,
-            observed_packet_path="inv-man-intake.ingest_packet",
-            observed_upload_name="pdf_primary_mixed_bundle.json",
-            observed_score="0.7809",
-            observed_explanation="extraction_confidence",
-        )
+_VALID_OBSERVATIONS = {
+    "upload_count": 1,
+    "observed_packet_path": "inv-man-intake.ingest_packet",
+    "observed_upload_name": "pdf_primary_mixed_bundle.json",
+    "observed_score": "0.9100",
+    "observed_explanation": "extraction_confidence",
+}
+
+
+def test_validate_browser_observations_accepts_matching_values() -> None:
+    validate_browser_observations(expected_score="0.9100", **_VALID_OBSERVATIONS)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"upload_count": 0}, "upload_count"),
+        ({"observed_packet_path": "wrong.path"}, "packet_path"),
+        ({"observed_upload_name": "other.json"}, "upload_name"),
+        ({"observed_score": "0.7809"}, "score"),
+        ({"observed_explanation": "no confidence here"}, "explanation"),
+    ],
+    ids=["upload_count", "packet_path", "upload_name", "score", "explanation"],
+)
+def test_validate_browser_observations_rejects_mismatch(
+    overrides: dict[str, object], match: str
+) -> None:
+    observations = {**_VALID_OBSERVATIONS, **overrides}
+    with pytest.raises(RuntimeError, match=match):
+        validate_browser_observations(expected_score="0.9100", **observations)
+
+
+def test_pre_browser_failure_receipt_replaces_passing_log(tmp_path: Path) -> None:
+    output_dir = tmp_path / "artifacts"
+    output_dir.mkdir()
+    _, log_path = build_artifact_paths(output_dir)
+    log_path.write_text(json.dumps({"status": "pass"}) + "\n", encoding="utf-8")
+
+    write_pre_browser_failure_receipt(
+        repo_root=tmp_path,
+        output_dir=Path("artifacts"),
+        expected_score="0.9100",
+        error_message="Missing browser packet fixture",
+    )
+
+    payload = json.loads(log_path.read_text(encoding="utf-8"))
+    assert payload["status"] == "fail"
+    assert payload["page_errors"] == ["Missing browser packet fixture"]
 
 
 def test_offline_url_filter_allows_only_local_browser_urls() -> None:
