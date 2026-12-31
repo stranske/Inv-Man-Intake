@@ -4819,6 +4819,20 @@ def _durable_args(tmp_path: Path) -> list[str]:
     ]
 
 
+def _write_stepped_fee_split_page_durable_bundle(tmp_path: Path) -> Path:
+    from tests.conftest import stage_headless_reference_bundle
+    from tests.emit.test_real_document_run import _stepped_fee_split_page_pdf_bytes
+
+    bundle_path = stage_headless_reference_bundle(tmp_path)
+    pdf_path = bundle_path.parent / "summit_arc_investment_update.pdf"
+    pdf_path.write_bytes(_stepped_fee_split_page_pdf_bytes())
+    return bundle_path
+
+
+def _management_fee_fields_from_run(run: dict) -> list[dict]:
+    return [field for field in run["fields"] if field["key"] == "terms.management_fee"]
+
+
 def test_ingest_durable_registry_accumulates_document_versions(tmp_path: Path) -> None:
     """#1127: a later deck for the same fund becomes a second version, not version 1 again."""
     import sqlite3
@@ -5043,6 +5057,152 @@ def test_ingest_durable_registry_rejects_same_firm_fund_id_collision(
         assert final_repository.get_fund("fund_global_opportunities") == aliased_fund
     finally:
         final_connection.close()
+
+
+def test_ingest_durable_registry_stepped_management_fee_provenance(tmp_path: Path) -> None:
+    """#1265: each management-fee schedule step keeps its own durable field_id and provenance."""
+    import sqlite3
+
+    from tests.conftest import ensure_extraction_doc_lineage
+
+    from inv_man_intake.data.repository import FieldProvenanceRepository
+
+    ensure_extraction_doc_lineage()
+    bundle_path = _write_stepped_fee_split_page_durable_bundle(tmp_path)
+    output_dir = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output_dir), *_durable_args(tmp_path)]) == 0
+    run = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
+    fee_fields = _management_fee_fields_from_run(run)
+    assert len(fee_fields) == 2
+    by_step = {int(field["step"]): field for field in fee_fields}
+
+    connection = sqlite3.connect(tmp_path / "registry" / "reg.sqlite")
+    try:
+        provenance = FieldProvenanceRepository(connection)
+        rows = connection.execute(
+            "SELECT field_id, field_key, value, source_page, source_snippet "
+            "FROM extracted_fields WHERE field_key = ? ORDER BY field_id",
+            ("terms.management_fee",),
+        ).fetchall()
+        assert len(rows) == 2
+        rows_by_id = {row[0]: row for row in rows}
+        document_id = fee_fields[0]["source_doc_id"]
+        for step in (0, 1):
+            run_field = by_step[step]
+            field_id = f"{document_id}:terms.management_fee:{step}"
+            assert field_id in rows_by_id
+            _, field_key, value, source_page, snippet = rows_by_id[field_id]
+            assert field_key == "terms.management_fee"
+            assert value == run_field["value"]
+            assert source_page == run_field["source_page"]
+            assert snippet == run_field["snippet"]
+            assert provenance.get_latest_value(field_id) == run_field["value"]
+    finally:
+        connection.close()
+
+
+def test_ingest_durable_registry_stepped_management_fee_correction_replay(tmp_path: Path) -> None:
+    """#1265: correcting one fee step survives replay; single-rate IDs stay stable."""
+    import sqlite3
+
+    from tests.conftest import ensure_extraction_doc_lineage, stage_headless_reference_bundle
+
+    from inv_man_intake.data.repository import FieldProvenanceRepository
+
+    ensure_extraction_doc_lineage()
+
+    stepped_bundle = _write_stepped_fee_split_page_durable_bundle(tmp_path / "stepped")
+    stepped_out = tmp_path / "stepped-out"
+    assert main([str(stepped_bundle), "--out", str(stepped_out), *_durable_args(tmp_path)]) == 0
+    stepped_run = json.loads((stepped_out / "run.json").read_text(encoding="utf-8"))
+    fee_fields = _management_fee_fields_from_run(stepped_run)
+    document_id = fee_fields[0]["source_doc_id"]
+    step_one_id = f"{document_id}:terms.management_fee:1"
+    step_zero_id = f"{document_id}:terms.management_fee:0"
+    step_zero_value = next(field["value"] for field in fee_fields if int(field["step"]) == 0)
+
+    registry_db = tmp_path / "registry" / "reg.sqlite"
+    connection = sqlite3.connect(registry_db)
+    try:
+        provenance = FieldProvenanceRepository(connection)
+        provenance.append_correction(
+            step_one_id,
+            corrected_value="1.10%",
+            corrected_at="2026-04-01T12:00:00Z",
+            reason="analyst review",
+            corrected_by="analyst_001",
+        )
+    finally:
+        connection.close()
+
+    assert (
+        main(
+            [
+                str(stepped_bundle),
+                "--out",
+                str(tmp_path / "stepped-replay"),
+                *_durable_args(tmp_path),
+            ]
+        )
+        == 0
+    )
+    connection = sqlite3.connect(registry_db)
+    try:
+        provenance = FieldProvenanceRepository(connection)
+        assert connection.execute(
+            "SELECT COUNT(*) FROM extracted_fields WHERE field_key = ?",
+            ("terms.management_fee",),
+        ).fetchone() == (2,)
+        assert connection.execute(
+            "SELECT COUNT(*) FROM field_corrections WHERE field_id = ?", (step_one_id,)
+        ).fetchone() == (1,)
+        assert provenance.get_latest_value(step_zero_id) == step_zero_value
+        assert provenance.get_latest_value(step_one_id) == "1.10%"
+    finally:
+        connection.close()
+
+    flat_bundle = stage_headless_reference_bundle(tmp_path / "flat")
+    flat_output = tmp_path / "flat-out"
+    flat_registry = tmp_path / "flat-registry" / "reg.sqlite"
+    flat_args = [
+        "--registry-db",
+        str(flat_registry),
+        "--document-store",
+        str(tmp_path / "flat-document-store"),
+    ]
+    assert main([str(flat_bundle), "--out", str(flat_output), *flat_args]) == 0
+    flat_run = json.loads((flat_output / "run.json").read_text(encoding="utf-8"))
+    flat_fees = _management_fee_fields_from_run(flat_run)
+    assert len(flat_fees) == 1
+    flat_doc_id = flat_fees[0]["source_doc_id"]
+    flat_field_id = f"{flat_doc_id}:terms.management_fee"
+
+    connection = sqlite3.connect(flat_registry)
+    try:
+        provenance = FieldProvenanceRepository(connection)
+        provenance.append_correction(
+            flat_field_id,
+            corrected_value="1.00%",
+            corrected_at="2026-04-01T13:00:00Z",
+            reason="analyst review",
+            corrected_by="analyst_001",
+        )
+    finally:
+        connection.close()
+
+    assert main([str(flat_bundle), "--out", str(tmp_path / "flat-replay"), *flat_args]) == 0
+    connection = sqlite3.connect(flat_registry)
+    try:
+        provenance = FieldProvenanceRepository(connection)
+        assert connection.execute(
+            "SELECT field_id FROM extracted_fields WHERE field_id = ?", (flat_field_id,)
+        ).fetchone() == (flat_field_id,)
+        assert connection.execute(
+            "SELECT COUNT(*) FROM field_corrections WHERE field_id = ?", (flat_field_id,)
+        ).fetchone() == (1,)
+        assert provenance.get_latest_value(flat_field_id) == "1.00%"
+    finally:
+        connection.close()
 
 
 def test_ingest_durable_registry_writes_field_provenance(tmp_path: Path) -> None:
