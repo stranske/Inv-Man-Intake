@@ -15,10 +15,15 @@ from pathlib import Path
 from urllib.request import urlopen
 
 import pytest
-from scripts.verify_static_spa_pyodide import handle_offline_route
+from scripts.verify_static_spa_pyodide import (
+    arm_packet_render_observer,
+    handle_offline_route,
+    wait_for_fresh_packet_render,
+)
 from tests.app.vector_chart_pdf import build_vector_chart_pdf as _vector_chart_pdf
 
 try:
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
     from playwright.sync_api import expect, sync_playwright
 except ImportError:  # pragma: no cover - exercised when playwright is absent
     if os.environ.get("CI") == "true":
@@ -181,6 +186,23 @@ def _close_page(server_context: object, playwright_context: object, browser: obj
     browser.close()
     playwright_context.__exit__(None, None, None)
     server_context.__exit__(None, None, None)
+
+
+def test_stalled_upload_increments_count_without_fresh_packet_render() -> None:
+    """A stalled upload must not count as a fresh upload-driven packet result."""
+
+    _require_browser_e2e()
+    server_context, playwright_context, browser, page, _ = _with_page({"stallPacketReload": True})
+    try:
+        render_generation = arm_packet_render_observer(page)
+        seeded_profile_text = page.locator("#profile-list").inner_text()
+        page.locator("#packet-upload").set_input_files(str(PACKET_FIXTURE))
+        expect(page.locator("#upload-count")).to_have_text("Uploaded file count: 1", timeout=45_000)
+        assert page.locator("#profile-list").inner_text() == seeded_profile_text
+        with pytest.raises(PlaywrightTimeoutError):
+            wait_for_fresh_packet_render(page, render_generation, 2_000)
+    finally:
+        _close_page(server_context, playwright_context, browser)
 
 
 def test_static_spa_offline_upload_runs_local_pyodide_packet_path_without_egress() -> None:
