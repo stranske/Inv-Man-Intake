@@ -8,13 +8,17 @@ from pathlib import Path
 
 import pytest
 
+from inv_man_intake.extraction.doc_type import DocumentType, classify_doc_type
 from inv_man_intake.extraction.providers.base import (
     ExtractedDocumentResult,
     ExtractionProvider,
     validate_extracted_document_result,
 )
 from inv_man_intake.extraction.providers.pdf_primary import UnsupportedDocumentFormatError
-from inv_man_intake.extraction.providers.pptx_primary import PptxPrimaryExtractionProvider
+from inv_man_intake.extraction.providers.pptx_primary import (
+    PptxPrimaryExtractionProvider,
+    visible_text_from_pptx,
+)
 from inv_man_intake.extraction.service import (
     read_pptx_monthly_return_rows,
     read_pptx_ordered_slides,
@@ -69,6 +73,33 @@ def test_pptx_primary_provider_rejects_non_pptx_bytes() -> None:
             source_doc_id="doc_pdf",
             content=(_FIXTURE_ROOT / "summit_arc_investment_update.pdf").read_bytes(),
         )
+
+
+def test_visible_text_from_pptx_warns_for_unreadable_bytes() -> None:
+    with pytest.warns(UserWarning, match="classifier_visible_text:pptx:unreadable"):
+        assert visible_text_from_pptx(b"PK\x03\x04garbage") == ""
+
+
+def test_visible_text_joins_split_runs_for_classifier_cues() -> None:
+    from xml.sax.saxutils import escape
+
+    title = "Due Diligence Questionnaire"
+    midpoint = len(title) // 2
+    slide = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+        "<p:cSld><p:spTree><p:sp><p:txBody><a:bodyPr/>"
+        f"<a:p><a:r><a:t>{escape(title[:midpoint])}</a:t></a:r>"
+        f"<a:r><a:t>{escape(title[midpoint:])}</a:t></a:r></a:p>"
+        "</p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+    )
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("ppt/presentation.xml", "<presentation/>")
+        archive.writestr("ppt/slides/slide1.xml", slide)
+    visible = visible_text_from_pptx(buffer.getvalue())
+    assert classify_doc_type(visible) is DocumentType.DDQ
 
 
 def test_pptx_primary_provider_rejects_bare_zip_without_presentation_part() -> None:
