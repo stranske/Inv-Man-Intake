@@ -322,6 +322,7 @@ def _run_pipeline_core(
     content_root: Path | None = None,
     allow_remote_tracing: bool = False,
     operator_confirmation_path: Path | None = None,
+    operator_confirmation_bytes: bytes | None = None,
     registry_db: Path | None = None,
     document_store_root: Path | None = None,
 ) -> V1SmokeArtifacts:
@@ -364,6 +365,7 @@ def _run_pipeline_core(
             content_root=content_root,
             allow_remote_tracing=allow_remote_tracing,
             operator_confirmation_path=operator_confirmation_path,
+            operator_confirmation_bytes=operator_confirmation_bytes,
             core_repository=core_repository,
             document_store=document_store,
             field_provenance=field_provenance,
@@ -509,6 +511,7 @@ def _run_pipeline_stages(
     content_root: Path | None,
     allow_remote_tracing: bool,
     operator_confirmation_path: Path | None,
+    operator_confirmation_bytes: bytes | None = None,
     core_repository: CoreRepository,
     document_store: DocumentStore,
     field_provenance: FieldProvenanceRepository | None,
@@ -523,8 +526,13 @@ def _run_pipeline_stages(
     """
 
     smoke_mode = expected_document_ids is not None
-    if operator_confirmation_path is not None and not operator_confirmation_path.is_file():
-        raise FileNotFoundError(f"operator confirmation not found: {operator_confirmation_path}")
+    if operator_confirmation_path is not None:
+        if not operator_confirmation_path.is_file():
+            raise FileNotFoundError(
+                f"operator confirmation not found: {operator_confirmation_path}"
+            )
+        if operator_confirmation_bytes is None:
+            operator_confirmation_bytes = operator_confirmation_path.read_bytes()
     bundle_path = fixture_root / intake_bundle_file
     parsed_bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
     raw_files = parsed_bundle.get("files")
@@ -833,6 +841,7 @@ def _run_pipeline_stages(
                     operator_confirmation_path,
                     package_id=record.package_id,
                     evidence_hash=series_evidence_hash,
+                    raw_bytes=operator_confirmation_bytes,
                 )
             characterization = characterize_series(
                 normalized.monthly,
@@ -1233,15 +1242,17 @@ def _validate_operator_confirmation(
     *,
     package_id: str,
     evidence_hash: str,
+    raw_bytes: bytes | None = None,
 ) -> _OperatorConfirmationCheck:
     """Validate an operator confirmation file against the current package and series hash.
 
     Returns a populated record only on an exact match. Malformed, mismatched, or
     stale confirmations are rejected so the scoring gate remains closed.
     """
-    raw_text = path.read_text(encoding="utf-8")
+    if raw_bytes is None:
+        raw_bytes = path.read_bytes()
     try:
-        payload = json.loads(raw_text)
+        payload = json.loads(raw_bytes.decode("utf-8"))
     except json.JSONDecodeError:
         return _OperatorConfirmationCheck(record=None, rejection_reason="invalid_json")
     if not isinstance(payload, dict):

@@ -257,11 +257,19 @@ def run_pipeline(
     bundle_bytes = bundle_path.read_bytes()
     file_bytes = _bundle_file_bytes(bundle=bundle, bundle_root=bundle_path.parent)
     _validate_distinct_bundle_basenames(file_bytes)
+    operator_confirmation_bytes: bytes | None = None
+    if operator_confirmation_path is not None:
+        if not operator_confirmation_path.is_file():
+            raise FileNotFoundError(
+                f"operator confirmation not found: {operator_confirmation_path}"
+            )
+        operator_confirmation_bytes = operator_confirmation_path.read_bytes()
     derived_run_id = derive_run_id(
         bundle_bytes=bundle_bytes,
         file_bytes=file_bytes,
         threshold_config_bytes=resolved_threshold_path.read_bytes(),
         package_id=package_id,
+        operator_decision_bytes=operator_confirmation_bytes,
     )
 
     threshold_config = load_threshold_config(resolved_threshold_path)
@@ -273,6 +281,7 @@ def run_pipeline(
         content_root=bundle_path.parent,
         allow_remote_tracing=False,
         operator_confirmation_path=operator_confirmation_path,
+        operator_confirmation_bytes=operator_confirmation_bytes,
         registry_db=registry_db,
         document_store_root=document_store_root,
     )
@@ -312,6 +321,7 @@ def derive_run_id(
     file_bytes: list[tuple[str, bytes]],
     threshold_config_bytes: bytes,
     package_id: str,
+    operator_decision_bytes: bytes | None = None,
 ) -> str:
     """Return a deterministic ``run_`` id from intake inputs (never filesystem paths)."""
 
@@ -322,6 +332,8 @@ def derive_run_id(
         _length_prefixed_digest_part(hasher, name.encode("utf-8"))
         _length_prefixed_digest_part(hasher, content)
     _length_prefixed_digest_part(hasher, threshold_config_bytes)
+    if operator_decision_bytes is not None:
+        _length_prefixed_digest_part(hasher, operator_decision_bytes)
     return f"run_{hasher.hexdigest()[:32]}"
 
 
