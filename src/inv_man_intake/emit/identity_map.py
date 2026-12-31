@@ -43,6 +43,16 @@ def _ascii_slug_key(slug: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", slug).strip("_")
 
 
+def _earns_bare_ascii_key(*, local_type: str, native_id: str, ascii_key: str) -> bool:
+    """True when this entity alone should publish ``ascii_key`` without a digest qualifier."""
+    lossless = _lossless_native_slug(local_type, native_id)
+    if re.search(r"[^\x00-\x7f]", lossless):
+        return False
+    if _ascii_slug_key(lossless) != ascii_key:
+        return False
+    return lossless == ascii_key
+
+
 def _already_canonical(namespace: str, native_id: str) -> str | None:
     value = unicodedata.normalize("NFKC", native_id).casefold().strip()
     prefix = f"{namespace}:"
@@ -129,28 +139,11 @@ def _assign_ascii_keys(
 
     for ascii_key, grouped_native_ids in by_ascii.items():
         ordered = sorted(grouped_native_ids)
-        if len(ordered) == 1:
-            native_id = ordered[0]
-            lossless = _lossless_native_slug(local_type, native_id)
-            if re.search(r"[^\x00-\x7f]", lossless):
-                qualified = _qualify(native_id, ascii_key)
-                used_suffixes.add(qualified)
-                assigned[native_id] = qualified
-            else:
+        for native_id in ordered:
+            if _earns_bare_ascii_key(
+                local_type=local_type, native_id=native_id, ascii_key=ascii_key
+            ):
                 assigned[native_id] = _take_ascii_or_qualify(native_id, ascii_key)
-            continue
-        bare_holder: str | None = None
-        for native_id in ordered:
-            lossless = _lossless_native_slug(local_type, native_id)
-            if re.search(r"[^\x00-\x7f]", lossless):
-                continue
-            if _ascii_slug_key(lossless) == ascii_key:
-                bare_holder = native_id
-                break
-        for native_id in ordered:
-            if native_id == bare_holder and ascii_key not in used_suffixes:
-                used_suffixes.add(ascii_key)
-                assigned[native_id] = ascii_key
             else:
                 qualified = _qualify(native_id, ascii_key)
                 used_suffixes.add(qualified)

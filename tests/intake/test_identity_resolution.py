@@ -207,6 +207,9 @@ def test_distinct_names_do_not_share_ascii_collapsed_firm_id(tmp_path: Path) -> 
     assert "__" not in mile_firm_id
     assert repository.count_core_rows()[0] == 2
 
+    cross_order_emile: tuple[str, str] | None = None
+    cross_order_mile: tuple[str, str] | None = None
+
     for registration_order in (
         (
             ("emile", "Émile Partners", "Émile Opportunities"),
@@ -235,9 +238,9 @@ def test_distinct_names_do_not_share_ascii_collapsed_firm_id(tmp_path: Path) -> 
         export_root = tmp_path / registration_order[0][0]
         emile_out = export_root / "out_emile"
         mile_out = export_root / "out_mile"
-        for run_out, native_firm_id, native_fund_id in (
-            (emile_out, emile_run["inputs"]["firm_id"], emile_run["inputs"]["fund_id"]),
-            (mile_out, mile_run["inputs"]["firm_id"], mile_run["inputs"]["fund_id"]),
+        for run_out, native_firm_id, native_fund_id, run_doc in (
+            (emile_out, emile_run["inputs"]["firm_id"], emile_run["inputs"]["fund_id"], emile_run),
+            (mile_out, mile_run["inputs"]["firm_id"], mile_run["inputs"]["fund_id"], mile_run),
         ):
             manager_map = json.loads(
                 (run_out / "identity-map-manager.json").read_text(encoding="utf-8")
@@ -247,6 +250,8 @@ def test_distinct_names_do_not_share_ascii_collapsed_firm_id(tmp_path: Path) -> 
             assert len(fund_map["entries"]) == 1
             assert manager_map["entries"][0]["native_keys"]["firm_id"] == native_firm_id
             assert fund_map["entries"][0]["native_keys"]["fund_id"] == native_fund_id
+            assert manager_map["entries"][0]["canonical_id"] == run_doc["identity_refs"][0]
+            assert fund_map["entries"][0]["canonical_id"] == run_doc["identity_refs"][1]
         _validate_identity_maps(
             [
                 emile_out / "identity-map-manager.json",
@@ -285,6 +290,14 @@ def test_distinct_names_do_not_share_ascii_collapsed_firm_id(tmp_path: Path) -> 
         assert _fund_entity_refs(replayed_emile_facts) == {replayed_emile["identity_refs"][1]}
         assert _fund_entity_refs(replayed_mile_facts) == {replayed_mile["identity_refs"][1]}
 
+        emile_pair = (emile_manager, emile_fund)
+        mile_pair = (mile_manager, mile_fund)
+        if cross_order_emile is not None:
+            assert emile_pair == cross_order_emile
+            assert mile_pair == cross_order_mile
+        cross_order_emile = emile_pair
+        cross_order_mile = mile_pair
+
     jp_service = IngestionService()
     jp_repository, jp_store = _registry()
     advisors = register_intake_bundle(
@@ -322,6 +335,61 @@ def test_distinct_names_do_not_share_ascii_collapsed_firm_id(tmp_path: Path) -> 
     assert "__" not in advisors_firm_id
     assert "__" not in bridge_firm_id
     assert jp_repository.count_core_rows()[0] == 2
+
+
+def test_ascii_slug_collision_does_not_reassign_bare_canonical_id(tmp_path: Path) -> None:
+    ensure_extraction_doc_lineage()
+    from tests.cli.test_ingest_entrypoint import _write_score_bundle
+
+    registry_db = tmp_path / "registry.sqlite"
+    document_store_root = tmp_path / "document-store"
+
+    def _export(
+        *, suffix: str, firm_name: str, fund_name: str, package_id: str
+    ) -> tuple[str, Path]:
+        bundle_parent = tmp_path / f"bundle_{suffix}"
+        bundle_path = _write_score_bundle(bundle_parent, name=suffix)
+        payload = json.loads(bundle_path.read_text(encoding="utf-8"))
+        payload["package_id"] = package_id
+        payload["metadata"]["firm_name"] = firm_name
+        payload["metadata"]["fund_name"] = fund_name
+        bundle_path.write_text(json.dumps(payload), encoding="utf-8")
+        output_dir = tmp_path / f"out_{suffix}"
+        run_pipeline(
+            bundle_path,
+            output_dir=output_dir,
+            registry_db=registry_db,
+            document_store_root=document_store_root,
+        )
+        run = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
+        return str(run["identity_refs"][1]), bundle_path
+
+    original_fund_ref, gamma_bundle = _export(
+        suffix="gamma",
+        firm_name="Global Opportunities Firm Beta Advisors",
+        fund_name="Global Opportunities Firm Beta Advisors",
+        package_id="pkg_gamma_go_long",
+    )
+    assert original_fund_ref == "fund:global_opportunities_firm_beta_advisors"
+
+    _export(
+        suffix="beta",
+        firm_name="Beta Advisors",
+        fund_name="Global Opportunities",
+        package_id="pkg_beta_go",
+    )
+
+    replay_out = tmp_path / "replay_gamma"
+    run_pipeline(
+        gamma_bundle,
+        output_dir=replay_out,
+        registry_db=registry_db,
+        document_store_root=document_store_root,
+    )
+    replayed = json.loads((replay_out / "run.json").read_text(encoding="utf-8"))
+    assert replayed["identity_refs"][1] == original_fund_ref
+    fund_map = json.loads((replay_out / "identity-map-fund.json").read_text(encoding="utf-8"))
+    assert fund_map["entries"][0]["canonical_id"] == original_fund_ref
 
 
 def test_symbol_only_firm_names_receive_distinct_digest_ids() -> None:
