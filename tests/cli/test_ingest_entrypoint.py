@@ -4354,9 +4354,10 @@ def test_ingest_metadata_preserves_source_ref_when_page_hint_missing(tmp_path: P
     output = tmp_path / "out"
     assert main([str(bundle_path), "--out", str(output)]) == 0
     metadata = json.loads((output / "metadata.json").read_text(encoding="utf-8"))
+    assert len(metadata["documents"]) == 2
     for row in metadata["documents"]:
-        if row.get("source_ref") == "email:trace-only":
-            assert "received_page_hint" not in row
+        assert row["source_ref"] == "email:trace-only"
+        assert "received_page_hint" not in row
 
 
 def test_ingest_metadata_page_hint_does_not_override_extracted_page(tmp_path: Path) -> None:

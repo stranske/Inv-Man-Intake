@@ -53,5 +53,9 @@ def apply_document_intake_lineage_schema(connection: sqlite3.Connection) -> None
 
 def rollback_document_intake_lineage_schema(connection: sqlite3.Connection) -> None:
     """Rollback document intake lineage columns when supported by SQLite."""
-    connection.executescript(_read_sql(_DOWN_RESOURCE))
+    connection.execute("PRAGMA foreign_keys = OFF")
+    try:
+        connection.executescript(_read_sql(_DOWN_RESOURCE))
+    finally:
+        connection.execute("PRAGMA foreign_keys = ON")
     connection.commit()

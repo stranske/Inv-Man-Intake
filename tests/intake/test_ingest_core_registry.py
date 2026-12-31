@@ -224,6 +224,109 @@ def test_registry_loads_documents_without_optional_intake_provenance_fields(
     assert document.received_page_hint is None
 
 
+def test_document_lineage_preserved_when_later_registration_omits_optional_fields(
+    tmp_path: Path,
+) -> None:
+    stable_content = b"stable document bytes for lineage preservation"
+
+    def _stable_content(_entry: dict[str, object], _package_id: str) -> bytes:
+        return stable_content
+
+    def _bundle(
+        *,
+        package_id: str,
+        include_lineage: bool,
+    ) -> Path:
+        file_entry: dict[str, object] = {
+            "file_name": "deck.pdf",
+            "role": "investment_deck",
+            "document_id": "lineage_doc_id",
+        }
+        if include_lineage:
+            file_entry["source_ref"] = "portal:upload-2001"
+            file_entry["received_page_hint"] = 3
+        path = tmp_path / f"{package_id}.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "package_id": package_id,
+                    "metadata": {
+                        "firm_id": "firm_lineage_preserve",
+                        "fund_id": "fund_lineage_preserve",
+                        "firm_name": "Lineage Preserve Firm",
+                        "fund_name": "Lineage Preserve Fund",
+                        "received_at": "2026-03-01T09:00:00Z",
+                        "source_channel": "email",
+                    },
+                    "files": [file_entry],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return path
+
+    service = IngestionService()
+    repository, store = _registry()
+
+    first = register_intake_bundle_file(
+        _bundle(package_id="pkg_lineage_first", include_lineage=True),
+        service,
+        core_repository=repository,
+        document_store=store,
+        content_resolver=_stable_content,
+    )
+    assert first.accepted is True
+
+    second = register_intake_bundle_file(
+        _bundle(package_id="pkg_lineage_second", include_lineage=False),
+        IngestionService(),
+        core_repository=repository,
+        document_store=store,
+        content_resolver=_stable_content,
+    )
+    assert second.accepted is True
+
+    document = repository.get_document("lineage_doc_id")
+    assert document is not None
+    assert document.source_ref == "portal:upload-2001"
+    assert document.received_page_hint == 3
+
+
+@pytest.mark.parametrize("bad_hint", ["9", 9.0, 0, -4, True])
+def test_invalid_received_page_hint_rejected(tmp_path: Path, bad_hint: object) -> None:
+    bundle_path = tmp_path / "bad_hint.json"
+    bundle_path.write_text(
+        json.dumps(
+            {
+                "package_id": "pkg_bad_hint",
+                "metadata": {
+                    "firm_name": "Hint Firm",
+                    "fund_name": "Hint Fund",
+                    "received_at": "2026-03-01T09:00:00Z",
+                    "source_channel": "email",
+                },
+                "files": [
+                    {
+                        "file_name": "deck.pdf",
+                        "role": "investment_deck",
+                        "received_page_hint": bad_hint,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    repository, store = _registry()
+    with pytest.raises(ValueError, match="received_page_hint must be a positive integer"):
+        register_intake_bundle_file(
+            bundle_path,
+            IngestionService(),
+            core_repository=repository,
+            document_store=store,
+        )
+
+
 def test_re_registering_identical_bytes_returns_prior_version_record() -> None:
     service = IngestionService()
     repository, store = _registry()
