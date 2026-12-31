@@ -138,10 +138,13 @@ def cross_check_observations(
     for (key, step), field_observations in fields_by_key_step.items():
         if len(field_observations) < 2:
             continue
-        document_ids = {
-            _observation_source_doc_id(observation) for observation in field_observations
-        }
-        if len(document_ids) < 2:
+        # Stepped fees compare across primaries; same-document multi-provider uses distinct sources.
+        if (
+            step is not None
+            and len({_observation_source_doc_id(observation) for observation in field_observations})
+            < 2
+            and len({observation.source for observation in field_observations}) < 2
+        ):
             continue
         decisions.append(
             _cross_check_field(
@@ -240,7 +243,7 @@ def _cross_check_field(
             reason=None,
         )
 
-    disagreement = _first_disagreement(parsed, tolerance_percent=tolerance_percent)
+    disagreement = _first_disagreement(parsed, step=step, tolerance_percent=tolerance_percent)
     if disagreement is None:
         return FieldCrossCheck(
             key=key,
@@ -282,12 +285,16 @@ def _select_accepted_observation(
 def _first_disagreement(
     parsed: list[tuple[FieldObservation, float]],
     *,
+    step: int | None,
     tolerance_percent: float,
 ) -> tuple[FieldObservation, FieldObservation, float] | None:
     for left_index, (left_observation, left_value) in enumerate(parsed):
         for right_observation, right_value in parsed[left_index + 1 :]:
-            if _observation_source_doc_id(left_observation) == _observation_source_doc_id(
-                right_observation
+            if (
+                step is not None
+                and _observation_source_doc_id(left_observation)
+                == _observation_source_doc_id(right_observation)
+                and left_observation.source == right_observation.source
             ):
                 continue
             exceeds_tolerance, percent_difference = _values_exceed_tolerance(
