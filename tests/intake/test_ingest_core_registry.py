@@ -84,6 +84,249 @@ def test_duplicate_package_id_does_not_write_additional_versions() -> None:
     assert len(store.list_versions(f"{document.fund_id}/{document_id}")) == 1
 
 
+def test_intake_source_ref_and_page_hint_survive_reopen_and_reordered_replay(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "registry.sqlite"
+
+    def _registry_on_disk() -> tuple[sqlite3.Connection, CoreRepository, InMemoryDocumentStore]:
+        connection = sqlite3.connect(db_path)
+        repository = CoreRepository(connection)
+        repository.ensure_core_schema()
+        return connection, repository, InMemoryDocumentStore()
+
+    def _two_file_bundle(*, package_id: str, files: list[dict[str, object]]) -> Path:
+        path = tmp_path / f"{package_id}.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "package_id": package_id,
+                    "metadata": {
+                        "firm_id": "firm_lineage",
+                        "fund_id": "fund_lineage",
+                        "firm_name": "Lineage Firm",
+                        "fund_name": "Lineage Fund",
+                        "received_at": "2026-03-10T09:00:00Z",
+                        "source_channel": "portal_upload",
+                    },
+                    "files": files,
+                }
+            ),
+            encoding="utf-8",
+        )
+        return path
+
+    pdf_id = "lineage_pdf_doc"
+    xlsx_id = "lineage_xlsx_doc"
+    ordered_files = [
+        {
+            "file_name": "summit_arc_investment_update.pdf",
+            "role": "investment_deck",
+            "source_ref": "portal:upload-2001",
+            "received_page_hint": 3,
+            "document_id": pdf_id,
+        },
+        {
+            "file_name": "summit_arc_track_record.xlsx",
+            "role": "performance_track_record",
+            "source_ref": "portal:upload-2002",
+            "received_page_hint": 9,
+            "document_id": xlsx_id,
+        },
+    ]
+    reordered_files = list(reversed(ordered_files))
+
+    service = IngestionService()
+    connection, repository, store = _registry_on_disk()
+    first_path = _two_file_bundle(package_id="pkg_lineage_001", files=ordered_files)
+    first = register_intake_bundle_file(
+        first_path,
+        service,
+        core_repository=repository,
+        document_store=store,
+    )
+    assert first.accepted is True
+    assert service.get_record("pkg_lineage_001").document_ids == (pdf_id, xlsx_id)
+
+    connection.close()
+
+    reopened = sqlite3.connect(db_path)
+    repo_after_reopen = CoreRepository(reopened)
+    repo_after_reopen.ensure_core_schema()
+    pdf_doc = repo_after_reopen.get_document(pdf_id)
+    xlsx_doc = repo_after_reopen.get_document(xlsx_id)
+    assert pdf_doc is not None and xlsx_doc is not None
+    assert pdf_doc.source_ref == "portal:upload-2001"
+    assert pdf_doc.received_page_hint == 3
+    assert xlsx_doc.source_ref == "portal:upload-2002"
+    assert xlsx_doc.received_page_hint == 9
+
+    replay_service = IngestionService()
+    replay_store = InMemoryDocumentStore()
+    replay_path = _two_file_bundle(package_id="pkg_lineage_001", files=reordered_files)
+    replay = register_intake_bundle_file(
+        replay_path,
+        replay_service,
+        core_repository=repo_after_reopen,
+        document_store=replay_store,
+    )
+    assert replay.accepted is True
+    assert set(replay_service.get_record("pkg_lineage_001").document_ids) == {pdf_id, xlsx_id}
+
+    pdf_after = repo_after_reopen.get_document(pdf_id)
+    xlsx_after = repo_after_reopen.get_document(xlsx_id)
+    assert pdf_after is not None and xlsx_after is not None
+    assert pdf_after.source_ref == "portal:upload-2001"
+    assert pdf_after.received_page_hint == 3
+    assert xlsx_after.source_ref == "portal:upload-2002"
+    assert xlsx_after.received_page_hint == 9
+    reopened.close()
+
+
+def test_registry_loads_documents_without_optional_intake_provenance_fields(
+    tmp_path: Path,
+) -> None:
+    bundle_path = tmp_path / "sparse_provenance.json"
+    bundle_path.write_text(
+        json.dumps(
+            {
+                "package_id": "pkg_sparse_provenance",
+                "metadata": {
+                    "firm_name": "Sparse Firm",
+                    "fund_name": "Sparse Fund",
+                    "received_at": "2026-03-01T09:00:00Z",
+                    "source_channel": "email",
+                },
+                "files": [
+                    {
+                        "file_name": "north_ridge_q1_update.pdf",
+                        "role": "investment_deck",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    service = IngestionService()
+    repository, store = _registry()
+
+    result = register_intake_bundle_file(
+        bundle_path,
+        service,
+        core_repository=repository,
+        document_store=store,
+    )
+    assert result.accepted is True
+    document_id = service.get_record("pkg_sparse_provenance").document_ids[0]
+    document = repository.get_document(document_id)
+    assert document is not None
+    assert document.source_ref is None
+    assert document.received_page_hint is None
+
+
+def test_document_lineage_preserved_when_later_registration_omits_optional_fields(
+    tmp_path: Path,
+) -> None:
+    stable_content = b"stable document bytes for lineage preservation"
+
+    def _stable_content(_entry: dict[str, object], _package_id: str) -> bytes:
+        return stable_content
+
+    def _bundle(
+        *,
+        package_id: str,
+        include_lineage: bool,
+    ) -> Path:
+        file_entry: dict[str, object] = {
+            "file_name": "deck.pdf",
+            "role": "investment_deck",
+            "document_id": "lineage_doc_id",
+        }
+        if include_lineage:
+            file_entry["source_ref"] = "portal:upload-2001"
+            file_entry["received_page_hint"] = 3
+        path = tmp_path / f"{package_id}.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "package_id": package_id,
+                    "metadata": {
+                        "firm_id": "firm_lineage_preserve",
+                        "fund_id": "fund_lineage_preserve",
+                        "firm_name": "Lineage Preserve Firm",
+                        "fund_name": "Lineage Preserve Fund",
+                        "received_at": "2026-03-01T09:00:00Z",
+                        "source_channel": "email",
+                    },
+                    "files": [file_entry],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return path
+
+    service = IngestionService()
+    repository, store = _registry()
+
+    first = register_intake_bundle_file(
+        _bundle(package_id="pkg_lineage_first", include_lineage=True),
+        service,
+        core_repository=repository,
+        document_store=store,
+        content_resolver=_stable_content,
+    )
+    assert first.accepted is True
+
+    second = register_intake_bundle_file(
+        _bundle(package_id="pkg_lineage_second", include_lineage=False),
+        IngestionService(),
+        core_repository=repository,
+        document_store=store,
+        content_resolver=_stable_content,
+    )
+    assert second.accepted is True
+
+    document = repository.get_document("lineage_doc_id")
+    assert document is not None
+    assert document.source_ref == "portal:upload-2001"
+    assert document.received_page_hint == 3
+
+
+@pytest.mark.parametrize("bad_hint", ["9", 9.0, 0, -4, True])
+def test_invalid_received_page_hint_rejected(tmp_path: Path, bad_hint: object) -> None:
+    bundle_path = tmp_path / "bad_hint.json"
+    bundle_path.write_text(
+        json.dumps(
+            {
+                "package_id": "pkg_bad_hint",
+                "metadata": {
+                    "firm_name": "Hint Firm",
+                    "fund_name": "Hint Fund",
+                    "received_at": "2026-03-01T09:00:00Z",
+                    "source_channel": "email",
+                },
+                "files": [
+                    {
+                        "file_name": "deck.pdf",
+                        "role": "investment_deck",
+                        "received_page_hint": bad_hint,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    repository, store = _registry()
+    with pytest.raises(ValueError, match="received_page_hint must be a positive integer"):
+        register_intake_bundle_file(
+            bundle_path,
+            IngestionService(),
+            core_repository=repository,
+            document_store=store,
+        )
+
+
 def test_re_registering_identical_bytes_returns_prior_version_record() -> None:
     service = IngestionService()
     repository, store = _registry()

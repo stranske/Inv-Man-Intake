@@ -40,3 +40,5 @@ class Document:
     version_date: str
     source_channel: str
     created_at: str
+    source_ref: str | None = None
+    received_page_hint: int | None = None

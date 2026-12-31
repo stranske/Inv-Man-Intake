@@ -110,6 +110,7 @@ def register_intake_bundle(
             file_name=_as_non_empty_str(entry.get("file_name")),
             role=_as_non_empty_str(entry.get("role")),
             source_ref=_as_non_empty_str(entry.get("source_ref")) or None,
+            received_page_hint=_optional_received_page_hint(entry.get("received_page_hint")),
             document_id=_as_non_empty_str(entry.get("document_id")) or None,
         )
         for entry in file_entries
@@ -371,9 +372,17 @@ def _persist_accepted_bundle(
     version_records: list[DocumentVersionRecord] = []
     for document_id, entry in zip(document_ids, file_entries, strict=True):
         file_name = _as_non_empty_str(entry.get("file_name"))
+        intake_source_ref = _as_non_empty_str(entry.get("source_ref")) or None
+        received_page_hint = _optional_received_page_hint(entry.get("received_page_hint"))
+        existing_document = core_repository.get_document(document_id)
+        if existing_document is not None:
+            intake_source_ref, received_page_hint = _merge_document_lineage(
+                existing=existing_document,
+                source_ref=intake_source_ref,
+                received_page_hint=received_page_hint,
+            )
         document_key = _document_key(fund_id=resolved_fund_id, document_id=document_id)
         content = content_resolver(entry, package_id)
-        existing_document = core_repository.get_document(document_id)
         if existing_document is not None:
             # Validate provenance BEFORE the store write so a rejected re-ingest leaves no orphan
             # version (#697). create_fingerprint is the same hash source document_store.put uses,
@@ -388,6 +397,8 @@ def _persist_accepted_bundle(
                 version_date=version_date,
                 source_channel=source_channel,
                 created_at=received_at,
+                source_ref=intake_source_ref,
+                received_page_hint=received_page_hint,
             )
             _ensure_document_invariants(existing=existing_document, incoming=prospective)
         version = document_store.put(
@@ -405,6 +416,8 @@ def _persist_accepted_bundle(
             version_date=version_date,
             source_channel=source_channel,
             created_at=received_at,
+            source_ref=intake_source_ref,
+            received_page_hint=received_page_hint,
         )
         if existing_document is None:
             core_repository.create_document(document)
@@ -417,6 +430,49 @@ def _persist_accepted_bundle(
 
 def _as_non_empty_str(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
+
+
+def _optional_received_page_hint(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("received_page_hint must be a positive integer")
+    if value < 1:
+        raise ValueError("received_page_hint must be a positive integer")
+    return value
+
+
+def _merge_document_lineage(
+    *,
+    existing: Document,
+    source_ref: str | None,
+    received_page_hint: int | None,
+) -> tuple[str | None, int | None]:
+    """Keep stored lineage when a later registration omits optional provenance."""
+    merged_ref = source_ref if source_ref is not None else existing.source_ref
+    if (
+        source_ref is not None
+        and existing.source_ref is not None
+        and source_ref != existing.source_ref
+    ):
+        raise ValueError(
+            f"document_id={existing.document_id!r} collision: "
+            f"source_ref={existing.source_ref!r}->{source_ref!r}"
+        )
+
+    merged_hint = (
+        received_page_hint if received_page_hint is not None else existing.received_page_hint
+    )
+    if (
+        received_page_hint is not None
+        and existing.received_page_hint is not None
+        and received_page_hint != existing.received_page_hint
+    ):
+        raise ValueError(
+            f"document_id={existing.document_id!r} collision: "
+            f"received_page_hint={existing.received_page_hint!r}->{received_page_hint!r}"
+        )
+    return merged_ref, merged_hint
 
 
 def normalize_entity_name(name: str) -> str:

@@ -53,7 +53,7 @@ Downstream services should treat the following fields as contract/version anchor
 - `metadata.schema_revision`: Optional non-breaking producer revision marker. Consumers should ignore unknown optional metadata keys when `contract_version` is unchanged.
 - `metadata.received_at`: Intake/version chronology anchor used for deterministic ordering in core schema version history.
 - `metadata.external_package_id`: Stable cross-system package identity for replay/audit correlation.
-- `files[*].source_ref` and `files[*].received_page_hint`: Provenance placeholders carried forward into extraction and core schema lineage fields.
+- `files[*].source_ref` and `files[*].received_page_hint`: Provenance placeholders carried forward into extraction and core schema lineage fields. On registration they are persisted on the matching `documents` row (`source_ref`, `received_page_hint`) and echoed per document in run `metadata.json` when present.
 
 Change control expectations:
 

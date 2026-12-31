@@ -42,6 +42,8 @@ The canonical hierarchy is:
 - `version_date`
 - `source_channel`
 - `created_at`
+- `source_ref` (optional) — per-file intake trace reference from `files[*].source_ref`
+- `received_page_hint` (optional) — submitted page hint from `files[*].received_page_hint`
 
 ## Version Lookup
 
