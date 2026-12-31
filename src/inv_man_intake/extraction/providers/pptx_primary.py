@@ -24,6 +24,7 @@ from inv_man_intake.extraction.providers.base import (
 )
 from inv_man_intake.extraction.providers.pdf_primary import UnsupportedDocumentFormatError
 from inv_man_intake.extraction.providers.primary import (
+    _MANAGEMENT_FEE_SCHEDULE_CONTINUATION_RE,
     ManagementFeeScheduleEntry,
     build_management_fee_schedule_fields,
     management_fee_dedup_key,
@@ -79,14 +80,19 @@ def _management_fee_schedule_from_slide(
 
 
 def _deck_suppresses_single_management_fee(slides: Sequence[OrderedPptxSlide]) -> bool:
-    """True when any slide carries a complete or partial two-tier schedule."""
+    """True when any slide carries a complete schedule or a partial line with schedule continuation."""
 
     for slide in slides:
         if _management_fee_schedule_from_slide(slide) is not None:
             return True
     for slide in slides:
-        for line in slide.logical_lines:
-            if management_fee_schedule_is_partial(line):
+        lines = slide.logical_lines
+        for index, line in enumerate(lines):
+            if not management_fee_schedule_is_partial(line):
+                continue
+            if index + 1 >= len(lines):
+                continue
+            if _MANAGEMENT_FEE_SCHEDULE_CONTINUATION_RE.match(lines[index + 1].lstrip()):
                 return True
     return False
 

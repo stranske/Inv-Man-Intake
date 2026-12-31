@@ -204,6 +204,67 @@ def test_pptx_primary_provider_keeps_single_fee_for_flat_and_unrelated_controls(
         assert fee_fields[0].value == expected_rate
 
 
+def test_pptx_primary_provider_single_fee_when_partial_line_not_schedule_continuation() -> None:
+    """A partial schedule opener followed by unrelated text must not suppress the flat fee."""
+
+    slide_template = (
+        '<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+        "<p:cSld><p:spTree><p:sp><p:txBody>{paragraphs}</p:txBody></p:sp></p:spTree></p:cSld>"
+        "</p:sld>"
+    )
+    paragraphs = "".join(
+        f"<a:p><a:r><a:t>{line}</a:t></a:r></a:p>"
+        for line in (
+            "Management Fee: 1.75% during the Commitment Period and",
+            "20% of profits",
+        )
+    )
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("ppt/presentation.xml", "<presentation/>")
+        archive.writestr("ppt/slides/slide1.xml", slide_template.format(paragraphs=paragraphs))
+
+    result = PptxPrimaryExtractionProvider().extract(
+        source_doc_id="doc_partial_not_continuation",
+        content=buffer.getvalue(),
+    )
+    fee_fields = [field for field in result.fields if field.key == "terms.management_fee"]
+    assert len(fee_fields) == 1
+    assert fee_fields[0].value == "1.75%"
+    assert management_fee_schedule_step(fee_fields[0]) is None
+
+
+def test_pptx_primary_provider_stepped_fee_via_line_break_before_schedule_continuation() -> None:
+    """Combined schedule parsing joins logical lines split by ``<a:br/>`` in one paragraph."""
+
+    from xml.sax.saxutils import escape
+
+    slide = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+        "<p:cSld><p:spTree><p:sp><p:txBody><a:bodyPr/>"
+        "<a:p><a:r><a:t>Management Fee: 1.75% during the Commitment Period and </a:t></a:r>"
+        f"<a:br/><a:r><a:t>{escape('1.25% thereafter')}</a:t></a:r></a:p>"
+        "</p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+    )
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("ppt/presentation.xml", "<presentation/>")
+        archive.writestr("ppt/slides/slide1.xml", slide)
+
+    result = PptxPrimaryExtractionProvider().extract(
+        source_doc_id="doc_br_split_schedule",
+        content=buffer.getvalue(),
+    )
+    fee_fields = [field for field in result.fields if field.key == "terms.management_fee"]
+    assert len(fee_fields) == 2
+    fee_fields.sort(key=lambda field: management_fee_schedule_step(field)[0])
+    assert fee_fields[0].value == "1.75%"
+    assert fee_fields[1].value == "1.25%"
+
+
 def test_pptx_primary_provider_rejects_non_pptx_bytes() -> None:
     provider = PptxPrimaryExtractionProvider()
 
