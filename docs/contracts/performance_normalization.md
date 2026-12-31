@@ -49,6 +49,16 @@ Each `canonical_months` row contains:
 - `annual_value` (`float | None`).
 - `missing_month` (`bool`).
 
+## Workbook metadata headers
+
+Before building row dictionaries, the workbook reader trims and lower-cases header
+labels. Duplicated labels among the consumed return-evidence headers (`as_of`, `value`,
+`frequency`, `currency`, `return_basis`) make the workbook ambiguous. That case does not
+emit performance series; headless runs treat production performance as unavailable (the
+`performance:unavailable` warning). Optional `currency` and `return_basis` columns are not
+required when absent. Duplicate headers that the reader never consumes do not affect
+availability.
+
 ## Headless Run Output
 
 `run.json` includes `performance.quarterly` and `performance.annual` when the

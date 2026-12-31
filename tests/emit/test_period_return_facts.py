@@ -6,6 +6,7 @@ import hashlib
 import json
 import shutil
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from jsonschema import Draft202012Validator
@@ -225,6 +226,92 @@ def test_period_return_facts_cite_the_workbook(tmp_path: Path) -> None:
     copied_workbook = output_dir / "source" / _WORKBOOK_NAME
     assert copied_workbook.is_file()
     assert hashlib.sha256(copied_workbook.read_bytes()).hexdigest() == expected_hash
+
+
+def _build_duplicate_metadata_workbook(
+    path: Path,
+    *,
+    duplicate_field: Literal["currency", "return_basis"],
+    column_order: Literal["basis_currency", "currency_basis"],
+    duplicate_header: str,
+) -> None:
+    """Write the returns reference grid with a conflicting duplicate metadata header."""
+    from openpyxl import Workbook
+
+    if column_order == "basis_currency":
+        base_headers = ("as_of", "value", "frequency", "return_basis", "currency")
+    else:
+        base_headers = ("as_of", "value", "frequency", "currency", "return_basis")
+    headers = (*base_headers, duplicate_header)
+    conflicting_value = "EUR" if duplicate_field == "currency" else "gross"
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "returns"
+    sheet.append(headers)
+    for period_end, value in zip(_PERIOD_ENDS, _PERIOD_VALUES, strict=True):
+        row_by_name = {
+            "as_of": period_end,
+            "value": value,
+            "frequency": "monthly",
+            "return_basis": "net",
+            "currency": "USD",
+            duplicate_header: conflicting_value,
+        }
+        sheet.append(tuple(row_by_name[name] for name in headers))
+    workbook.save(path)
+    workbook.close()
+
+
+_DUPLICATE_METADATA_CASES = (
+    pytest.param("currency", "basis_currency", " Currency ", id="currency-basis-first-spaced"),
+    pytest.param("currency", "currency_basis", "CURRENCY", id="currency-currency-first-cased"),
+    pytest.param(
+        "return_basis",
+        "basis_currency",
+        "RETURN_BASIS",
+        id="return-basis-basis-first-cased",
+    ),
+    pytest.param(
+        "return_basis",
+        "currency_basis",
+        " return_basis ",
+        id="return-basis-currency-first-spaced",
+    ),
+)
+
+
+@_NEEDS_EXTRACTION
+@pytest.mark.parametrize(
+    ("duplicate_field", "column_order", "duplicate_header"),
+    _DUPLICATE_METADATA_CASES,
+)
+def test_duplicate_metadata_workbook_headers_emit_no_return_facts(
+    tmp_path: Path,
+    duplicate_field: Literal["currency", "return_basis"],
+    column_order: Literal["basis_currency", "currency_basis"],
+    duplicate_header: str,
+) -> None:
+    bundle_path = _stage_returns_reference_bundle(tmp_path)
+    workbook_path = bundle_path.parent / _WORKBOOK_NAME
+    _build_duplicate_metadata_workbook(
+        workbook_path,
+        duplicate_field=duplicate_field,
+        column_order=column_order,
+        duplicate_header=duplicate_header,
+    )
+
+    output_dir = tmp_path / "out"
+    run_pipeline(bundle_path, output_dir=output_dir)
+    payload = json.loads((output_dir / "facts.json").read_text(encoding="utf-8"))
+    fee_facts = [
+        fact for fact in payload["facts"] if fact["ontology_key"] == "fees.management_fee_rate"
+    ]
+    return_facts = [
+        fact for fact in payload["facts"] if fact["ontology_key"] == "perf.period_return"
+    ]
+    assert len(fee_facts) == 1
+    assert return_facts == []
 
 
 @_NEEDS_EXTRACTION
