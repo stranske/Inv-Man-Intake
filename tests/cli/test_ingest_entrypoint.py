@@ -539,6 +539,7 @@ _AUDITED_SMOKE_BRANCHES = (
     ("_resolve_performance_series", "If", "smoke_mode", "B06"),
     ("_run_extraction_smoke", "If", "smoke_mode", "B15"),
     ("_run_extraction_smoke", "IfExp", "smoke_mode", "B18"),
+    ("_primary_doc_type_content", "If", "visible.strip() or not smoke_mode", "B15"),
 )
 # Classification buckets from docs/reports/production_vs_smoke_audit.md.
 _CLASSIFICATION_SUMMARY = {
@@ -736,9 +737,9 @@ def test_production_smoke_audit_classifies_boundaries_with_existing_tests() -> N
     classified: dict[str, set[str]] = {label: set() for label in _CLASSIFICATION_SUMMARY}
     for boundary_id, row in rows.items():
         evidence_class = row["evidence_class"].lower()
-        assert (
-            evidence_class in _EVIDENCE_CLASS_TO_SUMMARY
-        ), f"{boundary_id} has unknown evidence class {row['evidence_class']!r}"
+        assert evidence_class in _EVIDENCE_CLASS_TO_SUMMARY, (
+            f"{boundary_id} has unknown evidence class {row['evidence_class']!r}"
+        )
         summary_label = _EVIDENCE_CLASS_TO_SUMMARY[evidence_class]
         classified[summary_label].add(boundary_id)
 
@@ -813,9 +814,9 @@ def test_run_pipeline_disables_remote_tracing(
 
 
 def _assert_production_performance_source(run: dict) -> None:
-    assert (
-        run["performance"]["source"] == "submitted_workbook"
-    ), "production performance must use the submitted workbook"
+    assert run["performance"]["source"] == "submitted_workbook", (
+        "production performance must use the submitted workbook"
+    )
 
 
 def test_production_performance_source_deliberate_smoke_fixture_fails(
@@ -1017,6 +1018,127 @@ def _forbid_legacy_pdf_fixture_service(monkeypatch: pytest.MonkeyPatch) -> None:
         raise AssertionError("production PDFs must not use build_legacy_pdf_fixture_service")
 
     monkeypatch.setattr(v1_smoke, "build_legacy_pdf_fixture_service", legacy_fixture_service)
+
+
+def _pdf_with_hidden_ddq_metadata(pdf_bytes: bytes) -> bytes:
+    from io import BytesIO
+
+    from pypdf import PdfReader, PdfWriter
+
+    reader = PdfReader(BytesIO(pdf_bytes))
+    writer = PdfWriter()
+    for page in reader.pages:
+        writer.add_page(page)
+    writer.add_metadata({"/Subject": "hidden ddq routing marker"})
+    stream = BytesIO()
+    writer.write(stream)
+    return stream.getvalue()
+
+
+def _compressed_ddq_titled_pdf() -> bytes:
+    from io import BytesIO
+
+    from reportlab.pdfgen import canvas
+
+    stream = BytesIO()
+    pdf = canvas.Canvas(stream, pageCompression=1, invariant=1)
+    pdf.drawString(72, 720, "Due Diligence Questionnaire")
+    pdf.drawString(72, 700, "Strategy Asset Class: credit")
+    pdf.drawString(72, 680, "Management Fee: 1.25%")
+    pdf.showPage()
+    pdf.drawString(72, 720, "AUM: $1.2bn")
+    pdf.drawString(72, 700, "Net Return 1Y: 8.4%")
+    pdf.showPage()
+    pdf.save()
+    return stream.getvalue()
+
+
+def test_headless_pdf_hidden_ddq_metadata_leaves_threshold_and_queue_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.conftest import ensure_extraction_doc_lineage
+
+    ensure_extraction_doc_lineage()
+    _forbid_legacy_pdf_fixture_service(monkeypatch)
+    baseline_bytes = _production_fixture("summit_arc_investment_update.pdf").read_bytes()
+    marked_bytes = _pdf_with_hidden_ddq_metadata(baseline_bytes)
+    assert b"ddq" in marked_bytes
+
+    baseline_out = tmp_path / "baseline-out"
+    baseline_bundle = _write_external_layout_bundle(tmp_path / "baseline")
+    assert main([str(baseline_bundle), "--out", str(baseline_out)]) == 0
+
+    marked_out = tmp_path / "marked-out"
+    marked_bundle = _write_external_layout_bundle(tmp_path / "marked")
+    (marked_bundle.parent / "summit_arc_investment_update.pdf").write_bytes(marked_bytes)
+    assert main([str(marked_bundle), "--out", str(marked_out)]) == 0
+
+    for artifact in ("threshold-summary.json", "validation-queue.json"):
+        baseline_payload = json.loads((baseline_out / artifact).read_text(encoding="utf-8"))
+        marked_payload = json.loads((marked_out / artifact).read_text(encoding="utf-8"))
+        assert baseline_payload == marked_payload
+
+
+def test_headless_compressed_pdf_visible_ddq_title_selects_ddq_threshold_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.conftest import ensure_extraction_doc_lineage
+
+    ensure_extraction_doc_lineage()
+    _forbid_legacy_pdf_fixture_service(monkeypatch)
+    pdf_bytes = _compressed_ddq_titled_pdf()
+    bundle = _write_external_layout_bundle(tmp_path / "bundle")
+    (bundle.parent / "summit_arc_investment_update.pdf").write_bytes(pdf_bytes)
+    output = tmp_path / "out"
+    assert main([str(bundle), "--out", str(output)]) == 0
+    summary = json.loads((output / "threshold-summary.json").read_text(encoding="utf-8"))
+    assert summary["escalation_reason"] == "low_key_field_coverage"
+
+
+def test_headless_pptx_visible_ddq_title_selects_ddq_threshold_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(v1_smoke, "extract_and_classify_visual_artifacts", lambda **_: ())
+    source = _FIXTURE_EXTRACTION / "harborline_strategy_review.pptx"
+    deck = tmp_path / "harborline_strategy_review.pptx"
+    _write_pptx_with_slide_lines(
+        source,
+        deck,
+        [
+            "Due Diligence Questionnaire",
+            "Strategy Asset Class: credit",
+            "Management Fee: 1.25%",
+            "AUM: $1.2bn",
+            "Net Return 1Y: 8.4%",
+        ],
+        layout="run",
+    )
+    payload = json.loads(Path(_BUNDLE).read_text(encoding="utf-8"))
+    payload["files"] = [
+        {
+            "file_name": "harborline_strategy_review.pptx",
+            "role": "primary",
+            "source_ref": "email:pptx-primary",
+        },
+        *[
+            entry
+            for entry in payload["files"]
+            if entry["file_name"] == "summit_arc_track_record.xlsx"
+        ],
+    ]
+    bundle_root = tmp_path / "bundle-root"
+    bundle_root.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(deck, bundle_root / deck.name)
+    shutil.copyfile(
+        _production_fixture("summit_arc_track_record.xlsx"),
+        bundle_root / "summit_arc_track_record.xlsx",
+    )
+    bundle_path = bundle_root / "pptx_ddq_bundle.json"
+    bundle_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    output = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output)]) == 0
+    summary = json.loads((output / "threshold-summary.json").read_text(encoding="utf-8"))
+    assert summary["escalation_reason"] == "low_key_field_coverage"
 
 
 def test_production_pdf_routes_to_doc_lineage_not_legacy_fixture(

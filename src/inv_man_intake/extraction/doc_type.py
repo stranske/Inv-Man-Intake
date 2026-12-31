@@ -69,7 +69,7 @@ def classify_doc_type(
             return library_match
 
     for document_type, keywords in _DOCUMENT_TYPE_KEYWORDS:
-        if any(keyword in text for keyword in keywords):
+        if any(_builtin_keyword_present(text, keyword) for keyword in keywords):
             return document_type
 
     return DocumentType.UNKNOWN
@@ -98,6 +98,18 @@ def _library_doc_type_present(text: str, normalized_doc_type: str) -> bool:
         _strip_stub_prefix(normalized_doc_type).replace("_", "-"),
     }
     return any(variant and _contains_delimited_term(text, variant) for variant in variants)
+
+
+def _builtin_keyword_present(text: str, keyword: str) -> bool:
+    """Match built-in cues on token boundaries without underscore-glued false positives."""
+
+    if re.search(r"[\s_-]", keyword):
+        parts = [re.escape(part) for part in re.split(r"[\s_-]+", keyword.strip()) if part]
+        if not parts:
+            return False
+        pattern = r"(?<![a-z0-9])" + r"\s+".join(parts) + r"(?![a-z0-9])"
+        return re.search(pattern, text) is not None
+    return _contains_delimited_term(text, keyword)
 
 
 def _contains_delimited_term(text: str, term: str) -> bool:

@@ -75,13 +75,16 @@ class DocLineageExtractionProvider:
     def name(self) -> str:
         return "doc-lineage"
 
-    def extract(self, source_doc_id: str, content: bytes) -> ExtractedDocumentResult:
-        """Extract PDF bytes; never persist source bytes or extracted text to a home cache."""
+    def _load_document(self, content: bytes) -> Any:
         with tempfile.TemporaryDirectory(prefix="imi-doc-lineage-") as directory:
             with tempfile.NamedTemporaryFile(dir=directory, suffix=".pdf", delete=False) as stream:
                 stream.write(content)
                 path = Path(stream.name)
-            document = self._extractor(path, ocr_enabled=True, cache=self._cache_factory())
+            return self._extractor(path, ocr_enabled=True, cache=self._cache_factory())
+
+    def extract(self, source_doc_id: str, content: bytes) -> ExtractedDocumentResult:
+        """Extract PDF bytes; never persist source bytes or extracted text to a home cache."""
+        document = self._load_document(content)
 
         fields: list[ExtractedField] = []
         seen_keys: set[str] = set()
@@ -200,4 +203,23 @@ class DocLineageExtractionProvider:
         return result
 
 
-__all__ = ["DocLineageExtractionProvider", "IncompleteExtractionError"]
+def visible_text_from_pdf(content: bytes) -> str:
+    """Return page text used for field parsing without persisting source bytes or text."""
+
+    try:
+        provider = DocLineageExtractionProvider()
+        document = provider._load_document(content)
+    except Exception:
+        return ""
+    spans = sorted(
+        (
+            span
+            for span in document.spans
+            if isinstance(span.page, int) and not isinstance(span.page, bool) and span.page >= 1
+        ),
+        key=lambda item: item.page,
+    )
+    return "\n".join(span.text for span in spans if span.text)
+
+
+__all__ = ["DocLineageExtractionProvider", "IncompleteExtractionError", "visible_text_from_pdf"]

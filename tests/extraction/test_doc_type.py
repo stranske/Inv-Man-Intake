@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import io
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
+from tests.conftest import ensure_extraction_doc_lineage
 
 from inv_man_intake.extraction.confidence import (
     evaluate_thresholds,
@@ -81,6 +84,125 @@ def test_doctype_selects_expected_field_profile() -> None:
     assert unknown_key_fields == _GLOBAL_KEY_FIELDS
     assert unknown_decision.escalate is True
     assert unknown_decision.escalation_reason == "missing_mandatory_field:terms.management_fee"
+
+
+def test_classifier_ignores_substring_ddq_tokens() -> None:
+    assert classify_doc_type("fund addqm portfolio update") is DocumentType.UNKNOWN
+
+
+def test_classifier_matches_visible_ddq_titles() -> None:
+    assert classify_doc_type("Due Diligence Questionnaire") is DocumentType.DDQ
+
+
+def test_classifier_hidden_pdf_metadata_ddq_not_in_visible_text(tmp_path: Path) -> None:
+    ensure_extraction_doc_lineage()
+    from pypdf import PdfReader, PdfWriter
+
+    from inv_man_intake.extraction.providers.doc_lineage_adapter import visible_text_from_pdf
+
+    source = (
+        Path(__file__).resolve().parents[2]
+        / "tests"
+        / "fixtures"
+        / "extraction"
+        / "summit_arc_investment_update_conforming.pdf"
+    )
+    base_bytes = source.read_bytes()
+    reader = PdfReader(io.BytesIO(base_bytes))
+    writer = PdfWriter()
+    for page in reader.pages:
+        writer.add_page(page)
+    writer.add_metadata({"/Subject": "hidden ddq routing marker"})
+    marked = Path(tmp_path / "hidden-ddq-meta.pdf")
+    with marked.open("wb") as stream:
+        writer.write(stream)
+    marked_bytes = marked.read_bytes()
+    assert "ddq" in marked_bytes.decode("latin-1", errors="ignore").casefold()
+    visible = visible_text_from_pdf(marked_bytes)
+    assert "ddq" not in visible.casefold()
+    assert classify_doc_type(visible) is DocumentType.UNKNOWN
+    assert classify_doc_type(visible_text_from_pdf(base_bytes)) == classify_doc_type(visible)
+
+
+def test_classifier_compressed_pdf_visible_ddq_title(tmp_path: Path) -> None:
+    ensure_extraction_doc_lineage()
+    from reportlab.pdfgen import canvas
+
+    from inv_man_intake.extraction.providers.doc_lineage_adapter import visible_text_from_pdf
+
+    stream = io.BytesIO()
+    pdf = canvas.Canvas(stream, pageCompression=1, invariant=1)
+    pdf.drawString(72, 720, "Due Diligence Questionnaire")
+    pdf.drawString(72, 700, "Management Fee: 1.25%")
+    pdf.save()
+    pdf_bytes = stream.getvalue()
+    assert b"/FlateDecode" in pdf_bytes
+    visible = visible_text_from_pdf(pdf_bytes)
+    assert classify_doc_type(visible) is DocumentType.DDQ
+
+
+def test_classifier_pptx_visible_ddq_title_ignores_zip_metadata(tmp_path: Path) -> None:
+    from inv_man_intake.extraction.providers.pptx_primary import visible_text_from_pptx
+
+    source = (
+        Path(__file__).resolve().parents[2]
+        / "tests"
+        / "fixtures"
+        / "extraction"
+        / "harborline_strategy_review.pptx"
+    )
+    target = tmp_path / "ddq-metadata.pptx"
+    custom_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties">'
+        '<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="routing">'
+        "<vt:lpwstr>ddq</vt:lpwstr></property></Properties>"
+    )
+    with ZipFile(source) as original, ZipFile(target, "w") as updated:
+        for info in original.infolist():
+            updated.writestr(info, original.read(info.filename))
+        updated.writestr("docProps/custom.xml", custom_xml)
+    deck_bytes = target.read_bytes()
+    assert b"ddq" in deck_bytes
+    visible_before = visible_text_from_pptx(source.read_bytes())
+    visible_after = visible_text_from_pptx(deck_bytes)
+    assert visible_before == visible_after
+    assert classify_doc_type(visible_after) is not DocumentType.DDQ
+
+    titled = _pptx_with_title_slide(
+        source, tmp_path / "ddq-title.pptx", "Due Diligence Questionnaire"
+    )
+    titled_visible = visible_text_from_pptx(titled.read_bytes())
+    assert classify_doc_type(titled_visible) is DocumentType.DDQ
+
+
+def _pptx_with_title_slide(source: Path, target: Path, title: str) -> Path:
+    from xml.sax.saxutils import escape
+
+    slide = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+        "<p:cSld><p:spTree><p:sp><p:txBody><a:bodyPr/>"
+        f"<a:p><a:r><a:t>{escape(title)}</a:t></a:r></a:p>"
+        "</p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+    )
+    with ZipFile(source) as original, ZipFile(target, "w") as updated:
+        for info in original.infolist():
+            data = original.read(info.filename)
+            if info.filename == "ppt/presentation.xml":
+                data = data.replace(
+                    b"</p:sldIdLst>", b'<p:sldId id="258" r:id="rId3"/></p:sldIdLst>'
+                )
+            elif info.filename == "ppt/_rels/presentation.xml.rels":
+                data = data.replace(
+                    b"</Relationships>",
+                    b'<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" '
+                    b'Target="slides/slide3.xml"/></Relationships>',
+                )
+            updated.writestr(info, data)
+        updated.writestr("ppt/slides/slide3.xml", slide)
+    return target
 
 
 def test_classifier_handles_specific_document_types_without_ambiguous_matches() -> None:

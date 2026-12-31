@@ -212,6 +212,16 @@ class PptxPrimaryExtractionProvider:
         return lines
 
     @classmethod
+    def visible_text(cls, content: bytes) -> str:
+        """Return slide text used for field parsing without persisting deck bytes or text."""
+
+        try:
+            slides = cls.ordered_slides(content)
+        except UnsupportedDocumentFormatError:
+            return ""
+        return "\n".join(slide.text for slide in slides if slide.text.strip())
+
+    @classmethod
     def ordered_slides(cls, content: bytes) -> tuple[OrderedPptxSlide, ...]:
         """Read PowerPoint slides once in displayed presentation order."""
 
@@ -330,3 +340,9 @@ def read_ordered_pptx_slides(content: bytes) -> tuple[OrderedPptxSlide, ...]:
     """Read PowerPoint slides in displayed presentation order."""
 
     return PptxPrimaryExtractionProvider.ordered_slides(content)
+
+
+def visible_text_from_pptx(content: bytes) -> str:
+    """Return slide text used for field parsing without persisting deck bytes or text."""
+
+    return PptxPrimaryExtractionProvider.visible_text(content)

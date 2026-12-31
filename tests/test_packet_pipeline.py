@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import io
 from dataclasses import replace
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
 
 import inv_man_intake.packet
+from inv_man_intake.extraction.doc_type import DocumentType, classify_doc_type
 from inv_man_intake.extraction.providers.base import ExtractedDocumentResult, ExtractedField
 from inv_man_intake.extraction.service import DefaultExtractionService, ProviderTransportBackend
 from inv_man_intake.intake.standard_elements import load_standard_element_library
 from inv_man_intake.packet import PacketFile, ingest_packet
+from tests.conftest import ensure_extraction_doc_lineage
 
 
 def test_multi_doc_packet_assembles_profile_and_reconciles() -> None:
@@ -389,6 +393,102 @@ def test_packet_accepts_provider_confidence_boundaries(confidence: float) -> Non
         standard_library=_library_for_doc_type("deck"),
     )
     assert profile.scores["extraction_confidence"] == confidence
+
+
+def test_packet_classification_content_uses_visible_pdf_text(tmp_path: Path) -> None:
+    ensure_extraction_doc_lineage()
+    from pypdf import PdfReader, PdfWriter
+
+    from inv_man_intake.packet import PacketFile, _classification_content
+
+    fixture = Path("tests/fixtures/extraction/summit_arc_investment_update_conforming.pdf")
+    base_bytes = fixture.read_bytes()
+    reader = PdfReader(io.BytesIO(base_bytes))
+    writer = PdfWriter()
+    for page in reader.pages:
+        writer.add_page(page)
+    writer.add_metadata({"/Subject": "hidden ddq routing marker"})
+    marked = io.BytesIO()
+    writer.write(marked)
+    extraction = ExtractedDocumentResult(
+        source_doc_id="deck",
+        provider_name="packet-test",
+        fields=(),
+    )
+    baseline = _classification_content(
+        packet_file=PacketFile(document_id="deck", content=base_bytes, filename="deck.pdf"),
+        extraction=extraction,
+    )
+    hidden = _classification_content(
+        packet_file=PacketFile(
+            document_id="deck",
+            content=marked.getvalue(),
+            filename="deck.pdf",
+        ),
+        extraction=extraction,
+    )
+    assert baseline == hidden
+    assert "ddq" not in "\n".join(hidden).casefold()
+
+
+def test_packet_classification_content_classifies_visible_pptx_title(tmp_path: Path) -> None:
+    from xml.sax.saxutils import escape
+
+    from inv_man_intake.packet import PacketFile, _classification_content
+
+    source = Path("tests/fixtures/extraction/harborline_strategy_review.pptx")
+    target = tmp_path / "ddq-title.pptx"
+    slide = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+        "<p:cSld><p:spTree><p:sp><p:txBody><a:bodyPr/>"
+        "<a:p><a:r><a:t>Due Diligence Questionnaire</a:t></a:r></a:p>"
+        "</p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+    )
+    metadata_slide = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+        "<p:cSld><p:spTree><p:sp><p:txBody><a:bodyPr/>"
+        f"<a:p><a:r><a:t>{escape('fund addqm routing')}</a:t></a:r></a:p>"
+        "</p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+    )
+    with ZipFile(source) as original, ZipFile(target, "w") as updated:
+        for info in original.infolist():
+            data = original.read(info.filename)
+            if info.filename == "ppt/presentation.xml":
+                data = data.replace(
+                    b"</p:sldIdLst>",
+                    b'<p:sldId id="258" r:id="rId3"/><p:sldId id="259" r:id="rId4"/></p:sldIdLst>',
+                )
+            elif info.filename == "ppt/_rels/presentation.xml.rels":
+                data = data.replace(
+                    b"</Relationships>",
+                    b'<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" '
+                    b'Target="slides/slide3.xml"/>'
+                    b'<Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" '
+                    b'Target="slides/slide4.xml"/></Relationships>',
+                )
+            updated.writestr(info, data)
+        updated.writestr("ppt/slides/slide3.xml", slide)
+        updated.writestr("ppt/slides/slide4.xml", metadata_slide)
+
+    extraction = ExtractedDocumentResult(
+        source_doc_id="deck",
+        provider_name="packet-test",
+        fields=(),
+    )
+    titled = _classification_content(
+        packet_file=PacketFile(
+            document_id="deck",
+            content=target.read_bytes(),
+            filename="manager-deck.pptx",
+        ),
+        extraction=extraction,
+    )
+    assert classify_doc_type(titled) is DocumentType.DDQ
+    assert classify_doc_type(("fund addqm routing",)) is DocumentType.UNKNOWN
 
 
 class _PacketProvider:

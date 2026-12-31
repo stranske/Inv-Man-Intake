@@ -645,8 +645,7 @@ def _run_pipeline_stages(
                     )
     if not primary_runs:
         raise primary_failures[0][1]
-    primary_content = primary_runs[0][1]
-    extraction_result = primary_runs[0][2]
+    primary_plan, primary_content, extraction_result = primary_runs[0]
     reconciliation = _primary_reconciliation(primary_runs)
 
     # Smoke bundles name synthetic DOCX/EML secondaries that are not checked in, so only
@@ -695,7 +694,14 @@ def _run_pipeline_stages(
             DEFAULT_THRESHOLD_CONFIG_PATH
         )
         threshold_key_fields, threshold_profile_config = select_threshold_profile(
-            document_type=classify_doc_type(primary_content),
+            document_type=classify_doc_type(
+                _primary_doc_type_content(
+                    file_name=primary_plan.document.file_name,
+                    content=primary_content,
+                    smoke_mode=smoke_mode,
+                    ordered_slides=pptx_slides_by_doc.get(primary_plan.document.document_id),
+                )
+            ),
             key_fields=(
                 "strategy.asset_class",
                 "terms.management_fee",
@@ -1041,7 +1047,9 @@ def _run_pipeline_stages(
         review_queue_outcome=(
             getattr(queue_assignment, "owner_role", "none")
             if smoke_mode
-            else "pending_triage" if queue_items else "none"
+            else "pending_triage"
+            if queue_items
+            else "none"
         ),
         artifact_refs=(
             f"artifact:packages/{record.package_id}/metadata.json",
@@ -1881,6 +1889,34 @@ class _PdfAnnualReturnObservation:
     snippet: str | None
 
 
+def _primary_doc_type_content(
+    *,
+    file_name: str,
+    content: bytes | str,
+    smoke_mode: bool,
+    ordered_slides: Sequence[OrderedPptxSlide] | None = None,
+) -> str | bytes | tuple[str, ...]:
+    """Build classifier input from visible extractor text plus filename cues."""
+
+    filename = file_name.casefold()
+    filename_cue = (Path(file_name).name,) if file_name else ()
+    if filename.endswith(".pptx"):
+        if ordered_slides is not None:
+            visible = "\n".join(slide.text for slide in ordered_slides if slide.text.strip())
+        else:
+            from inv_man_intake.extraction.providers.pptx_primary import visible_text_from_pptx
+
+            visible = visible_text_from_pptx(content if isinstance(content, bytes) else b"")
+        return (visible, *filename_cue)
+    if filename.endswith(".pdf") and isinstance(content, bytes):
+        from inv_man_intake.extraction.providers.doc_lineage_adapter import visible_text_from_pdf
+
+        visible = visible_text_from_pdf(content)
+        if visible.strip() or not smoke_mode:
+            return (visible, *filename_cue)
+    return content
+
+
 def _extract_pdf_text_pages(content: bytes) -> list[str]:
     """Return 1-indexed page texts from PDF bytes, falling back cleanly if unreadable."""
     try:
@@ -2380,9 +2416,9 @@ def _ooxml_zip_kind(content: bytes) -> str:
     return "zip"
 
 
-def _fixture_performance_series() -> (
-    tuple[PerformancePayload, PerformanceSeries, PerformanceSeries]
-):
+def _fixture_performance_series() -> tuple[
+    PerformancePayload, PerformanceSeries, PerformanceSeries
+]:
     xlsx = PerformanceSeries(
         "monthly",
         (
