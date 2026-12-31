@@ -16,7 +16,7 @@ from inv_man_intake.run import run_pipeline
 
 _FIXTURE_ROOT = Path(__file__).resolve().parents[1] / "fixtures" / "real_documents"
 _REFERENCE_EMIT_FACTS_SHA256 = "10a893ac037e424b8662d011f9265fb12b1703526aaee9bb75f08057731d73a3"
-_REAL_EMIT_FACTS_SHA256 = "d1d1d1e2640929689adfb24ac2e8adb5de55ab5e85ff5cf59e22f4a695af902c"
+_REAL_EMIT_FACTS_SHA256 = "6ed3925d68235aa5c73c00428360e71c6d32c9c23d5039f812523ce319b55f9d"
 # Every test here except the source-integrity check runs production PDF extraction.
 _NEEDS_EXTRACTION = pytest.mark.usefixtures("production_extraction_extra")
 
@@ -81,13 +81,13 @@ def _stage_stepped_fee_bundle(tmp_path: Path) -> Path:
     return bundle_path
 
 
-def _assert_nj_bpea_ix_fee_fact(output_dir: Path) -> None:
-    """Shared gate for ``test_nj_bpea_ix_memo_gives_one_fee_fact`` and deliberate-break checks."""
+def _assert_nj_bpea_ix_fee_facts(output_dir: Path) -> None:
+    """Shared gate for NJ BPEA IX fee schedule assertions and deliberate-break checks."""
 
     (source,) = json.loads((_FIXTURE_ROOT / "SOURCES.json").read_text(encoding="utf-8"))
     fee_facts = _management_fee_facts(output_dir)
-    assert len(fee_facts) == 1
-    (fact,) = fee_facts
+    assert len(fee_facts) == 2
+    fee_facts.sort(key=lambda fact: int(fact["step"]))
     expected = json.loads(
         (_FIXTURE_ROOT / "nj_bpea_ix.expected_facts.json").read_text(encoding="utf-8")
     )
@@ -100,9 +100,15 @@ def _assert_nj_bpea_ix_fee_fact(output_dir: Path) -> None:
             "as_reported_value": fact["as_reported_value"],
             "as_of": fact["as_of"],
         }
+        for fact in fee_facts
     ] == expected
-    assert fact["evidence"]["excerpt"] == "Management Fee: 1.70%"
-    assert fact["document_id"] == f"document:{source['sha256']}"
+    by_step = {int(fact["step"]): fact for fact in fee_facts}
+    assert by_step[0]["step_label"] == "during the investment period"
+    assert by_step[1]["step_label"] == "thereafter"
+    assert by_step[0]["variable_id"] != by_step[1]["variable_id"]
+    assert "capital commitments" in by_step[0]["evidence"]["excerpt"]
+    assert "capital contributions" in by_step[1]["evidence"]["excerpt"]
+    assert by_step[0]["document_id"] == by_step[1]["document_id"] == f"document:{source['sha256']}"
 
 
 @_NEEDS_EXTRACTION
@@ -165,11 +171,11 @@ def test_stepped_fee_flat_control_still_emits_one_unstepped_fact(tmp_path: Path)
 
 
 @_NEEDS_EXTRACTION
-def test_nj_bpea_ix_memo_gives_one_fee_fact(tmp_path: Path) -> None:
+def test_nj_bpea_ix_memo_gives_two_fee_schedule_facts(tmp_path: Path) -> None:
     bundle_path = _stage_nj_memo_bundle(tmp_path)
     output_dir = tmp_path / "out"
     run_pipeline(bundle_path, output_dir=output_dir)
-    _assert_nj_bpea_ix_fee_fact(output_dir)
+    _assert_nj_bpea_ix_fee_facts(output_dir)
 
 
 def test_committed_real_document_matches_sources() -> None:
@@ -195,10 +201,15 @@ def test_acceptance_bash_emit_real_document_run_exit_and_fee(tmp_path: Path) -> 
     )
     assert completed.returncode == 0, (completed.stdout, completed.stderr)
     fee_facts = _management_fee_facts(out_dir)
-    assert len(fee_facts) == 1
-    (fact,) = fee_facts
-    assert fact["value"] == 0.017
-    assert fact["entity_ref"] == "fund:bpea_private_equity_fund_ix"
+    assert len(fee_facts) == 2
+    fee_facts.sort(key=lambda fact: int(fact["step"]))
+    assert fee_facts[0]["value"] == 0.017
+    assert fee_facts[1]["value"] == 0.0135
+    assert (
+        fee_facts[0]["entity_ref"]
+        == fee_facts[1]["entity_ref"]
+        == ("fund:bpea_private_equity_fund_ix")
+    )
 
 
 @_NEEDS_EXTRACTION
@@ -217,10 +228,11 @@ def test_emit_real_document_run_script_is_deterministic(tmp_path: Path) -> None:
     fee_facts = [
         fact for fact in payload["facts"] if fact["ontology_key"] == "fees.management_fee_rate"
     ]
-    assert len(fee_facts) == 1
-    (fact,) = fee_facts
-    assert fact["value"] == 0.017
-    assert fact["entity_ref"] == "fund:bpea_private_equity_fund_ix"
+    assert len(fee_facts) == 2
+    fee_facts.sort(key=lambda fact: int(fact["step"]))
+    assert fee_facts[0]["value"] == 0.017
+    assert fee_facts[1]["value"] == 0.0135
+    assert fee_facts[0]["entity_ref"] == "fund:bpea_private_equity_fund_ix"
 
 
 @_NEEDS_EXTRACTION
@@ -229,7 +241,7 @@ def test_emit_real_document_run_script_matches_expected_facts(tmp_path: Path) ->
 
     out_dir = tmp_path / "emit"
     _emit_real_document_run(out_dir)
-    _assert_nj_bpea_ix_fee_fact(out_dir)
+    _assert_nj_bpea_ix_fee_facts(out_dir)
 
 
 @_NEEDS_EXTRACTION
@@ -284,7 +296,7 @@ def test_nj_bpea_ix_memo_fee_pattern_deliberate_break_and_restore(
     bundle_path = _stage_nj_memo_bundle(tmp_path)
     baseline_out = tmp_path / "baseline"
     run_pipeline(bundle_path, output_dir=baseline_out)
-    assert len(_management_fee_facts(baseline_out)) == 1
+    assert len(_management_fee_facts(baseline_out)) == 2
 
     original_pdf_patterns = pdf_primary_provider.PdfPrimaryExtractionProvider._PATTERNS
     pdf_only_break = tuple(
@@ -302,7 +314,7 @@ def test_nj_bpea_ix_memo_fee_pattern_deliberate_break_and_restore(
     )
     pdf_break_out = tmp_path / "pdf_primary_only_break"
     run_pipeline(bundle_path, output_dir=pdf_break_out)
-    assert len(_management_fee_facts(pdf_break_out)) == 1
+    assert len(_management_fee_facts(pdf_break_out)) == 2
 
     monkeypatch.setattr(
         pdf_primary_provider.PdfPrimaryExtractionProvider,
@@ -324,18 +336,21 @@ def test_nj_bpea_ix_memo_fee_pattern_deliberate_break_and_restore(
         "_PATTERNS",
         broken_patterns,
     )
+    original_parse_schedule = primary_provider.parse_management_fee_schedule
+    monkeypatch.setattr(primary_provider, "parse_management_fee_schedule", lambda _text: None)
 
     broken_out = tmp_path / "broken"
     run_pipeline(bundle_path, output_dir=broken_out)
     assert _management_fee_facts(broken_out) == []
     with pytest.raises(AssertionError):
-        _assert_nj_bpea_ix_fee_fact(broken_out)
+        _assert_nj_bpea_ix_fee_facts(broken_out)
 
     monkeypatch.setattr(
         primary_provider.PrimaryRegexExtractionProvider,
         "_PATTERNS",
         original_patterns,
     )
+    monkeypatch.setattr(primary_provider, "parse_management_fee_schedule", original_parse_schedule)
     restored_out = tmp_path / "restored"
     run_pipeline(bundle_path, output_dir=restored_out)
-    _assert_nj_bpea_ix_fee_fact(restored_out)
+    _assert_nj_bpea_ix_fee_facts(restored_out)

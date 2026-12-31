@@ -7,6 +7,8 @@
     "bytes": 876067,
     "page_index": 3,
     "fee_sentence": "Management Fee: 1.70% of capital commitments during the investment period (subject to first close and volume discounts) Thereafter, 1.35% of capital contributions used to fund the cost of, and which remain invested in, portfolio investments.",
+    "facts_json_sha256": "6ed3925d68235aa5c73c00428360e71c6d32c9c23d5039f812523ce319b55f9d",
+    "facts_json_sha256_note": "2026-12-30 issue #1247: second management-fee schedule step; Manager-Mosaic pins the prior digest d1d1d1e2… until updated separately.",
     "terms_url": "https://www.nj.gov/nj/legal.shtml"
   }
 ]
