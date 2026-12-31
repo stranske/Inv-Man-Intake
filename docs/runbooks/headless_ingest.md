@@ -215,6 +215,9 @@ Every registered document is processed and reported; none is silently dropped.
 | `status` | `analysed`, `review_required`, `unavailable`, or `not_processed` (smoke fixture only). |
 | `reason` | Why it has that status (see below). |
 | `field_count` | Extracted field count for an analysed primary, else `null`. |
+| `pages_with_text` | For a Doc-Lineage primary, the count of PDF pages that yielded readable text (native text layer plus OCR); excludes unreadable pages. Else `null`. |
+| `text_basis` | For a Doc-Lineage primary, `native`, `ocr`, or `mixed` according to how those readable pages were obtained; `null` when no page yielded readable text. Else `null`. |
+| `pages_unreadable` | For a Doc-Lineage primary routed to review, how many pages Doc-Lineage could not read; else `0` when every page was readable, else `null`. |
 | `queue_item_id` | The document's `validation-queue.json` item, else `null`. |
 
 Status rules:

@@ -39,6 +39,7 @@ from inv_man_intake.extraction.cross_check import CrossCheckReport, cross_check_
 from inv_man_intake.extraction.doc_type import classify_doc_type
 from inv_man_intake.extraction.orchestrator import ExtractionOrchestrator
 from inv_man_intake.extraction.providers.base import ExtractedDocumentResult
+from inv_man_intake.extraction.providers.doc_lineage_adapter import DocumentTextCoverage
 from inv_man_intake.extraction.service import (
     build_legacy_pdf_fixture_service,
     build_pyodide_light_service,
@@ -247,6 +248,9 @@ class DocumentDisposition:
     status: str
     reason: str
     field_count: int | None = None
+    pages_with_text: int | None = None
+    text_basis: str | None = None
+    pages_unreadable: int | None = None
     queue_item_id: str | None = None
 
     def to_json(self) -> dict[str, Any]:
@@ -257,6 +261,9 @@ class DocumentDisposition:
             "status": self.status,
             "reason": self.reason,
             "field_count": self.field_count,
+            "pages_with_text": self.pages_with_text,
+            "text_basis": self.text_basis,
+            "pages_unreadable": self.pages_unreadable,
             "queue_item_id": self.queue_item_id,
         }
 
@@ -1502,7 +1509,7 @@ def _document_dispositions(
 ) -> tuple[DocumentDisposition, ...]:
     """Give every registered document exactly one explicit disposition."""
     extracted = {plan.document.document_id: result for plan, _, result in primary_runs}
-    failed = {plan.document.document_id for plan, _ in primary_failures}
+    failed = {plan.document.document_id: failure for plan, failure in primary_failures}
     queue_ids: dict[str, str] = {}
     for item in queue_items:
         if item.document_id is not None:
@@ -1511,11 +1518,24 @@ def _document_dispositions(
     for plan in document_plans:
         document_id = plan.document.document_id
         field_count = None
+        pages_with_text = None
+        text_basis = None
+        pages_unreadable = None
         if plan.role == ROLE_PRIMARY and document_id in extracted:
             status, reason = STATUS_ANALYSED, "primary_extracted"
             field_count = len(extracted[document_id].fields)
+            coverage = getattr(extracted[document_id], "coverage", None)
+            if isinstance(coverage, DocumentTextCoverage):
+                pages_with_text = coverage.pages_with_text
+                text_basis = coverage.text_basis
+                pages_unreadable = coverage.pages_unreadable
         elif plan.role == ROLE_PRIMARY and document_id in failed:
             status, reason = STATUS_REVIEW_REQUIRED, INCOMPLETE_EXTRACTION_DISPOSITION
+            failure_coverage = failed[document_id].text_coverage
+            if failure_coverage is not None:
+                pages_with_text = failure_coverage.pages_with_text
+                text_basis = failure_coverage.text_basis
+                pages_unreadable = failure_coverage.pages_unreadable
         elif plan.role == ROLE_PERFORMANCE_WORKBOOK and performance_available:
             status, reason = STATUS_ANALYSED, plan.reason
         elif plan.role == ROLE_PERFORMANCE_WORKBOOK:
@@ -1532,10 +1552,34 @@ def _document_dispositions(
                 status=status,
                 reason=reason,
                 field_count=field_count,
+                pages_with_text=pages_with_text,
+                text_basis=text_basis,
+                pages_unreadable=pages_unreadable,
                 queue_item_id=queue_ids.get(document_id),
             )
         )
     return tuple(dispositions)
+
+
+def _text_coverage_from_escalation_payload(
+    payload: dict[str, Any],
+) -> DocumentTextCoverage | None:
+    raw = payload.get("text_coverage")
+    if not isinstance(raw, dict):
+        return None
+    basis = raw.get("text_basis")
+    if basis is not None and basis not in ("native", "ocr", "mixed"):
+        return None
+    try:
+        return DocumentTextCoverage(
+            pages_with_text=int(raw["pages_with_text"]),
+            text_basis=basis,
+            pages_with_text_layer=int(raw["pages_with_text_layer"]),
+            pages_recognized=int(raw["pages_recognized"]),
+            pages_unreadable=int(raw["pages_unreadable"]),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 class ExtractionReviewRequiredError(ValueError):
@@ -1553,12 +1597,14 @@ class ExtractionReviewRequiredError(ValueError):
         escalation_route: str | None,
         escalation_reason: str | None,
         errors: tuple[str, ...],
+        text_coverage: DocumentTextCoverage | None = None,
     ) -> None:
         self.file_name = file_name
         self.disposition = INCOMPLETE_EXTRACTION_DISPOSITION
         self.escalation_route = escalation_route
         self.escalation_reason = escalation_reason
         self.errors = errors
+        self.text_coverage = text_coverage
         detail = "; ".join(errors) or escalation_reason or "extraction-unresolved"
         super().__init__(
             f"{INCOMPLETE_EXTRACTION_DISPOSITION}: primary document extraction for "
@@ -1612,12 +1658,13 @@ def _run_extraction_smoke(
         payload["ordered_slides"] = ordered_slides
     result = orchestrator.run(payload, trace_context=trace_context)
     if not result.resolved:
-        payload = result.escalation_payload or {}
+        escalation_payload = result.escalation_payload or {}
         raise ExtractionReviewRequiredError(
             file_name=primary_file_name,
             escalation_route=result.escalation_route,
             escalation_reason=result.escalation_reason,
-            errors=tuple(str(error) for error in payload.get("errors", ())),
+            errors=tuple(str(error) for error in escalation_payload.get("errors", ())),
+            text_coverage=_text_coverage_from_escalation_payload(escalation_payload),
         )
     if result.provider_used != service.backend_name or result.data is None:
         raise ValueError(f"primary document extraction unavailable for {primary_file_name!r}")

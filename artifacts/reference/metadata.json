@@ -6,34 +6,42 @@
         "document_id": "pkg_pdf_mixed_001:doc:0",
         "field_count": 5,
         "file_name": "summit_arc_investment_update.pdf",
+        "pages_unreadable": 0,
+        "pages_with_text": 5,
         "queue_item_id": null,
         "reason": "primary_extracted",
         "role": "primary",
-        "status": "analysed"
+        "status": "analysed",
+        "text_basis": "native"
       },
       "document_id": "pkg_pdf_mixed_001:doc:0",
       "file_hash": "31b74f7a9b0643538362ccf886dddac2c160216a8a76b1fcdc411df9869477f4",
       "file_name": "summit_arc_investment_update.pdf",
       "fund_id": "fund_summit_arc_special_situations",
       "received_at": "2026-03-04T08:20:00+00:00",
-      "source_channel": "internal_forward"
+      "source_channel": "internal_forward",
+      "source_ref": "email:fwd-7421"
     },
     {
       "disposition": {
         "document_id": "pkg_pdf_mixed_001:doc:1",
         "field_count": null,
         "file_name": "summit_arc_track_record.xlsx",
+        "pages_unreadable": null,
+        "pages_with_text": null,
         "queue_item_id": null,
         "reason": "performance_unavailable",
         "role": "performance_workbook",
-        "status": "unavailable"
+        "status": "unavailable",
+        "text_basis": null
       },
       "document_id": "pkg_pdf_mixed_001:doc:1",
       "file_hash": "28f02954c37c45aac0d28980175fb307336adf364f3ff033515557c010c60d9e",
       "file_name": "summit_arc_track_record.xlsx",
       "fund_id": "fund_summit_arc_special_situations",
       "received_at": "2026-03-04T08:20:00+00:00",
-      "source_channel": "internal_forward"
+      "source_channel": "internal_forward",
+      "source_ref": "email:fwd-7421"
     }
   ],
   "file_count": 2,

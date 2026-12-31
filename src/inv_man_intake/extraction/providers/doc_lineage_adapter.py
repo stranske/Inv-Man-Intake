@@ -8,8 +8,9 @@ import tempfile
 import warnings
 from collections import OrderedDict
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from inv_man_intake.extraction.providers.base import (
     ExtractedDocumentResult,
@@ -65,6 +66,48 @@ def remember_classifier_visible_pdf_text(content: bytes, text: str) -> None:
     _CLASSIFIER_VISIBLE_BY_DIGEST.move_to_end(digest)
     while len(_CLASSIFIER_VISIBLE_BY_DIGEST) > _CLASSIFIER_VISIBLE_MAX:
         _CLASSIFIER_VISIBLE_BY_DIGEST.popitem(last=False)
+
+
+@dataclass(frozen=True)
+class DocumentTextCoverage:
+    """Measured PDF text basis and page counts for disposition reporting."""
+
+    pages_with_text: int
+    text_basis: Literal["native", "ocr", "mixed"] | None
+    pages_with_text_layer: int
+    pages_recognized: int
+    pages_unreadable: int
+
+
+@dataclass(frozen=True)
+class DocLineageExtractedDocumentResult(ExtractedDocumentResult):  # type: ignore[misc]
+    """Doc-Lineage extraction result carrying upstream page coverage."""
+
+    coverage: DocumentTextCoverage | None = None
+
+
+def document_text_coverage_from_upstream(coverage: Any) -> DocumentTextCoverage:
+    """Map Doc-Lineage coverage counters to interoperability text-basis fields."""
+
+    native = int(coverage.pages_with_text_layer)
+    recognized = int(coverage.pages_recognized)
+    unreadable = int(coverage.pages_unreadable)
+    pages_with_text = native + recognized
+    if pages_with_text == 0:
+        basis: Literal["native", "ocr", "mixed"] | None = None
+    elif native and recognized:
+        basis = "mixed"
+    elif recognized:
+        basis = "ocr"
+    else:
+        basis = "native"
+    return DocumentTextCoverage(
+        pages_with_text=pages_with_text,
+        text_basis=basis,
+        pages_with_text_layer=native,
+        pages_recognized=recognized,
+        pages_unreadable=unreadable,
+    )
 
 
 def visible_text_from_document_spans(document: Any) -> str:
@@ -235,10 +278,12 @@ class DocLineageExtractionProvider:
                 )
             span_index += 1
 
-        result = ExtractedDocumentResult(
+        text_coverage = document_text_coverage_from_upstream(document.coverage)
+        result = DocLineageExtractedDocumentResult(
             source_doc_id=source_doc_id,
             provider_name=self.name,
             fields=tuple(fields),
+            coverage=text_coverage,
         )
         validate_extracted_document_result(result)
         if document.coverage.pages_unreadable:
@@ -269,8 +314,11 @@ def visible_text_from_pdf(content: bytes) -> str:
 
 
 __all__ = [
+    "DocLineageExtractedDocumentResult",
     "DocLineageExtractionProvider",
+    "DocumentTextCoverage",
     "IncompleteExtractionError",
+    "document_text_coverage_from_upstream",
     "classifier_visible_pdf_text_if_cached",
     "remember_classifier_visible_pdf_text",
     "visible_text_from_document_spans",

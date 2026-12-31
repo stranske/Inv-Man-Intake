@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 from inv_man_intake.extraction.orchestrator import (
     ExtractionFailedError,
     ExtractionOrchestrator,
     RetryPolicy,
 )
 from inv_man_intake.extraction.providers.base import ExtractedDocumentResult, ExtractedField
+from inv_man_intake.extraction.providers.doc_lineage_adapter import IncompleteExtractionError
 from inv_man_intake.observability import InMemoryTraceSink, Tracer
 
 
@@ -93,6 +96,47 @@ def test_primary_failure_retries_once_with_fallback() -> None:
             "correlation_id": None,
         }
     ]
+
+
+def test_incomplete_extraction_attempts_fallback_and_records_coverage() -> None:
+    calls: list[str] = []
+    partial = ExtractedDocumentResult(
+        source_doc_id="doc-1",
+        provider_name="doc-lineage",
+        fields=(),
+    )
+    coverage = SimpleNamespace(
+        pages_with_text_layer=0,
+        pages_recognized=0,
+        pages_unreadable=1,
+    )
+
+    def primary(_: dict[str, object]) -> dict[str, object]:
+        calls.append("primary")
+        raise IncompleteExtractionError(coverage=coverage, partial_result=partial)
+
+    def fallback(_: dict[str, object]) -> dict[str, object]:
+        calls.append("fallback")
+        raise ExtractionFailedError("fallback failed")
+
+    orchestrator = ExtractionOrchestrator(
+        primary_name="doc-lineage",
+        primary_extractor=primary,
+        fallback_name="fallback-provider",
+        fallback_extractor=fallback,
+    )
+    result = orchestrator.run({"id": "INC-1"})
+
+    assert result.resolved is False
+    assert calls == ["primary", "fallback"]
+    assert result.escalation_payload is not None
+    assert result.escalation_payload["text_coverage"] == {
+        "pages_with_text": 0,
+        "text_basis": None,
+        "pages_with_text_layer": 0,
+        "pages_recognized": 0,
+        "pages_unreadable": 1,
+    }
 
 
 def test_guardrail_blocks_repeated_fallback_attempts() -> None:
