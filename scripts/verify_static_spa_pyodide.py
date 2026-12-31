@@ -244,9 +244,10 @@ _OBSERVER_INIT_SCRIPT = """() => {
         attributeFilter: ["data-packet-path"],
       });
     }
-    const profileList = document.getElementById("profile-list");
-    if (profileList) {
-      new MutationObserver(bump).observe(profileList, { childList: true, subtree: true });
+    const coverageTable = document.getElementById("coverage-table");
+    if (coverageTable) {
+      const coverageBody = coverageTable.querySelector("tbody") || coverageTable;
+      new MutationObserver(bump).observe(coverageBody, { childList: true, subtree: true });
     }
   }
   return window.__VERIFY_PACKET_RENDER_GENERATION__;
@@ -659,7 +660,7 @@ def main(argv: list[str] | None = None) -> int:
             browser_channel=browser_channel,
             offline=False,
         )
-    except RuntimeError as exc:
+    except Exception as exc:
         _, log_path = build_artifact_paths((args.repo_root / args.output_dir).resolve())
         write_failure_receipt = True
         if log_path.is_file():
