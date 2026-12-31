@@ -60,6 +60,19 @@ _MANAGEMENT_FEE_SCHEDULE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Staff-memo bullet: basis before ``during the investment period``, then ``Thereafter,`` tier-two.
+_MANAGEMENT_FEE_SCHEDULE_BASIS_TRANSITION_RE = re.compile(
+    r"management\s+fee\s*[:\-]?\s*"
+    r"(?P<rate1>[0-9]+(?:\.[0-9]+)?%)\s+"
+    r"of\s+capital\s+commitments\s+"
+    r"during\s+the\s+investment\s+period"
+    r"(?:\s*\([^)]*\))?\s+"
+    r"(?P<label2>thereafter|afterward),?\s+"
+    r"(?P<rate2>[0-9]+(?:\.[0-9]+)?%)\s+"
+    r"of\s+(?P<basis2>capital\s+contributions\s+[^.\r\n]+?)(?=\.)",
+    re.IGNORECASE,
+)
+
 _MANAGEMENT_FEE_SCHEDULE_PARTIAL_RE = re.compile(
     r"management\s+fee\s*[:\-]?\s*"
     r"[0-9]+(?:\.[0-9]+)?%\s+"
@@ -220,24 +233,17 @@ def parse_management_fee_schedule_across_spans(
     return entries
 
 
-def parse_management_fee_schedule(text: str) -> tuple[ManagementFeeScheduleEntry, ...] | None:
-    """Parse an explicit two-tier management-fee schedule, or return ``None``."""
-
-    match = _MANAGEMENT_FEE_SCHEDULE_RE.search(text)
-    if match is None:
-        return None
-
+def _schedule_entries_from_match(
+    text: str, match: re.Match[str], *, label1_key: str, label2_key: str
+) -> tuple[ManagementFeeScheduleEntry, ...]:
     rate1 = match.group("rate1").strip()
-    label1 = match.group("label1").strip()
     rate2 = match.group("rate2").strip()
-    label2 = match.group("label2").strip()
-
     rate1_start = match.start("rate1")
-    rate1_end = _trim_schedule_label_end(text, match.start("label1"), match.end("label1"))
+    rate1_end = _trim_schedule_label_end(text, match.start(label1_key), match.end(label1_key))
     rate2_start = match.start("rate2")
-    rate2_end = _trim_schedule_label_end(text, match.start("label2"), match.end("label2"))
-    label1 = text[match.start("label1") : rate1_end].strip()
-    label2 = text[match.start("label2") : rate2_end].strip()
+    rate2_end = _trim_schedule_label_end(text, match.start(label2_key), match.end(label2_key))
+    label1 = text[match.start(label1_key) : rate1_end].strip()
+    label2 = text[match.start(label2_key) : rate2_end].strip()
 
     return (
         ManagementFeeScheduleEntry(
@@ -252,6 +258,47 @@ def parse_management_fee_schedule(text: str) -> tuple[ManagementFeeScheduleEntry
             step_index=1,
             step_label=label2,
             rate=rate2,
+            snippet=text[rate2_start:rate2_end].strip(),
+            char_start=rate2_start,
+            char_end=rate2_end,
+        ),
+    )
+
+
+def parse_management_fee_schedule(text: str) -> tuple[ManagementFeeScheduleEntry, ...] | None:
+    """Parse an explicit two-tier management-fee schedule, or return ``None``."""
+
+    match = _MANAGEMENT_FEE_SCHEDULE_RE.search(text)
+    if match is not None:
+        return _schedule_entries_from_match(text, match, label1_key="label1", label2_key="label2")
+
+    basis_match = _MANAGEMENT_FEE_SCHEDULE_BASIS_TRANSITION_RE.search(text)
+    if basis_match is None:
+        return None
+
+    rate1_start = basis_match.start("rate1")
+    transition_start = basis_match.start("label2")
+    rate1_end = transition_start
+    while rate1_end > rate1_start and text[rate1_end - 1].isspace():
+        rate1_end -= 1
+    rate2_start = basis_match.start("rate2")
+    rate2_end = basis_match.end("basis2")
+    label1 = "during the investment period"
+    label2 = basis_match.group("label2").strip().rstrip(",").lower()
+
+    return (
+        ManagementFeeScheduleEntry(
+            step_index=0,
+            step_label=label1,
+            rate=basis_match.group("rate1").strip(),
+            snippet=text[rate1_start:rate1_end].strip(),
+            char_start=rate1_start,
+            char_end=rate1_end,
+        ),
+        ManagementFeeScheduleEntry(
+            step_index=1,
+            step_label=label2,
+            rate=basis_match.group("rate2").strip(),
             snippet=text[rate2_start:rate2_end].strip(),
             char_start=rate2_start,
             char_end=rate2_end,
