@@ -98,6 +98,29 @@ def _stepped_fee_split_page_pdf_bytes() -> bytes:
     return stream.getvalue()
 
 
+def _split_fee_native_then_ocr_pdf_bytes() -> bytes:
+    from reportlab.pdfgen import canvas
+
+    stream = BytesIO()
+    pdf = canvas.Canvas(stream)
+    pdf.drawString(72, 720, "Management Fee: 1.75% during the Commitment Period and")
+    pdf.showPage()
+    pdf.showPage()
+    pdf.save()
+    return stream.getvalue()
+
+
+def _split_fee_ocr_then_native_pdf_bytes() -> bytes:
+    from reportlab.pdfgen import canvas
+
+    stream = BytesIO()
+    pdf = canvas.Canvas(stream)
+    pdf.showPage()
+    pdf.drawString(72, 720, "1.25% thereafter")
+    pdf.save()
+    return stream.getvalue()
+
+
 def _stage_stepped_fee_bundle(tmp_path: Path) -> Path:
     bundle_path = stage_headless_reference_bundle(tmp_path)
     pdf_path = bundle_path.parent / "summit_arc_investment_update.pdf"
@@ -176,6 +199,84 @@ def test_stepped_fee_split_page_emits_both_tiers_with_page_locators(tmp_path: Pa
     assert by_step[1]["step_label"] == "thereafter"
     assert by_step[0]["evidence"]["locator"]["page"] == 0
     assert by_step[1]["evidence"]["locator"]["page"] == 1
+
+    rerun_dir = tmp_path / "rerun"
+    run_pipeline(bundle_path, output_dir=rerun_dir)
+    assert (output_dir / "facts.json").read_bytes() == (rerun_dir / "facts.json").read_bytes()
+
+
+@_NEEDS_EXTRACTION
+@pytest.mark.parametrize(
+    ("pdf_factory", "ocr_page_text", "expected_methods", "expected_text_basis"),
+    [
+        pytest.param(
+            _split_fee_native_then_ocr_pdf_bytes,
+            "1.25% thereafter",
+            ("text", "ocr"),
+            ("native", "ocr"),
+            id="native-then-ocr",
+        ),
+        pytest.param(
+            _split_fee_ocr_then_native_pdf_bytes,
+            "Management Fee: 1.75% during the Commitment Period and",
+            ("ocr", "text"),
+            ("ocr", "native"),
+            id="ocr-then-native",
+        ),
+    ],
+)
+def test_stepped_fee_split_page_mixed_source_emits_per_step_extraction_method(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pdf_factory,
+    ocr_page_text: str,
+    expected_methods: tuple[str, str],
+    expected_text_basis: tuple[str, str],
+) -> None:
+    from inv_man_intake.extraction.providers import doc_lineage_adapter
+
+    upstream = pytest.importorskip("doc_lineage.extract")
+    pytest.importorskip("pypdfium2")
+
+    class Recognizer:
+        def recognize(self, _image: object, *, rotation: int) -> str:
+            assert rotation == 0
+            return ocr_page_text
+
+    def extract(path: Path, **kwargs: object) -> object:
+        return upstream.extract(path, ocr_backend=Recognizer(), **kwargs)
+
+    provider_type = doc_lineage_adapter.DocLineageExtractionProvider
+
+    def _mixed_source_provider(
+        **_: object,
+    ) -> doc_lineage_adapter.DocLineageExtractionProvider:
+        return provider_type(
+            extractor=extract,
+            cache_factory=upstream.ExtractCache,
+        )
+
+    monkeypatch.setattr(
+        doc_lineage_adapter,
+        "DocLineageExtractionProvider",
+        _mixed_source_provider,
+    )
+
+    bundle_path = stage_headless_reference_bundle(tmp_path)
+    pdf_path = bundle_path.parent / "summit_arc_investment_update.pdf"
+    pdf_path.write_bytes(pdf_factory())
+    output_dir = tmp_path / "out"
+    run_pipeline(bundle_path, output_dir=output_dir)
+
+    fee_facts = _management_fee_facts(output_dir)
+    assert len(fee_facts) == 2
+    by_step = {int(fact["step"]): fact for fact in fee_facts}
+    assert by_step[0]["evidence"]["locator"]["page"] == 0
+    assert by_step[1]["evidence"]["locator"]["page"] == 1
+    assert by_step[0]["evidence"]["method"] == expected_methods[0]
+    assert by_step[1]["evidence"]["method"] == expected_methods[1]
+    assert by_step[0]["text_basis"] == expected_text_basis[0]
+    assert by_step[1]["text_basis"] == expected_text_basis[1]
 
     rerun_dir = tmp_path / "rerun"
     run_pipeline(bundle_path, output_dir=rerun_dir)

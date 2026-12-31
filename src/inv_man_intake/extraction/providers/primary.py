@@ -327,12 +327,14 @@ def build_management_fee_schedule_fields(
     *,
     source_doc_id: str,
     method: str,
+    methods: tuple[str, ...] | None = None,
     pages: tuple[int, ...] | None = None,
     locations: tuple[SourceLocation, ...] | None = None,
 ) -> list[ExtractedField]:
     fields: list[ExtractedField] = []
     for index, entry in enumerate(entries):
         page = pages[index] if pages is not None else 1
+        entry_method = methods[index] if methods is not None else method
         location = (
             locations[index]
             if locations is not None
@@ -345,7 +347,7 @@ def build_management_fee_schedule_fields(
                 confidence=0.82,
                 source_doc_id=source_doc_id,
                 source_page=page,
-                method=method,
+                method=entry_method,
                 location=location,
                 snippet=entry.snippet,
                 snippet_metadata=SnippetMetadata(
