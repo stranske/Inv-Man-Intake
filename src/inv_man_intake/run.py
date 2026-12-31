@@ -51,6 +51,7 @@ from inv_man_intake.emit.fact_file import (
     build_management_fee_fact,
     build_period_return_facts,
 )
+from inv_man_intake.emit.identity_map import IdentityResolver, filter_identity_map_to_native_id
 from inv_man_intake.emit.identity_refs import entity_identity_refs
 from inv_man_intake.extraction.confidence import ThresholdDecision, load_threshold_config
 from inv_man_intake.extraction.providers.base import ExtractedField, SnippetMetadata, SourceLocation
@@ -75,6 +76,8 @@ ARTIFACT_EXPLAINABILITY = "explainability.json"
 ARTIFACT_QUEUE = "validation-queue.json"
 ARTIFACT_FACTS = "facts.json"
 ARTIFACT_VISUALS = "visual-artifacts.json"
+ARTIFACT_IDENTITY_MAP_MANAGER = "identity-map-manager.json"
+ARTIFACT_IDENTITY_MAP_FUND = "identity-map-fund.json"
 NAMED_JSON_ARTIFACTS: tuple[str, ...] = (
     ARTIFACT_RUN,
     ARTIFACT_METADATA,
@@ -121,6 +124,9 @@ class RunResult:
     documents: list[dict[str, Any]] = field(default_factory=list)
     reconciliation: dict[str, Any] = field(default_factory=dict)
     visual_artifacts: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+    manager_identity_ref: str = ""
+    fund_identity_ref: str = ""
+    identity_maps: tuple[dict[str, Any], ...] = field(default_factory=tuple)
 
     def visual_artifacts_payload(self) -> dict[str, Any]:
         return {"count": len(self.visual_artifacts), "artifacts": list(self.visual_artifacts)}
@@ -128,7 +134,15 @@ class RunResult:
     def to_json(self) -> dict[str, Any]:
         """Return the run record as a JSON-serializable dictionary."""
 
-        identity_refs = list(entity_identity_refs(self.inputs["firm_id"], self.inputs["fund_id"]))
+        firm_id = self.inputs["firm_id"]
+        fund_id = self.inputs["fund_id"]
+        if self.manager_identity_ref and self.fund_identity_ref:
+            identity_refs = [self.manager_identity_ref, self.fund_identity_ref]
+        elif len(self.identity_maps) == 2:
+            resolver = IdentityResolver.from_maps(self.identity_maps[0], self.identity_maps[1])
+            identity_refs = list(entity_identity_refs(firm_id, fund_id, resolver=resolver))
+        else:
+            identity_refs = list(entity_identity_refs(firm_id, fund_id))
         asset_class = next(
             (field["value"] for field in self.fields if field["key"] == "strategy.asset_class"),
             None,
@@ -344,6 +358,24 @@ def _validate_distinct_bundle_basenames(file_bytes: Sequence[tuple[str, bytes]])
 
 def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
     record = cast(IngestRecord, artifacts.record)
+    identity_resolver, manager_map, fund_map = IdentityResolver.from_repository(
+        artifacts.core_repository,
+        published_at=record.created_at,
+    )
+    manager_identity_ref, fund_identity_ref = identity_resolver.entity_refs(
+        record.firm_id,
+        record.fund_id,
+    )
+    scoped_manager_map = filter_identity_map_to_native_id(
+        manager_map,
+        native_key="firm_id",
+        native_id=record.firm_id,
+    )
+    scoped_fund_map = filter_identity_map_to_native_id(
+        fund_map,
+        native_key="fund_id",
+        native_id=record.fund_id,
+    )
     score = cast(ScoreResult | None, artifacts.score)
     decision = cast(ThresholdDecision, artifacts.threshold_decision)
     trace_context = cast(TraceContext, artifacts.trace_context)
@@ -431,7 +463,7 @@ def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
     if fee_fields:
         primary_doc = artifacts.core_repository.get_document(extraction.source_doc_id)
         if primary_doc is not None:
-            _, fund_entity_ref = entity_identity_refs(record.firm_id, record.fund_id)
+            fund_entity_ref = fund_identity_ref
             for fee_field in sorted(
                 fee_fields,
                 key=lambda item: (
@@ -484,7 +516,7 @@ def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
                     "currency": row_meta.get("currency"),
                 }
             )
-        _, fund_entity_ref = entity_identity_refs(record.firm_id, record.fund_id)
+        fund_entity_ref = fund_identity_ref
         workbook_doc = artifacts.performance_workbook
         return_facts = build_period_return_facts(
             points=period_points,
@@ -498,7 +530,12 @@ def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
 
     # Mirror every hashed on-disk artifact in manifest.json (facts, source copy,
     # etc.) except manifest.json itself; see docs/contracts/run-contract-v1.md.
-    late_artifact_refs = [ARTIFACT_FACTS, ARTIFACT_VISUALS]
+    late_artifact_refs = [
+        ARTIFACT_FACTS,
+        ARTIFACT_VISUALS,
+        ARTIFACT_IDENTITY_MAP_MANAGER,
+        ARTIFACT_IDENTITY_MAP_FUND,
+    ]
     primary_doc = artifacts.core_repository.get_document(extraction.source_doc_id)
     if primary_doc is not None:
         late_artifact_refs.append(f"{SOURCE_DIR_NAME}/{Path(primary_doc.file_name).name}")
@@ -570,6 +607,9 @@ def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
         visual_artifacts=tuple(
             _visual_artifact_payload(item) for item in artifacts.visual_artifacts
         ),
+        manager_identity_ref=manager_identity_ref,
+        fund_identity_ref=fund_identity_ref,
+        identity_maps=(scoped_manager_map, scoped_fund_map),
     )
 
 
@@ -590,7 +630,15 @@ def _with_performance_report_return_facts(
         return result
 
     record = cast(IngestRecord, artifacts.record)
-    _, fund_entity_ref = entity_identity_refs(record.firm_id, record.fund_id)
+    if result.fund_identity_ref:
+        fund_entity_ref = result.fund_identity_ref
+    elif len(result.identity_maps) == 2:
+        fund_entity_ref = IdentityResolver.from_maps(
+            result.identity_maps[0],
+            result.identity_maps[1],
+        ).fund_ref(record.fund_id)
+    else:
+        fund_entity_ref = entity_identity_refs(record.firm_id, record.fund_id)[1]
     pdf_return_points: list[dict[str, Any]] = []
     pdf_warnings: list[str] = []
     # Only the first case-variant spelling is written to disk (see
@@ -880,8 +928,15 @@ def _write_run_artifacts(
         ARTIFACT_FACTS: build_fact_file(result.facts),
         ARTIFACT_VISUALS: result.visual_artifacts_payload(),
     }
+    if result.identity_maps:
+        manager_map, fund_map = result.identity_maps
+        named_json_payloads[ARTIFACT_IDENTITY_MAP_MANAGER] = manager_map
+        named_json_payloads[ARTIFACT_IDENTITY_MAP_FUND] = fund_map
     written: list[Path] = []
-    for name in NAMED_JSON_ARTIFACTS:
+    artifact_names = [*NAMED_JSON_ARTIFACTS]
+    if result.identity_maps:
+        artifact_names.extend((ARTIFACT_IDENTITY_MAP_MANAGER, ARTIFACT_IDENTITY_MAP_FUND))
+    for name in artifact_names:
         path = output_dir / name
         if name == ARTIFACT_QUEUE:
             write_validation_queue(path, artifacts.queue_items)

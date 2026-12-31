@@ -417,6 +417,114 @@ def test_production_run_emits_canonical_identity_refs(
         assert "[identity_refs/0]" in result.stderr
 
 
+def test_unicode_partner_runs_export_distinct_identity_refs(tmp_path: Path) -> None:
+    from tests.conftest import ensure_extraction_doc_lineage
+
+    ensure_extraction_doc_lineage()
+
+    def fact_entity_refs(facts_payload: dict[str, object]) -> set[str]:
+        facts = facts_payload.get("facts")
+        if not isinstance(facts, list):
+            return set()
+        return {
+            str(fact["entity_ref"])
+            for fact in facts
+            if isinstance(fact, dict) and fact.get("entity_ref")
+        }
+
+    def durable_args_for(order_root: Path) -> list[str]:
+        return [
+            "--registry-db",
+            str(order_root / "registry.sqlite"),
+            "--document-store",
+            str(order_root / "document-store"),
+        ]
+
+    def ingest_partner(
+        *,
+        order_root: Path,
+        suffix: str,
+        firm_name: str,
+        fund_name: str,
+        durable_args: list[str],
+    ) -> tuple[str, str, dict[str, object], dict[str, object]]:
+        bundle_parent = order_root / f"bundle_{suffix}"
+        bundle_path = _write_score_bundle(
+            bundle_parent,
+            name=suffix,
+            include_return_basis=True,
+            include_currency=True,
+        )
+        payload = json.loads(bundle_path.read_text(encoding="utf-8"))
+        payload["package_id"] = f"pkg_cli_unicode_{suffix}"
+        payload["metadata"]["firm_name"] = firm_name
+        payload["metadata"]["fund_name"] = fund_name
+        bundle_path.write_text(json.dumps(payload), encoding="utf-8")
+        out_dir = order_root / f"out_{suffix}"
+        assert main([str(bundle_path), "--out", str(out_dir), *durable_args]) == 0
+        run = json.loads((out_dir / "run.json").read_text(encoding="utf-8"))
+        facts = json.loads((out_dir / "facts.json").read_text(encoding="utf-8"))
+        manager_ref, fund_ref = run["identity_refs"][:2]
+        return manager_ref, fund_ref, run, facts
+
+    for first, second in (("emile", "mile"), ("mile", "emile")):
+        order_root = tmp_path / f"order_{first}_{second}"
+        order_durable_args = durable_args_for(order_root)
+        partners = {
+            "emile": ("Émile Partners", "Émile Opportunities"),
+            "mile": ("Mile Partners", "Mile Opportunities"),
+        }
+        exports = {
+            suffix: ingest_partner(
+                order_root=order_root,
+                suffix=suffix,
+                firm_name=partners[suffix][0],
+                fund_name=partners[suffix][1],
+                durable_args=order_durable_args,
+            )
+            for suffix in (first, second)
+        }
+        emile_manager, emile_fund, emile_run, emile_facts = exports["emile"]
+        mile_manager, mile_fund, mile_run, mile_facts = exports["mile"]
+        assert len({emile_manager, mile_manager, emile_fund, mile_fund}) == 4
+        assert fact_entity_refs(emile_facts) == {emile_fund}
+        assert fact_entity_refs(mile_facts) == {mile_fund}
+
+        from inv_man_intake.run import run_pipeline
+
+        replayed_runs: dict[str, dict[str, object]] = {}
+        replayed_facts_by_suffix: dict[str, dict[str, object]] = {}
+        for suffix in ("emile", "mile"):
+            replay_out = order_root / f"replay_{suffix}"
+            bundle_path = order_root / f"bundle_{suffix}" / suffix / "external_intake_bundle.json"
+            run_pipeline(
+                bundle_path,
+                output_dir=replay_out,
+                registry_db=Path(order_durable_args[1]),
+                document_store_root=Path(order_durable_args[3]),
+            )
+            replayed_runs[suffix] = json.loads(
+                (replay_out / "run.json").read_text(encoding="utf-8")
+            )
+            replayed_facts_by_suffix[suffix] = json.loads(
+                (replay_out / "facts.json").read_text(encoding="utf-8")
+            )
+        replayed_refs = {
+            *replayed_runs["emile"]["identity_refs"][:2],
+            *replayed_runs["mile"]["identity_refs"][:2],
+        }
+        assert len(replayed_refs) == 4
+        for suffix in ("emile", "mile"):
+            original_run, original_facts = exports[suffix][2], exports[suffix][3]
+            replayed_run = replayed_runs[suffix]
+            replayed_facts = replayed_facts_by_suffix[suffix]
+            assert replayed_run["identity_refs"][:2] == original_run["identity_refs"][:2]
+            fund_ref = replayed_run["identity_refs"][1]
+            assert fact_entity_refs(replayed_facts) == {fund_ref}
+            assert fact_entity_refs(original_facts) == {original_run["identity_refs"][1]}
+        assert emile_run["identity_refs"][:2] != mile_run["identity_refs"][:2]
+
+
 @pytest.mark.parametrize("toggle", ["false", "true", None])
 def test_ingest_ignores_langsmith_key_when_tracing_disabled(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, toggle: str | None

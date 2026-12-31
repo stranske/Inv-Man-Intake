@@ -146,6 +146,94 @@ def test_fee_without_percent_sign_gives_no_fact(
     assert warning_codes.count("facts:management_fee:no_percent_unit") == 1
 
 
+def test_unicode_partner_fee_and_return_facts_keep_distinct_fund_refs(tmp_path: Path) -> None:
+    from tests.intake.test_identity_resolution import _export_unicode_partner_runs
+
+    exports, registry_db, document_store_root = _export_unicode_partner_runs(
+        tmp_path,
+        registration_order=(
+            ("emile", "Émile Partners", "Émile Opportunities"),
+            ("mile", "Mile Partners", "Mile Opportunities"),
+        ),
+    )
+    emile_manager, emile_fund, _, emile_facts = exports["emile"]
+    mile_manager, mile_fund, _, mile_facts = exports["mile"]
+    assert len({emile_manager, mile_manager, emile_fund, mile_fund}) == 4
+
+    def entity_refs(payload: dict[str, Any]) -> set[str]:
+        return {
+            str(fact["entity_ref"])
+            for fact in payload.get("facts", [])
+            if isinstance(fact, dict) and fact.get("entity_ref")
+        }
+
+    assert entity_refs(emile_facts) == {emile_fund}
+    assert entity_refs(mile_facts) == {mile_fund}
+    emile_fact_list = [fact for fact in emile_facts.get("facts", []) if isinstance(fact, dict)]
+    assert emile_fact_list
+    assert {fact.get("ontology_key") for fact in emile_fact_list} == {"fees.management_fee_rate"}
+
+    replay_emile = tmp_path / "replay_emile"
+    replay_mile = tmp_path / "replay_mile"
+    run_pipeline(
+        tmp_path / "bundle_emile" / "emile" / "external_intake_bundle.json",
+        output_dir=replay_emile,
+        registry_db=registry_db,
+        document_store_root=document_store_root,
+    )
+    run_pipeline(
+        tmp_path / "bundle_mile" / "mile" / "external_intake_bundle.json",
+        output_dir=replay_mile,
+        registry_db=registry_db,
+        document_store_root=document_store_root,
+    )
+    replayed_emile_facts = json.loads((replay_emile / "facts.json").read_text(encoding="utf-8"))
+    replayed_mile_facts = json.loads((replay_mile / "facts.json").read_text(encoding="utf-8"))
+    assert entity_refs(replayed_emile_facts) == {emile_fund}
+    assert entity_refs(replayed_mile_facts) == {mile_fund}
+
+
+@pytest.mark.usefixtures("production_extraction_extra")
+def test_unicode_partner_period_return_facts_use_distinct_fund_refs(
+    tmp_path: Path,
+) -> None:
+    from tests.emit.test_period_return_facts import _stage_returns_reference_bundle
+
+    registry_db = tmp_path / "registry.sqlite"
+    document_store_root = tmp_path / "document-store"
+    partners = {
+        "emile": ("Émile Partners", "Émile Opportunities"),
+        "mile": ("Mile Partners", "Mile Opportunities"),
+    }
+    fund_refs: dict[str, str] = {}
+    for suffix, (firm_name, fund_name) in partners.items():
+        bundle_root = tmp_path / f"returns_{suffix}"
+        bundle_path = _stage_returns_reference_bundle(bundle_root)
+        payload = json.loads(bundle_path.read_text(encoding="utf-8"))
+        payload["package_id"] = f"pkg_returns_unicode_{suffix}"
+        payload["metadata"]["firm_name"] = firm_name
+        payload["metadata"]["fund_name"] = fund_name
+        bundle_path.write_text(json.dumps(payload), encoding="utf-8")
+        output_dir = tmp_path / f"returns_out_{suffix}"
+        run_pipeline(
+            bundle_path,
+            output_dir=output_dir,
+            registry_db=registry_db,
+            document_store_root=document_store_root,
+        )
+        facts = json.loads((output_dir / "facts.json").read_text(encoding="utf-8"))
+        return_facts = [
+            fact
+            for fact in facts.get("facts", [])
+            if isinstance(fact, dict) and fact.get("ontology_key") == "perf.period_return"
+        ]
+        assert return_facts
+        refs = {fact["entity_ref"] for fact in return_facts}
+        assert len(refs) == 1
+        fund_refs[suffix] = next(iter(refs))
+    assert len(set(fund_refs.values())) == 2
+
+
 def test_fact_file_is_listed_and_byte_identical_on_rerun(tmp_path: Path) -> None:
     bundle_path = stage_headless_reference_bundle(tmp_path)
     out_a = tmp_path / "run_a"

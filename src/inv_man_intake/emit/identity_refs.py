@@ -2,34 +2,24 @@
 
 from __future__ import annotations
 
-import re
-import unicodedata
-from hashlib import sha256
 from typing import Any
 
-_CANONICAL_KEY = re.compile(r"[a-z0-9][a-z0-9_.:-]*")
+from inv_man_intake.emit.identity_map import IdentityResolver
 
 
-def entity_identity_refs(firm_id: str, fund_id: str) -> tuple[str, str]:
+def entity_identity_refs(
+    firm_id: str,
+    fund_id: str,
+    *,
+    resolver: IdentityResolver | None = None,
+) -> tuple[str, str]:
     """Return the backplane refs for the resolved intake firm and fund IDs."""
-    return (
-        _entity_ref("manager", "firm", firm_id),
-        _entity_ref("fund", "fund", fund_id),
+    if resolver is not None:
+        return resolver.entity_refs(firm_id, fund_id)
+    return IdentityResolver.for_legacy_native_pair(firm_id, fund_id).entity_refs(
+        firm_id,
+        fund_id,
     )
-
-
-def _entity_ref(namespace: str, local_type: str, local_id: str) -> str:
-    value = unicodedata.normalize("NFKC", local_id).casefold().strip()
-    prefix = f"{namespace}:"
-    if value.startswith(prefix) and _CANONICAL_KEY.fullmatch(value[len(prefix) :]):
-        return value
-
-    # Intake's generated local IDs already contain a normalized name slug.
-    slug = re.sub(r"[^a-z0-9]+", "_", value.removeprefix(f"{local_type}_")).strip("_")
-    if not slug:
-        # Explicit intake IDs can contain only characters outside the wire alphabet.
-        slug = f"id_{sha256(local_id.encode('utf-8')).hexdigest()}"
-    return f"{namespace}:{slug}"
 
 
 def normalize_legacy_identity_refs(envelope: dict[str, Any]) -> dict[str, Any]:
@@ -50,4 +40,5 @@ def normalize_legacy_identity_refs(envelope: dict[str, Any]) -> dict[str, Any]:
     # whose slug itself starts with "fund_".
     if envelope.get("identity_refs") != [f"firm:{firm_id}", f"fund:{fund_id}"]:
         return envelope
-    return {**envelope, "identity_refs": list(entity_identity_refs(firm_id, fund_id))}
+    resolver = IdentityResolver.for_legacy_native_pair(firm_id, fund_id)
+    return {**envelope, "identity_refs": list(resolver.entity_refs(firm_id, fund_id))}
