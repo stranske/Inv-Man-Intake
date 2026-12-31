@@ -9,7 +9,7 @@ import socket
 import subprocess
 import sys
 import time
-from contextlib import closing, suppress
+from contextlib import closing
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -447,6 +447,7 @@ def verify_browser_demo(
     timeout_ms: int = 45_000,
     browser_channel: str | None = "chrome",
     offline: bool = False,
+    receipt_written: list[bool] | None = None,
 ) -> BrowserVerificationResult:
     try:
         from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
@@ -464,6 +465,12 @@ def verify_browser_demo(
     packet_fixture = repo_root / DEFAULT_PACKET_FIXTURE
     if not packet_fixture.is_file():
         raise RuntimeError(f"Missing browser packet fixture: {packet_fixture}")
+
+    def persist_browser_result(result_path: Path, result: BrowserVerificationResult) -> None:
+        write_browser_verification_result(result_path, result)
+        if receipt_written is not None:
+            receipt_written[0] = True
+
     port = find_free_port()
     url = f"http://127.0.0.1:{port}/app/index.html"
     server = start_static_server(repo_root, port)
@@ -535,7 +542,7 @@ def verify_browser_demo(
                         external_requests=external_requests,
                         observations=observations,
                     )
-                    write_browser_verification_result(log_path, result)
+                    persist_browser_result(log_path, result)
                     raise RuntimeError(
                         "Offline static-spa-pyodide verification attempted external requests: "
                         + ", ".join(sorted(set(external_requests)))
@@ -576,7 +583,7 @@ def verify_browser_demo(
                     external_requests=external_requests,
                     observations=observations,
                 )
-                write_browser_verification_result(log_path, result)
+                persist_browser_result(log_path, result)
                 raise RuntimeError(
                     f"Timed out waiting for static SPA packet upload verification at {url}. "
                     f"Wrote failure evidence to {log_path.relative_to(repo_root)} "
@@ -604,7 +611,7 @@ def verify_browser_demo(
                         external_requests=external_requests,
                         observations=observations,
                     )
-                    write_browser_verification_result(log_path, result)
+                    persist_browser_result(log_path, result)
                 raise
             finally:
                 browser.close()
@@ -615,7 +622,7 @@ def verify_browser_demo(
         except subprocess.TimeoutExpired:
             server.kill()
 
-    write_browser_verification_result(log_path, result)
+    persist_browser_result(log_path, result)
     return result
 
 
@@ -651,6 +658,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     browser_channel = args.browser_channel or None
+    receipt_written = [False]
     try:
         result = verify_browser_demo(
             repo_root=args.repo_root,
@@ -659,15 +667,10 @@ def main(argv: list[str] | None = None) -> int:
             timeout_ms=args.timeout_ms,
             browser_channel=browser_channel,
             offline=False,
+            receipt_written=receipt_written,
         )
     except Exception as exc:
-        _, log_path = build_artifact_paths((args.repo_root / args.output_dir).resolve())
-        write_failure_receipt = True
-        if log_path.is_file():
-            with suppress(json.JSONDecodeError, OSError):
-                if json.loads(log_path.read_text(encoding="utf-8")).get("status") == "fail":
-                    write_failure_receipt = False
-        if write_failure_receipt:
+        if not receipt_written[0]:
             write_pre_browser_failure_receipt(
                 repo_root=args.repo_root,
                 output_dir=args.output_dir,

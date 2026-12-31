@@ -9,6 +9,7 @@ from scripts.verify_static_spa_pyodide import (
     DEFAULT_SCREENSHOT_NAME,
     build_artifact_paths,
     is_local_browser_url,
+    main,
     parse_args,
     validate_browser_observations,
     write_pre_browser_failure_receipt,
@@ -72,6 +73,34 @@ def test_validate_browser_observations_rejects_mismatch(
     observations = {**_VALID_OBSERVATIONS, **overrides}
     with pytest.raises(RuntimeError, match=match):
         validate_browser_observations(expected_score="0.9100", **observations)
+
+
+def test_main_replaces_stale_failure_receipt_when_fixture_missing(tmp_path: Path) -> None:
+    output_dir = tmp_path / "artifacts"
+    output_dir.mkdir()
+    _, log_path = build_artifact_paths(output_dir)
+    log_path.write_text(
+        json.dumps({"status": "fail", "page_errors": ["earlier browser timeout"]}) + "\n",
+        encoding="utf-8",
+    )
+
+    exit_code = main(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "--output-dir",
+            "artifacts",
+            "--browser-channel",
+            "",
+        ]
+    )
+
+    assert exit_code == 1
+    payload = json.loads(log_path.read_text(encoding="utf-8"))
+    assert payload["status"] == "fail"
+    assert payload["page_errors"] == [
+        f"Missing browser packet fixture: {tmp_path / 'tests/fixtures/intake/pdf_primary_mixed_bundle.json'}"
+    ]
 
 
 def test_pre_browser_failure_receipt_replaces_passing_log(tmp_path: Path) -> None:
