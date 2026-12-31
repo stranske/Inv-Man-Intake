@@ -8,12 +8,19 @@ import re
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from inv_man_intake.emit.fact_file import fee_evidence_lookup_key
+
 _EVIDENCE_ID_PREFIX = "evidence:sha256:"
 _EVIDENCE_FILE_PREFIX = "evidence-"
 _SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
 
 
-def build_evidence_objects(fields: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+def build_evidence_objects(
+    fields: Iterable[Mapping[str, Any]],
+    *,
+    document_hashes: Mapping[str, str] | None = None,
+    fee_variable_ids: Mapping[tuple[Any, ...], str] | None = None,
+) -> list[dict[str, Any]]:
     """Project extracted fields into stable, schema-ready evidence objects.
 
     The identifier hashes the canonical evidence payload, so repeated runs over
@@ -28,14 +35,29 @@ def build_evidence_objects(fields: Iterable[Mapping[str, Any]]) -> list[dict[str
     equivalent fields remain deterministic.
     """
 
-    objects: list[dict[str, Any]] = []
+    by_evidence_id: dict[str, dict[str, Any]] = {}
     for field in fields:
-        fact_ref = _required_string(field, "key")
+        internal_fact_ref = _required_string(field, "key")
         location = field.get("location")
         location_map = location if isinstance(location, Mapping) else {}
-        source_id = field.get("source_doc_id") or location_map.get("source_doc_id")
-        if not isinstance(source_id, str) or not source_id.strip():
-            raise ValueError(f"field {fact_ref!r} has no non-empty source document id")
+        internal_source_id = field.get("source_doc_id") or location_map.get("source_doc_id")
+        if not isinstance(internal_source_id, str) or not internal_source_id.strip():
+            raise ValueError(f"field {internal_fact_ref!r} has no non-empty source document id")
+
+        fact_ref = internal_fact_ref
+        if fee_variable_ids:
+            fee_key = fee_evidence_lookup_key(field)
+            if fee_key is not None and fee_key in fee_variable_ids:
+                fact_ref = fee_variable_ids[fee_key]
+
+        source_id = internal_source_id
+        if document_hashes is not None:
+            mapped = document_hashes.get(internal_source_id)
+            if mapped is None:
+                raise ValueError(
+                    f"field {internal_fact_ref!r} has no registered content hash for {internal_source_id!r}"
+                )
+            source_id = mapped
 
         payload: dict[str, Any] = {
             "schema_version": "evidence-object/v1",
@@ -51,10 +73,10 @@ def build_evidence_objects(fields: Iterable[Mapping[str, Any]]) -> list[dict[str
 
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         digest = hashlib.sha256(canonical).hexdigest()
-        evidence = {"evidence_id": f"{_EVIDENCE_ID_PREFIX}{digest}", **payload}
-        objects.append(evidence)
+        evidence_id = f"{_EVIDENCE_ID_PREFIX}{digest}"
+        by_evidence_id.setdefault(evidence_id, {"evidence_id": evidence_id, **payload})
 
-    return sorted(objects, key=lambda item: str(item["evidence_id"]))
+    return sorted(by_evidence_id.values(), key=lambda item: str(item["evidence_id"]))
 
 
 def evidence_object_filename(evidence: Mapping[str, Any]) -> str:

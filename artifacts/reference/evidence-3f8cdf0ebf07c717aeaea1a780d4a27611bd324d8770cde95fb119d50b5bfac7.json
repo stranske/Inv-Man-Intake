@@ -1,0 +1,12 @@
+{
+  "confidence": 0.82,
+  "evidence_id": "evidence:sha256:3f8cdf0ebf07c717aeaea1a780d4a27611bd324d8770cde95fb119d50b5bfac7",
+  "excerpt": "Management Fee: 1.25%",
+  "fact_ref": "var:f889d05ea0b897adb95c8b4e55cc460c0822b5c15e450769567b5ee86682d98e",
+  "locator": {
+    "page": 2
+  },
+  "method": "text",
+  "schema_version": "evidence-object/v1",
+  "source_id": "31b74f7a9b0643538362ccf886dddac2c160216a8a76b1fcdc411df9869477f4"
+}

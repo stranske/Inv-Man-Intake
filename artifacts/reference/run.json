@@ -10,14 +10,14 @@
     "threshold-summary.json",
     "explainability.json",
     "validation-queue.json",
-    "evidence-1294f3f589f5283afe4c8166c47d419958d395eb3fc0174e4c1945e94653d07b.json",
-    "evidence-2c36109f6f8ce75270cedc0d7d54309aa6393414cf5878820a43d3298999ae10.json",
-    "evidence-3c08344c3c1314937f4c96d51869cd43d079cac2c81ead5d694b122ab69f785d.json",
-    "evidence-5df8aa7537dc1cbc675c8bb8e65a22b12fb64c15d72ec0b6b71a1942f0546e0e.json",
-    "evidence-666913c9dc25a1112db9c7a835805db6b96af5029f8422332efc01640de387a7.json",
-    "evidence-c008188dfd0796edc7dc6f1357f8c3c864867b8559d82b058d5e2e0c13f2721b.json",
-    "evidence-c4387b42741ccaa9cc4c3185511a6cb4b389a23eb462c0e783b033d442d75ffe.json",
-    "evidence-e8f695d745a93b476c29f5fe163001a077944db229797eefa0c27af7c64f54e3.json",
+    "evidence-19118c4ef2cb9b939c9b5086cfa21173b476c89f5267fc5a89e56e7455145653.json",
+    "evidence-3f8cdf0ebf07c717aeaea1a780d4a27611bd324d8770cde95fb119d50b5bfac7.json",
+    "evidence-4aad915376bdce3f5b523ddb0dd1a84a424d8be0e51a3e4de4c435af6c6a9352.json",
+    "evidence-5d0f448f9e4d826489e6d83a9e02a286d28b5fa13b5ac13c3f37d7451ae7940e.json",
+    "evidence-6ca6a7611119058e7ee5b742f07c2c19b2645fa5462b4b6d2f67643e8a1ce8e1.json",
+    "evidence-6cde93d4973c6b0931526fa9589e60ee8261d9244050fce95090e4bee6093e60.json",
+    "evidence-a1741c8e04e212f0c99f2d6e2c050e094029d0b59f942a9fbbe499491683d082.json",
+    "evidence-f35230f8d17b8ce818eca4420a96ffca44466329e7e3dbc6d32e10a817e39eae.json",
     "facts.json",
     "visual-artifacts.json",
     "identity-map-manager.json",
@@ -69,14 +69,14 @@
     "reason": "none"
   },
   "evidence_refs": [
-    "evidence:sha256:1294f3f589f5283afe4c8166c47d419958d395eb3fc0174e4c1945e94653d07b",
-    "evidence:sha256:2c36109f6f8ce75270cedc0d7d54309aa6393414cf5878820a43d3298999ae10",
-    "evidence:sha256:3c08344c3c1314937f4c96d51869cd43d079cac2c81ead5d694b122ab69f785d",
-    "evidence:sha256:5df8aa7537dc1cbc675c8bb8e65a22b12fb64c15d72ec0b6b71a1942f0546e0e",
-    "evidence:sha256:666913c9dc25a1112db9c7a835805db6b96af5029f8422332efc01640de387a7",
-    "evidence:sha256:c008188dfd0796edc7dc6f1357f8c3c864867b8559d82b058d5e2e0c13f2721b",
-    "evidence:sha256:c4387b42741ccaa9cc4c3185511a6cb4b389a23eb462c0e783b033d442d75ffe",
-    "evidence:sha256:e8f695d745a93b476c29f5fe163001a077944db229797eefa0c27af7c64f54e3"
+    "evidence:sha256:19118c4ef2cb9b939c9b5086cfa21173b476c89f5267fc5a89e56e7455145653",
+    "evidence:sha256:3f8cdf0ebf07c717aeaea1a780d4a27611bd324d8770cde95fb119d50b5bfac7",
+    "evidence:sha256:4aad915376bdce3f5b523ddb0dd1a84a424d8be0e51a3e4de4c435af6c6a9352",
+    "evidence:sha256:5d0f448f9e4d826489e6d83a9e02a286d28b5fa13b5ac13c3f37d7451ae7940e",
+    "evidence:sha256:6ca6a7611119058e7ee5b742f07c2c19b2645fa5462b4b6d2f67643e8a1ce8e1",
+    "evidence:sha256:6cde93d4973c6b0931526fa9589e60ee8261d9244050fce95090e4bee6093e60",
+    "evidence:sha256:a1741c8e04e212f0c99f2d6e2c050e094029d0b59f942a9fbbe499491683d082",
+    "evidence:sha256:f35230f8d17b8ce818eca4420a96ffca44466329e7e3dbc6d32e10a817e39eae"
   ],
   "explainability": {
     "overall_score": null,
@@ -246,9 +246,9 @@
     "validated": true
   },
   "latency": {
-    "wall_ms": 4
+    "wall_ms": 1
   },
-  "latency_ms": 4,
+  "latency_ms": 1,
   "manifest": "artifact:manifest.json",
   "outputs": {
     "artifact_ids": [
@@ -257,14 +257,14 @@
       "threshold-summary.json",
       "explainability.json",
       "validation-queue.json",
-      "evidence-1294f3f589f5283afe4c8166c47d419958d395eb3fc0174e4c1945e94653d07b.json",
-      "evidence-2c36109f6f8ce75270cedc0d7d54309aa6393414cf5878820a43d3298999ae10.json",
-      "evidence-3c08344c3c1314937f4c96d51869cd43d079cac2c81ead5d694b122ab69f785d.json",
-      "evidence-5df8aa7537dc1cbc675c8bb8e65a22b12fb64c15d72ec0b6b71a1942f0546e0e.json",
-      "evidence-666913c9dc25a1112db9c7a835805db6b96af5029f8422332efc01640de387a7.json",
-      "evidence-c008188dfd0796edc7dc6f1357f8c3c864867b8559d82b058d5e2e0c13f2721b.json",
-      "evidence-c4387b42741ccaa9cc4c3185511a6cb4b389a23eb462c0e783b033d442d75ffe.json",
-      "evidence-e8f695d745a93b476c29f5fe163001a077944db229797eefa0c27af7c64f54e3.json",
+      "evidence-19118c4ef2cb9b939c9b5086cfa21173b476c89f5267fc5a89e56e7455145653.json",
+      "evidence-3f8cdf0ebf07c717aeaea1a780d4a27611bd324d8770cde95fb119d50b5bfac7.json",
+      "evidence-4aad915376bdce3f5b523ddb0dd1a84a424d8be0e51a3e4de4c435af6c6a9352.json",
+      "evidence-5d0f448f9e4d826489e6d83a9e02a286d28b5fa13b5ac13c3f37d7451ae7940e.json",
+      "evidence-6ca6a7611119058e7ee5b742f07c2c19b2645fa5462b4b6d2f67643e8a1ce8e1.json",
+      "evidence-6cde93d4973c6b0931526fa9589e60ee8261d9244050fce95090e4bee6093e60.json",
+      "evidence-a1741c8e04e212f0c99f2d6e2c050e094029d0b59f942a9fbbe499491683d082.json",
+      "evidence-f35230f8d17b8ce818eca4420a96ffca44466329e7e3dbc6d32e10a817e39eae.json",
       "facts.json",
       "visual-artifacts.json",
       "identity-map-manager.json",
@@ -477,7 +477,7 @@
   "status": "partial",
   "tool": "inv-man-ingest",
   "trace_refs": [
-    "trace:trace_3f3f038a492f43a9b87ac0140ecb6137"
+    "trace:trace_6a5d0d096934479fbd637be8580dd323"
   ],
   "visual_artifacts": {
     "artifacts": [],
