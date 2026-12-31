@@ -48,6 +48,30 @@ def _management_fee_facts(output_dir: Path) -> list[dict[str, object]]:
     return [fact for fact in payload["facts"] if fact["ontology_key"] == "fees.management_fee_rate"]
 
 
+def _standalone_evidence_by_id(output_dir: Path) -> dict[str, dict[str, object]]:
+    by_id: dict[str, dict[str, object]] = {}
+    for path in sorted(output_dir.glob("evidence-*.json")):
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        by_id[str(payload["evidence_id"])] = payload
+    return by_id
+
+
+def _assert_fee_standalone_evidence_resolves_to_facts(
+    output_dir: Path, fee_facts: list[dict[str, object]]
+) -> None:
+    run_payload = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
+    evidence_by_id = _standalone_evidence_by_id(output_dir)
+    for fact in fee_facts:
+        evidence_id = str(fact["evidence"]["evidence_id"])
+        assert evidence_id in run_payload["evidence_refs"]
+        standalone = evidence_by_id[evidence_id]
+        provenance = fact["provenance"]["document"]
+        assert standalone["source_id"] == provenance["source_id"]
+        assert standalone["fact_ref"] == fact["variable_id"]
+        assert standalone["excerpt"] == fact["evidence"]["excerpt"]
+        assert standalone.get("locator") == fact["evidence"].get("locator")
+
+
 def _stepped_fee_pdf_bytes() -> bytes:
     from reportlab.pdfgen import canvas
 
@@ -130,6 +154,7 @@ def test_stepped_fee_emits_two_distinct_management_fee_facts(tmp_path: Path) -> 
     assert by_step[0]["variable_id"] != by_step[1]["variable_id"]
     assert by_step[0]["evidence"]["excerpt"] == "1.75% during the Commitment Period"
     assert by_step[1]["evidence"]["excerpt"] == "1.25% thereafter"
+    _assert_fee_standalone_evidence_resolves_to_facts(output_dir, fee_facts)
 
     rerun_dir = tmp_path / "rerun"
     run_pipeline(bundle_path, output_dir=rerun_dir)

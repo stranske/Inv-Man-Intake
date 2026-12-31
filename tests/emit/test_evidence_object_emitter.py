@@ -17,6 +17,7 @@ from inv_man_intake.extraction.providers.pptx_primary import PptxPrimaryExtracti
 from inv_man_intake.run import _source_location_payload, run_pipeline
 
 _EVIDENCE_SCHEMA_PATH = Path("docs/contracts/schemas/evidence-object-v1.schema.json")
+_NEEDS_EXTRACTION = pytest.mark.usefixtures("production_extraction_extra")
 
 
 def _write_registry(path: Path) -> None:
@@ -145,6 +146,20 @@ def test_negative_provider_page_is_rejected() -> None:
         build_evidence_objects([_paged_field(-1)])
 
 
+def test_distinct_documents_with_identical_content_emit_one_evidence_object() -> None:
+    shared_hash = "ab" * 32
+    document_hashes = {"doc_copy_a": shared_hash, "doc_copy_b": shared_hash}
+    fields = [
+        {**_paged_field(1, key="terms.management_fee"), "source_doc_id": doc_id}
+        for doc_id in ("doc_copy_a", "doc_copy_b")
+    ]
+    evidence_objects = build_evidence_objects(fields, document_hashes=document_hashes)
+    evidence_ids = [item["evidence_id"] for item in evidence_objects]
+    assert len(evidence_ids) == len(set(evidence_ids)) == 1
+    (only,) = evidence_objects
+    assert only["source_id"] == shared_hash
+
+
 def test_pptx_provider_slides_emit_zero_based_locators_deterministically() -> None:
     result = PptxPrimaryExtractionProvider().extract(
         source_doc_id="doc_pptx_1",
@@ -179,6 +194,64 @@ def test_pptx_provider_slides_emit_zero_based_locators_deterministically() -> No
     assert pages["operations.aum"] == 1
     assert [item["evidence_id"] for item in first] == [item["evidence_id"] for item in second]
     assert first == second
+
+
+def _evidence_objects_by_id(output_dir: Path) -> dict[str, dict[str, Any]]:
+    by_id: dict[str, dict[str, Any]] = {}
+    for path in sorted(output_dir.glob("evidence-*.json")):
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        by_id[str(payload["evidence_id"])] = payload
+    return by_id
+
+
+@_NEEDS_EXTRACTION
+def test_reference_run_fee_evidence_resolves_from_evidence_refs(tmp_path: Path) -> None:
+    bundle_path = stage_headless_reference_bundle(tmp_path)
+    output_dir = tmp_path / "out"
+    run_pipeline(bundle_path, output_dir=output_dir)
+
+    run_payload = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
+    facts_payload = json.loads((output_dir / "facts.json").read_text(encoding="utf-8"))
+    fee_facts = [
+        fact
+        for fact in facts_payload["facts"]
+        if fact["ontology_key"] == "fees.management_fee_rate"
+    ]
+    assert len(fee_facts) == 1
+    (fee_fact,) = fee_facts
+
+    evidence_by_id = _evidence_objects_by_id(output_dir)
+    fee_evidence_id = str(fee_fact["evidence"]["evidence_id"])
+    assert fee_evidence_id in run_payload["evidence_refs"]
+    standalone = evidence_by_id[fee_evidence_id]
+
+    pdf_hash = fee_fact["provenance"]["document"]["source_id"]
+    assert standalone["source_id"] == pdf_hash
+    assert standalone["fact_ref"] == fee_fact["variable_id"]
+    assert standalone["locator"] == fee_fact["evidence"]["locator"]
+    assert standalone["excerpt"] == fee_fact["evidence"]["excerpt"]
+
+
+@_NEEDS_EXTRACTION
+def test_document_reorder_preserves_evidence_content_ids(tmp_path: Path) -> None:
+    bundle_path = stage_headless_reference_bundle(tmp_path)
+    first_out = tmp_path / "first"
+    run_pipeline(bundle_path, output_dir=first_out)
+
+    bundle_payload = json.loads(bundle_path.read_text(encoding="utf-8"))
+    bundle_payload["files"] = list(reversed(bundle_payload["files"]))
+    reordered_bundle = bundle_path.parent / "reordered_bundle.json"
+    reordered_bundle.write_text(json.dumps(bundle_payload, indent=2) + "\n", encoding="utf-8")
+    second_out = tmp_path / "second"
+    run_pipeline(reordered_bundle, output_dir=second_out)
+
+    def evidence_ids(directory: Path) -> set[str]:
+        return {
+            str(json.loads(path.read_text(encoding="utf-8"))["evidence_id"])
+            for path in directory.glob("evidence-*.json")
+        }
+
+    assert evidence_ids(first_out) == evidence_ids(second_out)
 
 
 def test_run_evidence_refs_are_evidence_ids(tmp_path: Path) -> None:

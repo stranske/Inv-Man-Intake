@@ -1,6 +1,6 @@
 {
   "confidence": 0.82,
-  "evidence_id": "evidence:sha256:666913c9dc25a1112db9c7a835805db6b96af5029f8422332efc01640de387a7",
+  "evidence_id": "evidence:sha256:5d0f448f9e4d826489e6d83a9e02a286d28b5fa13b5ac13c3f37d7451ae7940e",
   "excerpt": "Key Person Risk: one senior PM departure pending",
   "fact_ref": "team.key_person_risk",
   "locator": {
@@ -8,5 +8,5 @@
   },
   "method": "text",
   "schema_version": "evidence-object/v1",
-  "source_id": "pkg_pdf_mixed_001:doc:0"
+  "source_id": "31b74f7a9b0643538362ccf886dddac2c160216a8a76b1fcdc411df9869477f4"
 }
