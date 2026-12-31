@@ -102,6 +102,16 @@ class PptxPrimaryExtractionProvider:
         ("terms.management_fee", r"management fee\s*[:\-]\s*([0-9]+(?:\.[0-9]+)?%)", 0.93),
         ("performance.net_return_1y", r"net return 1y\s*[:\-]\s*([0-9.-]+%)", 0.90),
         ("operations.aum", r"aum\s*[:\-]\s*([^\r\n]+)", 0.82),
+        (
+            "operations.inception_date",
+            r"\b(?:(?:fund|strategy)\s+)?inception\s+date\s*[:\-][ \t]*([^\s;][^;\r\n]*)",
+            0.85,
+        ),
+        (
+            "commentary.market_update",
+            r"\bmarket\s+(?:update|commentary)\s*[:\-][ \t]*(\S[^\r\n]*)",
+            0.82,
+        ),
         ("team.key_person_risk", r"key person risk\s*[:\-]\s*([^;\n]+)", 0.80),
     )
 
