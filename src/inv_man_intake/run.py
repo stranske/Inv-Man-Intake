@@ -26,7 +26,7 @@ import hashlib
 import json
 import platform
 import struct
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -47,9 +47,12 @@ from inv_man_intake.emit.fact_file import (
     MANAGEMENT_FEE_NO_PERCENT_WARNING,
     PERIOD_RETURN_BASIS_OR_CURRENCY_WARNING,
     PERIOD_RETURN_ONTOLOGY_KEY,
+    FeeEvidenceLookupKey,
     build_fact_file,
     build_management_fee_fact,
     build_period_return_facts,
+    fee_evidence_lookup_key,
+    management_fee_variable_id,
 )
 from inv_man_intake.emit.identity_map import IdentityResolver, filter_identity_map_to_native_id
 from inv_man_intake.emit.identity_refs import entity_identity_refs
@@ -368,6 +371,48 @@ def _validate_distinct_bundle_basenames(file_bytes: Sequence[tuple[str, bytes]])
         seen_by_basename.setdefault(basename.casefold(), (file_name, digest))
 
 
+def _document_content_hashes(
+    repository: Any,
+    fields: Sequence[Mapping[str, Any]],
+) -> dict[str, str]:
+    hashes: dict[str, str] = {}
+    for extracted_field in fields:
+        source_doc_id = extracted_field.get("source_doc_id")
+        if not isinstance(source_doc_id, str) or not source_doc_id.strip():
+            continue
+        if source_doc_id in hashes:
+            continue
+        document = repository.get_document(source_doc_id)
+        if document is None:
+            raise ValueError(f"extracted field references unknown document {source_doc_id!r}")
+        hashes[source_doc_id] = document.file_hash
+    return hashes
+
+
+def _management_fee_variable_ids(
+    *,
+    fee_fields: Sequence[Mapping[str, Any]],
+    repository: Any,
+    entity_ref: str,
+) -> dict[FeeEvidenceLookupKey, str]:
+    variable_ids: dict[FeeEvidenceLookupKey, str] = {}
+    for fee_field in fee_fields:
+        lookup_key = fee_evidence_lookup_key(fee_field)
+        if lookup_key is None:
+            continue
+        fee_doc = repository.get_document(fee_field["source_doc_id"])
+        if fee_doc is None:
+            continue
+        step_value = fee_field.get("step")
+        step = step_value if isinstance(step_value, int) and step_value >= 0 else None
+        variable_ids[lookup_key] = management_fee_variable_id(
+            entity_ref=entity_ref,
+            file_hash=fee_doc.file_hash,
+            step=step,
+        )
+    return variable_ids
+
+
 def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
     record = cast(IngestRecord, artifacts.record)
     identity_resolver, manager_map, fund_map = IdentityResolver.from_repository(
@@ -395,6 +440,24 @@ def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
     extraction = artifacts.extraction_with_thresholds
 
     fields = [_extracted_field_dict(field) for field in extraction.fields]
+    evidence_field_sources = [
+        *fields,
+        *(
+            _extracted_field_dict(field)
+            for result in artifacts.primary_extractions[1:]
+            for field in result.fields
+        ),
+    ]
+    fee_fields = [item for item in fields if item["key"] == MANAGEMENT_FEE_FIELD_KEY]
+    fee_variable_ids = _management_fee_variable_ids(
+        fee_fields=fee_fields,
+        repository=artifacts.core_repository,
+        entity_ref=fund_identity_ref,
+    )
+    document_hashes = _document_content_hashes(
+        artifacts.core_repository,
+        evidence_field_sources,
+    )
     evidence = {
         field["key"]: {
             "source_doc_id": field["source_doc_id"],
@@ -410,14 +473,9 @@ def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
     # Evidence objects cover every extracted primary, not only the scoring anchor.
     evidence_objects = tuple(
         build_evidence_objects(
-            [
-                *fields,
-                *(
-                    _extracted_field_dict(field)
-                    for result in artifacts.primary_extractions[1:]
-                    for field in result.fields
-                ),
-            ]
+            evidence_field_sources,
+            document_hashes=document_hashes,
+            fee_variable_ids=fee_variable_ids or None,
         )
     )
     evidence_files = [evidence_object_filename(item) for item in evidence_objects]
@@ -471,7 +529,6 @@ def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
         )
 
     facts: list[dict[str, Any]] = []
-    fee_fields = [item for item in fields if item["key"] == MANAGEMENT_FEE_FIELD_KEY]
     if fee_fields:
         primary_doc = artifacts.core_repository.get_document(extraction.source_doc_id)
         if primary_doc is not None:
@@ -483,13 +540,17 @@ def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
                     -1 if item.get("step") is None else int(item["step"]),
                 ),
             ):
+                lookup_key = fee_evidence_lookup_key(fee_field)
+                expected_variable_id = (
+                    fee_variable_ids.get(lookup_key) if lookup_key is not None else None
+                )
                 fee_snippet = fee_field.get("snippet")
                 fee_evidence = next(
                     (
                         item
                         for item in evidence_objects
-                        if item.get("fact_ref") == MANAGEMENT_FEE_FIELD_KEY
-                        and item.get("source_id") == fee_field["source_doc_id"]
+                        if item.get("fact_ref") == expected_variable_id
+                        and item.get("source_id") == primary_doc.file_hash
                         and item.get("excerpt") == fee_snippet
                     ),
                     None,

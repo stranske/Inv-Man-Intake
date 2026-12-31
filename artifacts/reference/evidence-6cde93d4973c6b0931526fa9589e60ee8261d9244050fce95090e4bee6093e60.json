@@ -1,6 +1,6 @@
 {
   "confidence": 0.82,
-  "evidence_id": "evidence:sha256:c4387b42741ccaa9cc4c3185511a6cb4b389a23eb462c0e783b033d442d75ffe",
+  "evidence_id": "evidence:sha256:6cde93d4973c6b0931526fa9589e60ee8261d9244050fce95090e4bee6093e60",
   "excerpt": "Net Return 1Y: 8.4%",
   "fact_ref": "performance.net_return_1y",
   "locator": {
@@ -8,5 +8,5 @@
   },
   "method": "text",
   "schema_version": "evidence-object/v1",
-  "source_id": "pkg_pdf_mixed_001:doc:0"
+  "source_id": "31b74f7a9b0643538362ccf886dddac2c160216a8a76b1fcdc411df9869477f4"
 }

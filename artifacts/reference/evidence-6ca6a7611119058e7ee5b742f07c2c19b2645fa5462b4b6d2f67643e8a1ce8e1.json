@@ -1,0 +1,9 @@
+{
+  "confidence": 1.0,
+  "evidence_id": "evidence:sha256:6ca6a7611119058e7ee5b742f07c2c19b2645fa5462b4b6d2f67643e8a1ce8e1",
+  "excerpt": null,
+  "fact_ref": "confidence.document.escalation_reason",
+  "method": "computed",
+  "schema_version": "evidence-object/v1",
+  "source_id": "31b74f7a9b0643538362ccf886dddac2c160216a8a76b1fcdc411df9869477f4"
+}
