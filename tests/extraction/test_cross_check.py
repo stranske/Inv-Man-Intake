@@ -122,6 +122,68 @@ def test_conflicting_stepped_management_fee_step_escalates_once() -> None:
     assert decision.reason.startswith("cross_check_disagreement:terms.management_fee")
 
 
+def test_same_document_cross_provider_flat_field_still_escalates() -> None:
+    shared_doc = "manager-doc"
+    report = cross_check_extraction_results(
+        (
+            _result(
+                provider_name="primary",
+                source_doc_id=shared_doc,
+                fields=(
+                    _field(
+                        "operations.aum",
+                        "$100.0M",
+                        "primary-regex",
+                        confidence=0.9,
+                        source_doc_id=shared_doc,
+                    ),
+                ),
+            ),
+            _result(
+                provider_name="docling",
+                source_doc_id=shared_doc,
+                fields=(
+                    _field(
+                        "operations.aum",
+                        "$200.0M",
+                        "docling",
+                        confidence=0.85,
+                        source_doc_id=shared_doc,
+                    ),
+                ),
+            ),
+        )
+    )
+
+    assert report.escalate is True
+    aum = next(field for field in report.fields if field.key == "operations.aum")
+    assert aum.escalate is True
+
+
+def test_same_document_stepped_fee_with_distinct_sources_does_not_escalate() -> None:
+    report = cross_check_observations(
+        (
+            FieldObservation(
+                key="terms.management_fee",
+                value="1.25%",
+                source="primary:doc-lineage:deck-a:p1:step0",
+                step=0,
+                source_doc_id="deck-a",
+            ),
+            FieldObservation(
+                key="terms.management_fee",
+                value="2.00%",
+                source="primary:doc-lineage:deck-a:p2:step0",
+                step=0,
+                source_doc_id="deck-a",
+            ),
+        )
+    )
+
+    assert report.escalate is False
+    assert report.fields == ()
+
+
 def test_single_document_stepped_schedule_does_not_self_conflict() -> None:
     schedule = (
         ManagementFeeScheduleEntry(

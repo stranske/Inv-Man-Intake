@@ -138,12 +138,10 @@ def cross_check_observations(
     for (key, step), field_observations in fields_by_key_step.items():
         if len(field_observations) < 2:
             continue
-        # Stepped fees compare across primaries; same-document multi-provider uses distinct sources.
         if (
             step is not None
             and len({_observation_source_doc_id(observation) for observation in field_observations})
             < 2
-            and len({observation.source for observation in field_observations}) < 2
         ):
             continue
         decisions.append(
@@ -290,12 +288,9 @@ def _first_disagreement(
 ) -> tuple[FieldObservation, FieldObservation, float] | None:
     for left_index, (left_observation, left_value) in enumerate(parsed):
         for right_observation, right_value in parsed[left_index + 1 :]:
-            if (
-                step is not None
-                and _observation_source_doc_id(left_observation)
-                == _observation_source_doc_id(right_observation)
-                and left_observation.source == right_observation.source
-            ):
+            if step is not None and _observation_source_doc_id(
+                left_observation
+            ) == _observation_source_doc_id(right_observation):
                 continue
             exceeds_tolerance, percent_difference = _values_exceed_tolerance(
                 left_value,

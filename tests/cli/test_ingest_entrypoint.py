@@ -3998,7 +3998,11 @@ def test_ingest_multi_primary_matching_fee_schedules_reconcile_consistent(tmp_pa
     """#1246: matching stepped schedules across primaries are not primary_field_conflicts."""
     from inv_man_intake.workflow_validation import load_validation_queue
 
-    bundle_path = _write_multi_primary_stepped_fee_bundle(tmp_path)
+    bundle_path = _write_two_primary_stepped_fee_pdf_bundle(
+        tmp_path,
+        anchor_fee_line=_MATCHING_FEE_SCHEDULE_LINE,
+        second_fee_line=_MATCHING_FEE_SCHEDULE_LINE,
+    )
     output = tmp_path / "out"
     assert main([str(bundle_path), "--out", str(output)]) == 0
     run = json.loads((output / "run.json").read_text())
@@ -4007,6 +4011,17 @@ def test_ingest_multi_primary_matching_fee_schedules_reconcile_consistent(tmp_pa
     assert run["reconciliation"]["status"] == "consistent"
     assert run["reconciliation"]["escalate"] is False
     assert "primary_field_conflict" not in {item.escalation_reason for item in queue}
+    fee_steps = [
+        field for field in run["reconciliation"]["fields"] if field["key"] == "terms.management_fee"
+    ]
+    assert len(fee_steps) == 2
+    assert {field["step"] for field in fee_steps} == {0, 1}
+    assert all(not field["escalate"] for field in fee_steps)
+    assert len(run["reconciliation"]["document_ids"]) == 2
+    for field in fee_steps:
+        assert len(field["observations"]) == 2
+        step_suffix = f":step{field['step']}"
+        assert all(step_suffix in observation["source"] for observation in field["observations"])
 
 
 def test_ingest_multi_primary_stepped_fee_without_second_primary_fee(tmp_path: Path) -> None:
