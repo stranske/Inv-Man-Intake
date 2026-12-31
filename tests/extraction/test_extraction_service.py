@@ -178,6 +178,21 @@ def test_consumers_do_not_import_concrete_extractors_directly() -> None:
         assert not any(token in source for token in banned_tokens), source_path
 
 
+def test_visible_text_from_pdf_falls_back_to_pdf_primary_without_doc_lineage(monkeypatch) -> None:
+    from inv_man_intake.extraction import service as extraction_service
+    from inv_man_intake.extraction.providers import doc_lineage_adapter
+
+    class _Unavailable:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            raise ModuleNotFoundError("No module named 'doc_lineage'", name="doc_lineage")
+
+    monkeypatch.setattr(doc_lineage_adapter, "DocLineageExtractionProvider", _Unavailable)
+
+    fixture = _REPO_ROOT / "tests" / "fixtures" / "extraction" / "summit_arc_investment_update.pdf"
+    visible = extraction_service.visible_text_from_pdf(fixture.read_bytes())
+    assert "strategy asset class" in visible.casefold()
+
+
 class _StaticProvider:
     def __init__(self, name: str = "static-provider") -> None:
         self._name = name

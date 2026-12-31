@@ -237,11 +237,31 @@ def build_future_remote_service(endpoint: str) -> ExtractionService:
 def visible_text_from_pdf(content: bytes) -> str:
     """Visible PDF text for document classification (not persisted)."""
 
-    from inv_man_intake.extraction.providers.doc_lineage_adapter import (
-        visible_text_from_pdf as _visible_text_from_pdf,
-    )
+    try:
+        from inv_man_intake.extraction.providers.doc_lineage_adapter import (
+            classifier_visible_pdf_text_if_cached,
+        )
+        from inv_man_intake.extraction.providers.doc_lineage_adapter import (
+            visible_text_from_pdf as _doc_lineage_visible_text_from_pdf,
+        )
+    except ModuleNotFoundError:
+        return _pdf_primary_visible_text(content)
 
-    return _visible_text_from_pdf(content)
+    cached = classifier_visible_pdf_text_if_cached(content)
+    if cached is not None:
+        return cached
+    visible = _doc_lineage_visible_text_from_pdf(content)
+    if visible.strip():
+        return visible
+    return _pdf_primary_visible_text(content)
+
+
+def _pdf_primary_visible_text(content: bytes) -> str:
+    from inv_man_intake.extraction.providers.pdf_primary import PdfPrimaryExtractionProvider
+
+    if not PdfPrimaryExtractionProvider._is_supported_pdf(content):
+        return ""
+    return PdfPrimaryExtractionProvider._extract_literal_text(content)
 
 
 def visible_text_from_pptx(content: bytes) -> str:

@@ -94,6 +94,16 @@ def test_classifier_matches_visible_ddq_titles() -> None:
     assert classify_doc_type("Due Diligence Questionnaire") is DocumentType.DDQ
 
 
+def test_classifier_matches_filename_cues_with_underscore_or_hyphen() -> None:
+    assert classify_doc_type(("neutral body", "acme_monthly_letter.pdf")) is (
+        DocumentType.MONTHLY_LETTER
+    )
+    assert classify_doc_type(("neutral body", "fund-fact-sheet.pdf")) is DocumentType.TEAR_SHEET
+    assert classify_doc_type(("neutral body", "due_diligence_questionnaire.pptx")) is (
+        DocumentType.DDQ
+    )
+
+
 def test_classifier_hidden_pdf_metadata_ddq_not_in_visible_text(tmp_path: Path) -> None:
     ensure_extraction_doc_lineage()
     from pypdf import PdfReader, PdfWriter

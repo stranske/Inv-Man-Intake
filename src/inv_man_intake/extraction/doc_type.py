@@ -159,9 +159,25 @@ def _tokens_contain_alias(tokens: tuple[str, ...], alias_tokens: tuple[str, ...]
     return not any(token in {"no", "non", "not"} for token in tokens[: -len(alias_tokens)])
 
 
+_FILENAME_CUE_SUFFIX = re.compile(
+    r"\.(?:pdf|pptx|docx|xlsx|eml|txt|md)$",
+    re.IGNORECASE,
+)
+
+
+def _normalize_filename_cue(value: str) -> str:
+    return value.replace("_", " ").replace("-", " ")
+
+
 def _normalize_content(content: str | bytes | Iterable[str]) -> str:
     if isinstance(content, bytes):
         return content.decode("utf-8", errors="ignore").casefold()
     if isinstance(content, str):
         return content.casefold()
-    return "\n".join(content).casefold()
+    normalized_parts: list[str] = []
+    for part in content:
+        part_text = part if isinstance(part, str) else str(part)
+        if _FILENAME_CUE_SUFFIX.search(part_text):
+            part_text = _normalize_filename_cue(part_text)
+        normalized_parts.append(part_text)
+    return "\n".join(normalized_parts).casefold()

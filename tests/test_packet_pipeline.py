@@ -427,6 +427,9 @@ def test_packet_classification_content_uses_visible_pdf_text(tmp_path: Path) -> 
         ),
         extraction=extraction,
     )
+    classifier_text = "\n".join(baseline).casefold()
+    assert "strategy asset class" in classifier_text
+    assert classifier_text == "\n".join(hidden).casefold()
     assert baseline == hidden
     assert "ddq" not in "\n".join(hidden).casefold()
 
