@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -257,6 +258,73 @@ def test_queue_cli_rejects_invalid_claim_transition_and_source_overwrite(tmp_pat
         item for item in load_validation_queue(review_path) if item.item_id == target_item.item_id
     )
     assert claimed_only.state == "in_validation"
+    assert queue_file.read_bytes() == source_queue_bytes
+    assert manifest_file.read_bytes() == source_manifest_bytes
+
+
+def test_queue_cli_rejects_hardlink_review_on_claim_and_transition(tmp_path: Path) -> None:
+    _output_dir, queue_file, manifest_file, _run = _ingest_escalating_run(tmp_path)
+    source_queue_bytes = queue_file.read_bytes()
+    source_manifest_bytes = manifest_file.read_bytes()
+    target_item = next(
+        item
+        for item in load_validation_queue(queue_file)
+        if item.escalation_reason == "operator_confirmation_required"
+    )
+    hardlink_review = tmp_path / "hardlink-review-queue.json"
+    os.link(queue_file, hardlink_review)
+
+    hardlink_claim = _run_queue(
+        [
+            "claim",
+            "--queue",
+            str(queue_file),
+            "--review",
+            str(hardlink_review),
+            "--item-id",
+            target_item.item_id,
+            "--analyst-id",
+            "explicit-owner",
+        ]
+    )
+    assert hardlink_claim.returncode != 0
+    assert queue_file.read_bytes() == source_queue_bytes
+    assert manifest_file.read_bytes() == source_manifest_bytes
+
+    review_path = tmp_path / "review-queue.json"
+    assert (
+        _run_queue(
+            [
+                "claim",
+                "--queue",
+                str(queue_file),
+                "--review",
+                str(review_path),
+                "--item-id",
+                target_item.item_id,
+                "--analyst-id",
+                "explicit-owner",
+            ]
+        ).returncode
+        == 0
+    )
+
+    hardlink_transition = _run_queue(
+        [
+            "transition",
+            "--queue",
+            str(queue_file),
+            "--review",
+            str(hardlink_review),
+            "--item-id",
+            target_item.item_id,
+            "--analyst-id",
+            "explicit-owner",
+            "--to-state",
+            "completed",
+        ]
+    )
+    assert hardlink_transition.returncode != 0
     assert queue_file.read_bytes() == source_queue_bytes
     assert manifest_file.read_bytes() == source_manifest_bytes
 

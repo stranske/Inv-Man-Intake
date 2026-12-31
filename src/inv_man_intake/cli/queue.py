@@ -298,6 +298,8 @@ def _reject_review_targets_source(*, source_path: Path, review_path: Path) -> No
         raise ValueError(f"cannot resolve queue paths: {exc}") from exc
     if same_path:
         raise ValueError("review path must not resolve to the source validation queue file")
+    if source_path.is_file() and review_path.is_file() and source_path.samefile(review_path):
+        raise ValueError("review path must not resolve to the source validation queue file")
 
 
 def _item_by_id(items: Sequence[ValidationQueueItem], item_id: str) -> ValidationQueueItem:
