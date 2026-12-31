@@ -12,6 +12,7 @@ from inv_man_intake.extraction.cross_check import (
     cross_check_extraction_results,
 )
 from inv_man_intake.extraction.providers.base import ExtractedDocumentResult
+from inv_man_intake.extraction.providers.doc_lineage_adapter import IncompleteExtractionError
 from inv_man_intake.observability import TraceContext, Tracer, new_trace_context
 from inv_man_intake.workflow_validation import ValidationQueueItem
 
@@ -204,6 +205,8 @@ class ExtractionOrchestrator:
     ) -> tuple[dict[str, Any] | None, str | None]:
         try:
             return provider.extractor(payload), None
+        except IncompleteExtractionError:
+            raise
         except Exception as exc:  # noqa: BLE001
             return None, f"{provider.name}: {exc}"
 
