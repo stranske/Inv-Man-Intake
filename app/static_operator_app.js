@@ -8,6 +8,7 @@ const PRODUCTION_PACKET_MODULES = [
   "workflow_validation.py",
   "extraction/cross_check.py",
   "extraction/doc_type.py",
+  "extraction/management_fee_identity.py",
   "extraction/service.py",
   "extraction/providers/base.py",
   "extraction/providers/pdf_primary.py",
