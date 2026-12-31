@@ -37,6 +37,9 @@ _FIELD_BOUNDARY_LABELS = (
     "performance fee",
     "net return 1y",
     "aum",
+    "inception date",
+    "market update",
+    "market commentary",
     "key person risk",
     "strategy",
     "benchmark",
@@ -147,10 +150,18 @@ class PrimaryRegexExtractionProvider:
         ("terms.performance_fee", r"performance fee\s*[:\-]?\s*([0-9]+(?:\.[0-9]+)?%)"),
         ("performance.net_return_1y", r"net return 1y\s*[:\-]?\s*([0-9.-]+%)"),
         ("operations.aum", r"aum\s*[:\-]\s*([^\r\n]+)"),
+        (
+            "operations.inception_date",
+            r"\b(?:(?:fund|strategy)\s+)?inception\s+date\s*[:\-][ \t]*([^\s;][^;\r\n]*)",
+        ),
+        (
+            "commentary.market_update",
+            r"\bmarket\s+(?:update|commentary)\s*[:\-][ \t]*(\S[^\r\n]*)",
+        ),
         ("team.key_person_risk", r"key person risk\s*[:\-]?\s*([^;\n]+)"),
         (
             "strategy.name",
-            r"strategy\s*(?!\s*asset\s+class\b)[:\-]?\s*([A-Za-z0-9 /\-]+)",
+            r"strategy\s*(?!\s*(?:asset\s+class|inception\s+date)\b)[:\-]?\s*([A-Za-z0-9 /\-]+)",
         ),
         ("benchmark.name", r"benchmark\s*[:\-]?\s*([A-Za-z0-9 &\-/]+)"),
     )
