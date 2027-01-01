@@ -6277,13 +6277,36 @@ def native_pdf_text_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.usefixtures("native_pdf_text_adapter")
 @pytest.mark.parametrize(
-    ("short_history", "period_end"),
-    [(False, date(2024, 12, 31)), (False, date(2024, 6, 30)), (True, date(2024, 12, 31))],
-    ids=["stated-year", "rolling-year", "annual-row"],
+    ("short_history", "period_end", "return_lines"),
+    [
+        pytest.param(
+            False, date(2024, 12, 31), ("Net Return 1Y: {claim:.1%} for 2024",), id="stated-year"
+        ),
+        pytest.param(
+            False,
+            date(2024, 6, 30),
+            ("Year ended June 30, 2024", "Net Return 1Y: {claim:.1%}"),
+            id="rolling-year",
+        ),
+        pytest.param(
+            False,
+            date(2024, 12, 31),
+            ("Performance as of 2025-12-31", "Net Return 1Y: {claim:.1%} as of 2024-12-31"),
+            id="claim-date-overrides-page-date",
+        ),
+        pytest.param(
+            True, date(2024, 12, 31), ("Net Return 1Y: {claim:.1%} for 2024",), id="annual-row"
+        ),
+        pytest.param(True, None, ("Net Return 1Y: {claim:.1%}",), id="undated-annual-row"),
+    ],
 )
 @pytest.mark.parametrize("matches", [False, True], ids=["mismatch", "aligned"])
 def test_ingest_pdf_annual_return_uses_matching_workbook_period(
-    tmp_path: Path, short_history: bool, period_end: date, matches: bool
+    tmp_path: Path,
+    short_history: bool,
+    period_end: date | None,
+    return_lines: tuple[str, ...],
+    matches: bool,
 ) -> None:
     from openpyxl import Workbook
 
@@ -6292,13 +6315,8 @@ def test_ingest_pdf_annual_return_uses_matching_workbook_period(
     bundle_path = _write_external_layout_bundle(tmp_path / "bundle")
     expected_return = 0.07 if short_history else 1.00567**12 - 1
     claim = expected_return if matches else (0.184 if short_history else 0.182)
-    return_lines = (
-        ("Year ended June 30, 2024", f"Net Return 1Y: {claim:.1%}")
-        if period_end.month == 6
-        else (f"Net Return 1Y: {claim:.1%} for 2024",)
-    )
     (bundle_path.parent / "summit_arc_investment_update.pdf").write_bytes(
-        _annual_return_pdf_bytes(return_lines)
+        _annual_return_pdf_bytes(tuple(line.format(claim=claim) for line in return_lines))
     )
     workbook = Workbook()
     sheet = workbook.active
@@ -6310,6 +6328,7 @@ def test_ingest_pdf_annual_return_uses_matching_workbook_period(
         sheet.append((date(2024, 12, 31), expected_return, "annual", "net"))
         sheet.append((date(2025, 12, 31), 0.184, "annual", "net"))
     else:
+        assert period_end is not None
         for offset in range(24):
             year_offset, month_index = divmod(period_end.month + offset, 12)
             as_of = date(period_end.year - 1 + year_offset, month_index + 1, 28)
@@ -6324,14 +6343,16 @@ def test_ingest_pdf_annual_return_uses_matching_workbook_period(
     annual = run["performance"]["annual_return_comparison"]
     assert annual["escalate"] is not matches
     assert annual["status"] == "comparable"
-    assert annual["deck_period_end"] == period_end.isoformat()
+    assert annual.get("deck_period_end") == (period_end.isoformat() if period_end else None)
     if short_history:
+        assert len(run["performance"]["monthly"]) == 3
         assert annual["workbook_reported_annual_return"] == pytest.approx(expected_return)
         assert annual["workbook_annual_period_end"] == "2024-12-31"
         assert annual["workbook_annual_evidence"]["row"] == 5
         assert annual["workbook_basis"] == "net"
         assert annual["workbook_compounded_return"] is None
     else:
+        assert period_end is not None
         assert annual["workbook_compounded_return"] == pytest.approx(expected_return, abs=1e-8)
         assert annual["workbook_window"] == {
             "start": "2023-07-31" if period_end.month == 6 else "2024-01-31",
