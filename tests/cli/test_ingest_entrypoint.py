@@ -6304,6 +6304,12 @@ def native_pdf_text_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
             id="same-year-annual-row",
         ),
         pytest.param(
+            "short",
+            date(2024, 6, 30),
+            ("Year ended June 30, 2024", "Net Return 1Y: {claim:.1%}"),
+            id="fiscal-year-annual-row",
+        ),
+        pytest.param(
             "later-complete",
             date(2024, 12, 31),
             ("Net Return 1Y: {claim:.1%} for 2024",),
@@ -6335,13 +6341,14 @@ def test_ingest_pdf_annual_return_uses_matching_workbook_period(
     sheet = workbook.active
     assert sheet is not None
     sheet.append(("as_of", "value", "frequency", "return_basis"))
+    annual_period_end = period_end or date(2024, 12, 31)
     if uses_reported_annual:
         # Keep the longer history contiguous so the monthly gap policy does not affect scoring.
         first_month = 10 if monthly_history == "later-complete" else 1
         for month, value in enumerate((0.012, -0.004, 0.009), start=first_month):
             sheet.append((date(2024, month, 28), value, "monthly", "net"))
-        sheet.append((date(2024, 12, 31), expected_return, "annual", "net"))
-        if monthly_history == "later-complete" or period_end is None:
+        sheet.append((annual_period_end, expected_return, "annual", "net"))
+        if monthly_history == "later-complete" or period_end != date(2024, 12, 31):
             # The newer annual row matches the disputed claim and would hide the conflict.
             sheet.append((date(2025, 12, 31), 0.184, "annual", "net"))
         if monthly_history == "later-complete":
@@ -6377,7 +6384,7 @@ def test_ingest_pdf_annual_return_uses_matching_workbook_period(
             15 if monthly_history == "later-complete" else 3
         )
         assert annual["workbook_reported_annual_return"] == pytest.approx(expected_return)
-        assert annual["workbook_annual_period_end"] == "2024-12-31"
+        assert annual["workbook_annual_period_end"] == annual_period_end.isoformat()
         assert annual["workbook_annual_evidence"]["row"] == 5
         assert annual["workbook_basis"] == "net"
         assert annual["workbook_compounded_return"] is None
