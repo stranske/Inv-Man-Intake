@@ -18,6 +18,7 @@ from inv_man_intake.intake.integration import normalize_entity_name
 _PUBLISHER = "stranske/Inv-Man-Intake"
 _CANONICAL_KEY = re.compile(r"[a-z0-9][a-z0-9_.:-]*")
 _LEI_FUND_ID = re.compile(r"^fund:lei_([A-Za-z0-9]{20})$", re.IGNORECASE)
+_REGISTRY_ANCHORED_KEY = re.compile(r"lei_[a-z0-9]{20}|cik_[0-9]{10}|crd_[0-9]+")
 _NATIVE_KEY_FIRM = "firm_id"
 _NATIVE_KEY_FUND = "fund_id"
 _QUALIFIER_DIGEST_LEN = 12
@@ -61,12 +62,9 @@ def _already_canonical(namespace: str, native_id: str) -> str | None:
     return None
 
 
-def _lei_canonical_fund_id(native_id: str) -> tuple[str, dict[str, str]] | None:
+def _lei_registry_ids(native_id: str) -> dict[str, str] | None:
     match = _LEI_FUND_ID.match(native_id.strip())
-    if match is None:
-        return None
-    lei = match.group(1).upper()
-    return f"fund:lei_{lei.lower()}", {"lei": lei}
+    return None if match is None else {"lei": match.group(1).upper()}
 
 
 def _aliases_for_entity(*, legal_name: str, aliases_json: str | None) -> list[str]:
@@ -101,54 +99,45 @@ def _assign_ascii_keys(
     namespace: str,
     native_ids: Sequence[str],
     local_type: str,
-    fixed_canonical: Mapping[str, str],
 ) -> dict[str, str]:
-    assigned: dict[str, str] = dict(fixed_canonical)
-    used_suffixes: set[str] = set(fixed_canonical.values())
-    pending: list[tuple[str, str]] = []
+    """Assign one key per native ID, in registration order.
+
+    Each key depends only on the IDs registered before it, so a later
+    registration can neither take a published key nor share one. A conflicting
+    ID, explicit canonical IDs included, gets a digest-qualified key.
+    """
+    assigned: dict[str, str] = {}
+    used: set[str] = set()
+    registry_claimed: set[str] = set()
     for native_id in native_ids:
-        if native_id in assigned:
-            continue
         canonical = _already_canonical(namespace, native_id)
         if canonical is not None:
-            suffix = canonical.removeprefix(f"{namespace}:")
-            assigned[native_id] = suffix
-            used_suffixes.add(suffix)
-            continue
-        lossless = _lossless_native_slug(local_type, native_id)
-        if not lossless:
-            pending.append((native_id, f"id_{_digest_part(native_id)}"))
-            continue
-        ascii_key = _ascii_slug_key(lossless) or f"id_{_digest_part(native_id)}"
-        pending.append((native_id, ascii_key))
-
-    by_ascii: dict[str, list[str]] = {}
-    for native_id, ascii_key in pending:
-        by_ascii.setdefault(ascii_key, []).append(native_id)
-
-    def _qualify(native_id: str, ascii_key: str) -> str:
-        return f"{ascii_key}.u_{_digest_part(native_id)}"
-
-    def _take_ascii_or_qualify(native_id: str, ascii_key: str) -> str:
-        if ascii_key not in used_suffixes:
-            used_suffixes.add(ascii_key)
-            return ascii_key
-        qualified = _qualify(native_id, ascii_key)
-        used_suffixes.add(qualified)
-        return qualified
-
-    for ascii_key, grouped_native_ids in by_ascii.items():
-        ordered = sorted(grouped_native_ids)
-        for native_id in ordered:
-            if _earns_bare_ascii_key(
-                local_type=local_type, native_id=native_id, ascii_key=ascii_key
+            base = canonical.removeprefix(f"{namespace}:")
+            if _REGISTRY_ANCHORED_KEY.fullmatch(base):
+                if base in registry_claimed:
+                    # Another spelling of the same registry ID is the same legal entity.
+                    assigned[native_id] = base
+                    continue
+                if base not in used:
+                    registry_claimed.add(base)
+            key = base
+        else:
+            base = _ascii_slug_key(_lossless_native_slug(local_type, native_id))
+            base = base or f"id_{_digest_part(native_id)}"
+            key = base
+            if not _earns_bare_ascii_key(
+                local_type=local_type, native_id=native_id, ascii_key=base
             ):
-                assigned[native_id] = _take_ascii_or_qualify(native_id, ascii_key)
-            else:
-                qualified = _qualify(native_id, ascii_key)
-                used_suffixes.add(qualified)
-                assigned[native_id] = qualified
+                key = _qualify(base, native_id)
+        while key in used:
+            key = _qualify(key, native_id)
+        used.add(key)
+        assigned[native_id] = key
     return assigned
+
+
+def _qualify(key: str, native_id: str) -> str:
+    return f"{key}.u_{_digest_part(native_id)}"
 
 
 def _map_entry(
@@ -178,40 +167,25 @@ def build_identity_maps(
     published_at: str,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Return manager and fund identity-map/v1 documents for the whole registry."""
-    firms = repository.list_firms()
-    funds = repository.list_funds()
-
-    manager_fixed: dict[str, str] = {}
-    for firm in firms:
-        canonical = _already_canonical("manager", firm.firm_id)
-        if canonical is not None:
-            manager_fixed[firm.firm_id] = canonical.removeprefix("manager:")
+    firms = repository.list_firms(by_registration=True)
+    funds = repository.list_funds(by_registration=True)
 
     manager_keys = _assign_ascii_keys(
         namespace="manager",
         native_ids=tuple(firm.firm_id for firm in firms),
         local_type="firm",
-        fixed_canonical=manager_fixed,
     )
 
-    fund_fixed: dict[str, str] = {}
     fund_registry: dict[str, dict[str, str]] = {}
     for fund in funds:
-        lei = _lei_canonical_fund_id(fund.fund_id)
-        if lei is not None:
-            canonical_id, registry_ids = lei
-            fund_fixed[fund.fund_id] = canonical_id.removeprefix("fund:")
+        registry_ids = _lei_registry_ids(fund.fund_id)
+        if registry_ids is not None:
             fund_registry[fund.fund_id] = registry_ids
-            continue
-        canonical = _already_canonical("fund", fund.fund_id)
-        if canonical is not None:
-            fund_fixed[fund.fund_id] = canonical.removeprefix("fund:")
 
     fund_keys = _assign_ascii_keys(
         namespace="fund",
         native_ids=tuple(fund.fund_id for fund in funds),
         local_type="fund",
-        fixed_canonical=fund_fixed,
     )
 
     manager_entries: list[dict[str, Any]] = []
@@ -382,11 +356,14 @@ def _maps_from_rows(
     published_at: str,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     class _SnapshotRepository:
-        def list_firms(self) -> tuple[Firm, ...]:
+        def list_firms(self, *, by_registration: bool = False) -> tuple[Firm, ...]:
+            del by_registration
             return tuple(firms)
 
-        def list_funds(self, firm_id: str | None = None) -> tuple[Fund, ...]:
-            del firm_id
+        def list_funds(
+            self, firm_id: str | None = None, *, by_registration: bool = False
+        ) -> tuple[Fund, ...]:
+            del firm_id, by_registration
             return tuple(funds)
 
     return build_identity_maps(_SnapshotRepository(), published_at=published_at)  # type: ignore[arg-type]

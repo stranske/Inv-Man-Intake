@@ -724,6 +724,185 @@ def test_normalize_legacy_identity_refs_keep_unicode_partners_distinct() -> None
     assert emile_refs[1] != mile_refs[1]
 
 
+_IDENTITY_PUBLISHED_AT = "2026-03-04T08:20:00Z"
+
+
+def _register_pair(repository: CoreRepository, firm_id: str, fund_id: str) -> None:
+    repository.create_firm(
+        Firm(
+            firm_id=firm_id,
+            legal_name=firm_id,
+            aliases_json=None,
+            created_at=_IDENTITY_PUBLISHED_AT,
+        )
+    )
+    repository.create_fund(
+        Fund(
+            fund_id=fund_id,
+            firm_id=firm_id,
+            fund_name=fund_id,
+            strategy=None,
+            asset_class=None,
+            created_at=_IDENTITY_PUBLISHED_AT,
+        )
+    )
+
+
+def _published_refs(repository: CoreRepository, firm_id: str, fund_id: str) -> tuple[str, str]:
+    from inv_man_intake.emit.identity_map import IdentityResolver
+
+    resolver, _, _ = IdentityResolver.from_repository(
+        repository, published_at=_IDENTITY_PUBLISHED_AT
+    )
+    return resolver.entity_refs(firm_id, fund_id)
+
+
+def _canonical_claim_on_emile() -> tuple[str, str]:
+    """Explicit IDs equal to the refs Émile publishes when registered alone."""
+    repository, _ = _registry()
+    _register_pair(repository, "firm_émile", "fund_émile")
+    manager_ref, fund_ref = _published_refs(repository, "firm_émile", "fund_émile")
+    assert ".u_" in manager_ref
+    assert ".u_" in fund_ref
+    return manager_ref, fund_ref
+
+
+@pytest.mark.parametrize("claim_first", [False, True])
+def test_explicit_canonical_id_cannot_share_a_qualified_ref(claim_first: bool) -> None:
+    """Issue #1281: a qualified ref another entity reserved is never handed out twice."""
+    emile = ("firm_émile", "fund_émile")
+    claim = _canonical_claim_on_emile()
+    first, second = (claim, emile) if claim_first else (emile, claim)
+    repository, _ = _registry()
+
+    _register_pair(repository, *first)
+    first_refs = _published_refs(repository, *first)
+    _register_pair(repository, *second)
+    second_refs = _published_refs(repository, *second)
+
+    assert first_refs == claim
+    assert first_refs[0] != second_refs[0]
+    assert first_refs[1] != second_refs[1]
+    assert _published_refs(repository, *first) == first_refs
+
+
+@pytest.mark.parametrize(
+    "newcomer",
+    [("Mile", "Mile"), ("mile", "mile"), ("manager:mile", "fund:mile")],
+)
+def test_later_registration_cannot_take_published_refs(newcomer: tuple[str, str]) -> None:
+    """Issue #1281: published refs stay with the entity that registered first."""
+    from inv_man_intake.emit.identity_map import IdentityResolver
+    from inv_man_intake.emit.identity_refs import normalize_legacy_identity_refs
+
+    original = ("firm_mile", "fund_mile")
+    repository, _ = _registry()
+    _register_pair(repository, *original)
+    assert _published_refs(repository, *original) == ("manager:mile", "fund:mile")
+
+    _register_pair(repository, *newcomer)
+
+    assert _published_refs(repository, *original) == ("manager:mile", "fund:mile")
+    newcomer_refs = _published_refs(repository, *newcomer)
+    assert newcomer_refs[0].startswith("manager:mile.u_")
+    assert newcomer_refs[1].startswith("fund:mile.u_")
+
+    resolver, _, _ = IdentityResolver.from_repository(
+        repository, published_at=_IDENTITY_PUBLISHED_AT
+    )
+
+    def legacy_envelope(firm_id: str, fund_id: str) -> dict[str, Any]:
+        return {
+            "schema_version": "run-contract/v1",
+            "repo": "stranske/Inv-Man-Intake",
+            "tool": "inv-man-ingest",
+            "inputs": {"firm_id": firm_id, "fund_id": fund_id},
+            "identity_refs": [f"firm:{firm_id}", f"fund:{fund_id}"],
+        }
+
+    # Without a registry the historical reader agrees with the original owner;
+    # with one, it also tells the newcomer apart.
+    original_alias = legacy_envelope(*original)
+    assert normalize_legacy_identity_refs(original_alias)["identity_refs"] == [
+        "manager:mile",
+        "fund:mile",
+    ]
+    for pair, expected in ((original, ("manager:mile", "fund:mile")), (newcomer, newcomer_refs)):
+        normalized = normalize_legacy_identity_refs(legacy_envelope(*pair), resolver=resolver)
+        assert normalized["identity_refs"] == list(expected)
+
+
+def test_spellings_of_one_lei_keep_sharing_a_fund_ref() -> None:
+    """A registry ID names one legal entity, so its spellings are not a collision."""
+    repository, _ = _registry()
+    upper = ("firm_a", "fund:lei_5493001KJTIIGC8Y1R12")
+    lower = ("firm_b", "fund:lei_5493001kjtiigc8y1r12")
+    _register_pair(repository, *upper)
+    _register_pair(repository, *lower)
+
+    assert _published_refs(repository, *upper)[1] == "fund:lei_5493001kjtiigc8y1r12"
+    assert _published_refs(repository, *lower)[1] == "fund:lei_5493001kjtiigc8y1r12"
+
+
+@pytest.mark.parametrize("scenario", ["qualified_ref_claim", "bare_ref_claim"])
+def test_colliding_explicit_ids_stay_distinct_through_runs_and_replay(
+    tmp_path: Path, scenario: str
+) -> None:
+    """Issue #1281: exported runs, facts and per-run maps keep both entities apart."""
+    from tests.cli.test_ingest_entrypoint import _write_score_bundle
+
+    ensure_extraction_doc_lineage()
+    original, newcomer = {
+        "qualified_ref_claim": (("firm_émile", "fund_émile"), _canonical_claim_on_emile()),
+        "bare_ref_claim": (("firm_mile", "fund_mile"), ("Mile", "Mile")),
+    }[scenario]
+
+    def export(label: str, pair: tuple[str, str], output_name: str) -> tuple[str, str]:
+        bundle_path = _write_score_bundle(
+            tmp_path / f"bundle_{output_name}",
+            name=label,
+            include_return_basis=True,
+            include_currency=True,
+        )
+        payload = json.loads(bundle_path.read_text(encoding="utf-8"))
+        payload["package_id"] = f"pkg_collision_{label}"
+        payload["metadata"].update(
+            firm_id=pair[0],
+            fund_id=pair[1],
+            firm_name=f"{label} Partners",
+            fund_name=f"{label} Opportunities",
+        )
+        bundle_path.write_text(json.dumps(payload), encoding="utf-8")
+        output_dir = tmp_path / output_name
+        run_pipeline(
+            bundle_path,
+            output_dir=output_dir,
+            registry_db=tmp_path / "registry.sqlite",
+            document_store_root=tmp_path / "document-store",
+        )
+        run = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
+        facts = json.loads((output_dir / "facts.json").read_text(encoding="utf-8"))
+        manager_ref, fund_ref = run["identity_refs"][:2]
+        assert _fund_entity_refs(facts) == {fund_ref}
+        map_paths = [
+            output_dir / "identity-map-manager.json",
+            output_dir / "identity-map-fund.json",
+        ]
+        _validate_identity_maps(map_paths)
+        assert [
+            json.loads(path.read_text(encoding="utf-8"))["entries"][0]["canonical_id"]
+            for path in map_paths
+        ] == [manager_ref, fund_ref]
+        return manager_ref, fund_ref
+
+    original_refs = export("original", original, "out_original")
+    newcomer_refs = export("newcomer", newcomer, "out_newcomer")
+    assert original_refs[0] != newcomer_refs[0]
+    assert original_refs[1] != newcomer_refs[1]
+    assert export("original", original, "replay_original") == original_refs
+    assert export("newcomer", newcomer, "replay_newcomer") == newcomer_refs
+
+
 def test_identity_map_rejects_ambiguous_native_keys() -> None:
     from inv_man_intake.emit.identity_map import AmbiguousIdentityError, IdentityResolver
 

@@ -141,9 +141,15 @@ class CoreRepository:
             raise KeyError(f"unknown firm_id={firm_id}")
         self._maybe_commit()
 
-    def list_firms(self) -> tuple[Firm, ...]:
+    def list_firms(self, *, by_registration: bool = False) -> tuple[Firm, ...]:
+        """List firms by ID, or oldest registration first.
+
+        ``created_at`` holds the bundle's received date, which can be backdated, so
+        registration order is SQLite's insertion order (``rowid``).
+        """
+        order = "rowid" if by_registration else "firm_id"
         rows = self._connection.execute(
-            "SELECT firm_id, legal_name, aliases_json, created_at FROM firms ORDER BY firm_id"
+            f"SELECT firm_id, legal_name, aliases_json, created_at FROM firms ORDER BY {order}"
         ).fetchall()
         return tuple(
             Firm(
@@ -214,18 +220,22 @@ class CoreRepository:
             raise KeyError(f"unknown fund_id={fund.fund_id}")
         self._maybe_commit()
 
-    def list_funds(self, firm_id: str | None = None) -> tuple[Fund, ...]:
+    def list_funds(
+        self, firm_id: str | None = None, *, by_registration: bool = False
+    ) -> tuple[Fund, ...]:
+        """List funds by ID, or oldest registration first (see ``list_firms``)."""
+        order = "rowid" if by_registration else "fund_id"
         if firm_id is None:
             rows = self._connection.execute(
                 "SELECT fund_id, firm_id, fund_name, strategy, asset_class, created_at, aliases_json "
-                "FROM funds ORDER BY fund_id"
+                f"FROM funds ORDER BY {order}"
             ).fetchall()
         else:
             rows = self._connection.execute(
                 (
                     "SELECT fund_id, firm_id, fund_name, strategy, asset_class, created_at, "
                     "aliases_json "
-                    "FROM funds WHERE firm_id = ? ORDER BY fund_id"
+                    f"FROM funds WHERE firm_id = ? ORDER BY {order}"
                 ),
                 (firm_id,),
             ).fetchall()
