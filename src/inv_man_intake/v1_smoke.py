@@ -804,7 +804,7 @@ def _run_pipeline_stages(
             xlsx_payload,
             deck_series,
             benchmark_series,
-            performance_workbook_monthly_metadata,
+            workbook_metadata,
         ) = _resolve_performance_series(
             smoke_mode=smoke_mode,
             file_entries=file_entries,
@@ -815,6 +815,9 @@ def _run_pipeline_stages(
             core_repository=core_repository,
         )
         xlsx_series = xlsx_payload.monthly if xlsx_payload is not None else None
+        performance_workbook_monthly_metadata = (
+            workbook_metadata.monthly if workbook_metadata is not None else None
+        )
         conflict_result = normalized = metrics = characterization = None
         series_evidence_hash: str | None = None
         applied_operator_confirmation: OperatorConfirmationRecord | None = None
@@ -838,6 +841,8 @@ def _run_pipeline_stages(
                 ordered_slides=pptx_slides_by_doc.get(plan.document.document_id),
                 primary_extraction=plan_extraction,
                 workbook_monthly_metadata=performance_workbook_monthly_metadata,
+                workbook_annual_series=xlsx_payload.annual if xlsx_payload is not None else None,
+                workbook_annual_metadata=workbook_metadata.annual if workbook_metadata else None,
             )
             plan_conflict = None
             if xlsx_series is not None:
@@ -1852,6 +1857,12 @@ def _is_duplicate_period_normalization_error(exc: ValueError) -> bool:
     return "normalizes to duplicate period " in str(exc)
 
 
+@dataclass(frozen=True)
+class _WorkbookReturnMetadata:
+    monthly: dict[str, dict[str, Any]]
+    annual: dict[str, dict[str, Any]]
+
+
 def _resolve_performance_series(
     *,
     smoke_mode: bool,
@@ -1865,7 +1876,7 @@ def _resolve_performance_series(
     PerformancePayload | None,
     PerformanceSeries | None,
     PerformanceSeries | None,
-    dict[str, dict[str, Any]] | None,
+    _WorkbookReturnMetadata | None,
 ]:
     if smoke_mode:
         fixture_payload, deck, benchmark = _fixture_performance_series()
@@ -1910,15 +1921,15 @@ def _resolve_performance_series(
         workbook_read = _workbook_performance_series(track_record_bytes)
         if workbook_read is None:
             return None, None, None, None
-        payload, monthly_metadata = workbook_read
+        payload, metadata = workbook_read
         try:
-            normalized_metadata = normalize_monthly_workbook_metadata(monthly_metadata)
+            normalized_monthly = normalize_monthly_workbook_metadata(metadata.monthly)
             normalize_payload(payload)
         except ValueError as exc:
             if not _is_duplicate_period_normalization_error(exc):
                 raise
             return None, None, None, None
-        return payload, None, None, normalized_metadata
+        return payload, None, None, replace(metadata, monthly=normalized_monthly)
     return None, None, None, None
 
 
@@ -1974,6 +1985,17 @@ _PDF_ANNUAL_RETURN_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         ),
     ),
 )
+_DECK_PERIOD_END_RE = re.compile(
+    r"\b(?:(?:performance|returns?)[ \t]+)?"
+    r"(?:as[ \t]+of|(?:period|year|12[ \t]+months)[ \t]+end(?:ed|ing)?)[ \t]*:?[ \t]*"
+    r"(\d{4}-\d{2}-\d{2}|[A-Za-z]+[ \t]+\d{1,2},?[ \t]+\d{4}|\d{4})\b",
+    re.IGNORECASE,
+)
+_DECK_RETURN_YEAR_RE = re.compile(
+    r"\b(?:for[ \t]+(?:(?:the[ \t]+)?(?:calendar[ \t]+)?year[ \t]+)?|CY)" r"(\d{4})(?![\d-])\b",
+    re.IGNORECASE,
+)
+_DECK_NET_RETURN_LABEL_RE = re.compile(r"\bnet[ \t]+return[ \t]+1y\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -1984,6 +2006,8 @@ class _PdfAnnualReturnObservation:
     field_key: str
     source_page: int | None
     snippet: str | None
+    period_end: date | None
+    period_unresolved: bool
 
 
 def _primary_doc_type_content(
@@ -2031,6 +2055,42 @@ def _extract_pdf_text_pages(content: bytes) -> list[str]:
     return [decoded] if decoded.strip() else []
 
 
+def _parse_deck_period_end(value: str) -> date | None:
+    if value.isdigit():
+        value = f"{value}-12-31"
+    try:
+        if "-" in value:
+            return date.fromisoformat(value)
+        month_format = "%b" if len(value.split()[0]) == 3 else "%B"
+        return datetime.strptime(value.replace(",", ""), f"{month_format} %d %Y").date()
+    except ValueError:
+        return None
+
+
+def _deck_return_period(page_text: str, claim: re.Match[str] | None) -> tuple[date | None, bool]:
+    """Use a date attached to the claim, then a period label on its page."""
+    periods: list[str] = []
+    if claim is not None:
+        line_start = page_text.rfind("\n", 0, claim.start()) + 1
+        line_end = page_text.find("\n", claim.end())
+        claim_line = page_text[line_start : line_end if line_end >= 0 else len(page_text)]
+        periods = [match.group(1) for match in _DECK_PERIOD_END_RE.finditer(claim_line)]
+        if not periods:
+            periods = [match.group(1) for match in _DECK_RETURN_YEAR_RE.finditer(claim_line)]
+    if not periods:
+        periods = [
+            match.group(1)
+            for line in page_text.splitlines()
+            if (match := _DECK_PERIOD_END_RE.match(line.strip())) is not None
+        ]
+    if not periods:
+        return None, False
+    parsed = {_parse_deck_period_end(period) for period in periods}
+    if len(parsed) != 1 or None in parsed:
+        return None, True
+    return next(iter(parsed)), False
+
+
 def _extract_pdf_annual_return(
     *,
     primary_content: bytes,
@@ -2055,10 +2115,16 @@ def _extract_pdf_annual_return(
         basis = "net"
         snippet = extracted_field.snippet
         candidate_pages: list[str] = []
+        claim_page = ""
         if extracted_field.source_page is not None and 1 <= extracted_field.source_page <= len(
             page_texts
         ):
-            candidate_pages.append(page_texts[extracted_field.source_page - 1])
+            claim_page = page_texts[extracted_field.source_page - 1]
+            candidate_pages.append(claim_page)
+        else:
+            matching_pages = [text for text in page_texts if _DECK_NET_RETURN_LABEL_RE.search(text)]
+            if len(matching_pages) == 1:
+                claim_page = matching_pages[0]
         candidate_pages.extend(page_texts)
         for text in candidate_pages:
             gross_qualifier = _NET_RETURN_GROSS_QUALIFIER_RE.search(text)
@@ -2071,6 +2137,9 @@ def _extract_pdf_annual_return(
                 basis = "gross_net_ambiguous"
                 snippet = " ".join(page_gross.group(0).split())
                 break
+        period_end, period_unresolved = _deck_return_period(
+            claim_page, _DECK_NET_RETURN_LABEL_RE.search(claim_page)
+        )
         return _PdfAnnualReturnObservation(
             raw_value=raw_value,
             value=_parse_percent(raw_value),
@@ -2078,6 +2147,8 @@ def _extract_pdf_annual_return(
             field_key=extracted_field.key,
             source_page=extracted_field.source_page,
             snippet=snippet,
+            period_end=period_end,
+            period_unresolved=period_unresolved,
         )
 
     for basis, field_key, pattern in _PDF_ANNUAL_RETURN_PATTERNS:
@@ -2086,6 +2157,7 @@ def _extract_pdf_annual_return(
             if match is None:
                 continue
             raw_value = match.group(1).strip()
+            period_end, period_unresolved = _deck_return_period(text, match)
             return _PdfAnnualReturnObservation(
                 raw_value=raw_value,
                 value=_parse_percent(raw_value),
@@ -2093,6 +2165,8 @@ def _extract_pdf_annual_return(
                 field_key=field_key,
                 source_page=page_index,
                 snippet=" ".join(match.group(0).split()),
+                period_end=period_end,
+                period_unresolved=period_unresolved,
             )
     return None
 
@@ -2126,9 +2200,11 @@ def _compare_pdf_annual_return(
     primary_content: bytes,
     primary_extraction: ExtractedDocumentResult | None,
     workbook_document: Document | None,
+    workbook_annual_series: PerformanceSeries | None = None,
+    workbook_annual_metadata: dict[str, dict[str, Any]] | None = None,
     threshold_percent: float = DEFAULT_ESCALATION_THRESHOLD_PERCENT,
 ) -> dict[str, Any]:
-    """Compare a PDF deck's stated 1Y/annual return against workbook-compounded 1Y return."""
+    """Compare a deck claim with a workbook return for the same reporting period."""
     details: dict[str, Any] = {
         "status": "unavailable",
         "reason": None,
@@ -2151,16 +2227,16 @@ def _compare_pdf_annual_return(
         return details
 
     normalized_workbook = normalize_series(workbook_series)
-    if len(normalized_workbook.points) < _ANNUAL_WINDOW_MONTHS:
-        details["reason"] = "insufficient_workbook_history"
-        return details
-
     deck_observation = _extract_pdf_annual_return(
         primary_content=primary_content,
         primary_extraction=primary_extraction,
     )
     if deck_observation is None:
-        details["reason"] = "no_deck_annual_return"
+        details["reason"] = (
+            "insufficient_workbook_history"
+            if len(normalized_workbook.points) < _ANNUAL_WINDOW_MONTHS
+            else "no_deck_annual_return"
+        )
         return details
 
     details["deck_return_raw"] = deck_observation.raw_value
@@ -2173,25 +2249,56 @@ def _compare_pdf_annual_return(
         "snippet": deck_observation.snippet,
     }
 
-    window = normalized_workbook.points[-_ANNUAL_WINDOW_MONTHS:]
-    workbook_basis = _workbook_window_basis(window, workbook_monthly_metadata)
-    details["workbook_basis"] = workbook_basis
-    details["workbook_window"] = {
-        "start": window[0].as_of.isoformat(),
-        "end": window[-1].as_of.isoformat(),
-        "months": len(window),
-    }
-
-    if detect_missing_months(PerformanceSeries("monthly", window)):
-        details.update(
-            status="non_comparable",
-            reason="non_contiguous_workbook_window",
-            escalate=True,
-        )
+    if deck_observation.period_unresolved:
+        details.update(status="non_comparable", reason="unresolved_deck_period_end", escalate=True)
         return details
+    period_end = deck_observation.period_end
+    if period_end is not None:
+        details["deck_period_end"] = period_end.isoformat()
+    monthly_points = normalized_workbook.points
+    window = tuple(
+        point for point in monthly_points if period_end is None or point.as_of <= period_end
+    )[-_ANNUAL_WINDOW_MONTHS:]
+    window_reason = None
+    if period_end is not None and (not window or window[-1].as_of != period_end):
+        window_reason = "workbook_period_end_unavailable"
+    elif len(window) < _ANNUAL_WINDOW_MONTHS:
+        window_reason = "insufficient_workbook_history"
+    elif detect_missing_months(PerformanceSeries("monthly", window)):
+        window_reason = "non_contiguous_workbook_window"
 
-    workbook_compounded = math.prod(1.0 + point.value for point in window) - 1.0
-    details["workbook_compounded_return"] = round(workbook_compounded, 8)
+    if window_reason is None:
+        workbook_return = math.prod(1.0 + point.value for point in window) - 1.0
+        workbook_basis = _workbook_window_basis(window, workbook_monthly_metadata)
+        details["workbook_compounded_return"] = round(workbook_return, 8)
+    else:
+        # For an undated claim, only a reported annual return in the workbook's
+        # latest monthly year is eligible as a fallback.
+        annual_end = period_end or date(monthly_points[-1].as_of.year, 12, 31)
+        # Keep the submitted date so a fiscal-year return cannot match a calendar-year claim.
+        annual_points = workbook_annual_series.points if workbook_annual_series else ()
+        annual_point = next((point for point in annual_points if point.as_of == annual_end), None)
+        if annual_point is None:
+            details["reason"] = window_reason
+            if len(window) == _ANNUAL_WINDOW_MONTHS:
+                details["workbook_basis"] = _workbook_window_basis(
+                    window, workbook_monthly_metadata
+                )
+                details["workbook_window"] = _workbook_window_details(window)
+            if period_end is not None or window_reason == "non_contiguous_workbook_window":
+                details.update(status="non_comparable", escalate=True)
+            return details
+        workbook_return = annual_point.value
+        workbook_basis = _workbook_window_basis((annual_point,), workbook_annual_metadata)
+        details["workbook_annual_period_end"] = annual_end.isoformat()
+        details["workbook_reported_annual_return"] = round(workbook_return, 8)
+        if workbook_annual_metadata:
+            details["workbook_annual_evidence"] = workbook_annual_metadata.get(
+                annual_end.isoformat()
+            )
+    details["workbook_basis"] = workbook_basis
+    if window_reason is None:
+        details["workbook_window"] = _workbook_window_details(window)
 
     if deck_observation.value is None:
         details.update(
@@ -2201,10 +2308,10 @@ def _compare_pdf_annual_return(
         )
         return details
 
-    absolute_difference = abs(deck_observation.value - workbook_compounded)
+    absolute_difference = abs(deck_observation.value - workbook_return)
     exceeds_tolerance, percent_difference = values_exceed_tolerance(
         deck_observation.value,
-        workbook_compounded,
+        workbook_return,
         tolerance_percent=threshold_percent,
     )
     details["absolute_difference"] = round(absolute_difference, 8)
@@ -2236,6 +2343,14 @@ def _compare_pdf_annual_return(
     return details
 
 
+def _workbook_window_details(window: Sequence[PerformancePoint]) -> dict[str, str | int]:
+    return {
+        "start": window[0].as_of.isoformat(),
+        "end": window[-1].as_of.isoformat(),
+        "months": len(window),
+    }
+
+
 def _performance_track_record_document(
     *, repository: CoreRepository, record: IngestRecord, file_entries: list[dict[str, Any]]
 ) -> Document | None:
@@ -2264,6 +2379,8 @@ def _document_comparison_series(
     ordered_slides: Sequence[OrderedPptxSlide] | None = None,
     primary_extraction: ExtractedDocumentResult | None = None,
     workbook_monthly_metadata: dict[str, dict[str, Any]] | None = None,
+    workbook_annual_series: PerformanceSeries | None = None,
+    workbook_annual_metadata: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[PerformanceSeries | None, dict[str, Any]]:
     """Return the document series to compare with the workbook, plus why it is (un)available.
 
@@ -2272,8 +2389,8 @@ def _document_comparison_series(
     only months present once in both sources are compared; the document points
     take the workbook's ``as_of`` so the resolver keeps workbook precedence and
     never adds document-only months to the resolved series. For PDF primaries,
-    an annual / 1Y return comparison against the workbook's compounded trailing
-    12-month return is attached as ``annual_return_comparison``.
+    an annual / 1Y return comparison for the deck's reporting period is attached
+    as ``annual_return_comparison``.
     """
     details: dict[str, Any] = {
         "status": "unavailable",
@@ -2311,6 +2428,8 @@ def _document_comparison_series(
                 primary_content=primary_content,
                 primary_extraction=primary_extraction,
                 workbook_document=workbook_document,
+                workbook_annual_series=workbook_annual_series,
+                workbook_annual_metadata=workbook_annual_metadata,
             )
             if annual_comparison is not None:
                 details["annual_return_comparison"] = annual_comparison
@@ -2416,7 +2535,7 @@ def _comparison_details(
 
 def _workbook_performance_series(
     content: bytes,
-) -> tuple[PerformancePayload, dict[str, dict[str, Any]]] | None:
+) -> tuple[PerformancePayload, _WorkbookReturnMetadata] | None:
     """Read canonical XLSX rows without guessing units or selecting ambiguous tables.
 
     One sheet must have `as_of` and `value` headers, with optional `frequency`
@@ -2442,7 +2561,7 @@ def _workbook_performance_series(
                 ):
                     return None
                 parsed = []
-                monthly_metadata: dict[str, dict[str, Any]] = {}
+                metadata = _WorkbookReturnMetadata(monthly={}, annual={})
                 for row_number, values in enumerate(rows, start=2):
                     if all(value is None for value in values):
                         continue
@@ -2460,10 +2579,16 @@ def _workbook_performance_series(
                             "value": row.get("value"),
                         }
                     )
-                    if str(frequency).strip().lower() == "monthly" and isinstance(as_of, str):
+                    normalized_frequency = str(frequency).strip().lower()
+                    if normalized_frequency in {"monthly", "annual"} and isinstance(as_of, str):
                         return_basis = row.get("return_basis")
                         currency = row.get("currency")
-                        monthly_metadata[as_of] = {
+                        frequency_metadata = (
+                            metadata.monthly
+                            if normalized_frequency == "monthly"
+                            else metadata.annual
+                        )
+                        frequency_metadata[as_of] = {
                             "sheet": sheet.title,
                             "row": row_number,
                             "return_basis": (
@@ -2475,7 +2600,7 @@ def _workbook_performance_series(
                                 str(currency).strip().upper() if currency is not None else None
                             ),
                         }
-                candidates.append((load_xlsx_timeseries(parsed), monthly_metadata))
+                candidates.append((load_xlsx_timeseries(parsed), metadata))
             if len(candidates) != 1:
                 return None
             return candidates[0]

@@ -6243,3 +6243,107 @@ def test_ingest_pdf_deck_workbook_annual_return_mismatch_queues_review(tmp_path:
     assert gross_only_annual["deck_return"] == pytest.approx(0.184)
     assert gross_only_run["final_score"] is None
     assert any(item.escalation_reason == "annual_return_mismatch" for item in gross_only_queue)
+
+
+@pytest.fixture
+def native_pdf_text_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Supply PDF text to the production field adapter without the optional OCR package."""
+    from types import SimpleNamespace
+
+    from pypdf import PdfReader
+
+    from inv_man_intake.extraction.providers import doc_lineage_adapter
+
+    provider = doc_lineage_adapter.DocLineageExtractionProvider
+
+    def extract(path: Path, **_kwargs: object) -> SimpleNamespace:
+        pages = PdfReader(path).pages
+        return SimpleNamespace(
+            spans=[
+                SimpleNamespace(page=index, text=page.extract_text(), bbox=None, source="native")
+                for index, page in enumerate(pages, start=1)
+            ],
+            coverage=SimpleNamespace(
+                pages_with_text_layer=len(pages), pages_recognized=0, pages_unreadable=0
+            ),
+        )
+
+    monkeypatch.setattr(
+        doc_lineage_adapter,
+        "DocLineageExtractionProvider",
+        lambda: provider(extractor=extract, cache_factory=object),
+    )
+
+
+@pytest.mark.usefixtures("native_pdf_text_adapter")
+@pytest.mark.parametrize(
+    ("short_history", "period_end"),
+    [(False, date(2024, 12, 31)), (False, date(2024, 6, 30)), (True, date(2024, 12, 31))],
+    ids=["stated-year", "rolling-year", "annual-row"],
+)
+@pytest.mark.parametrize("matches", [False, True], ids=["mismatch", "aligned"])
+def test_ingest_pdf_annual_return_uses_matching_workbook_period(
+    tmp_path: Path, short_history: bool, period_end: date, matches: bool
+) -> None:
+    from openpyxl import Workbook
+
+    from inv_man_intake.workflow_validation import load_validation_queue
+
+    bundle_path = _write_external_layout_bundle(tmp_path / "bundle")
+    expected_return = 0.07 if short_history else 1.00567**12 - 1
+    claim = expected_return if matches else (0.184 if short_history else 0.182)
+    return_lines = (
+        ("Year ended June 30, 2024", f"Net Return 1Y: {claim:.1%}")
+        if period_end.month == 6
+        else (f"Net Return 1Y: {claim:.1%} for 2024",)
+    )
+    (bundle_path.parent / "summit_arc_investment_update.pdf").write_bytes(
+        _annual_return_pdf_bytes(return_lines)
+    )
+    workbook = Workbook()
+    sheet = workbook.active
+    assert sheet is not None
+    sheet.append(("as_of", "value", "frequency", "return_basis"))
+    if short_history:
+        for month, value in enumerate((0.012, -0.004, 0.009), start=1):
+            sheet.append((date(2024, month, 28), value, "monthly", "net"))
+        sheet.append((date(2024, 12, 31), expected_return, "annual", "net"))
+        sheet.append((date(2025, 12, 31), 0.184, "annual", "net"))
+    else:
+        for offset in range(24):
+            year_offset, month_index = divmod(period_end.month + offset, 12)
+            as_of = date(period_end.year - 1 + year_offset, month_index + 1, 28)
+            value = 0.00567 if offset < 12 else 0.014
+            sheet.append((as_of, value, "monthly", "net"))
+    workbook.save(bundle_path.parent / "summit_arc_track_record.xlsx")
+    workbook.close()
+
+    output = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output)]) == 0
+    run = json.loads((output / "run.json").read_text(encoding="utf-8"))
+    annual = run["performance"]["annual_return_comparison"]
+    assert annual["escalate"] is not matches
+    assert annual["status"] == "comparable"
+    assert annual["deck_period_end"] == period_end.isoformat()
+    if short_history:
+        assert annual["workbook_reported_annual_return"] == pytest.approx(expected_return)
+        assert annual["workbook_annual_period_end"] == "2024-12-31"
+        assert annual["workbook_annual_evidence"]["row"] == 5
+        assert annual["workbook_basis"] == "net"
+        assert annual["workbook_compounded_return"] is None
+    else:
+        assert annual["workbook_compounded_return"] == pytest.approx(expected_return, abs=1e-8)
+        assert annual["workbook_window"] == {
+            "start": "2023-07-31" if period_end.month == 6 else "2024-01-31",
+            "end": period_end.isoformat(),
+            "months": 12,
+        }
+    queue = load_validation_queue(output / "validation-queue.json")
+    if matches:
+        assert isinstance(run["final_score"], float)
+        assert queue == ()
+    else:
+        assert run["final_score"] is None
+        assert run["explainability"]["reason"] == "annual_return_mismatch"
+        assert [item.escalation_reason for item in queue] == ["annual_return_mismatch"]
+        assert queue[0].details == annual

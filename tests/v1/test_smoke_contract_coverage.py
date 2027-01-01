@@ -1181,6 +1181,21 @@ def test_compare_pdf_annual_return_escalates_non_comparable_shapes() -> None:
     assert mixed["workbook_basis"] == "mixed"
     assert mixed["escalate"] is True
 
+    wrong_period = _compare_pdf_annual_return(
+        workbook_series=contiguous_series,
+        workbook_monthly_metadata=None,
+        workbook_annual_series=PerformanceSeries(
+            "annual", (PerformancePoint(as_of=date(2025, 6, 30), value=0.074),)
+        ),
+        primary_document=pdf_doc,
+        primary_content=b"Net Return 1Y: 7.4% for 2025",
+        primary_extraction=_derived_extraction(**{"performance.net_return_1y": {"value": "7.4%"}}),
+        workbook_document=wb_doc,
+    )
+    assert wrong_period["status"] == "non_comparable"
+    assert wrong_period["reason"] == "workbook_period_end_unavailable"
+    assert wrong_period["escalate"] is True
+
 
 def _missing_persistence_args(call_name: str, node: ast.Call) -> set[str]:
     keywords = {keyword.arg for keyword in node.keywords if keyword.arg is not None}
