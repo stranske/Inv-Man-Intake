@@ -122,7 +122,12 @@ def test_december_reports_give_three_calendar_year_net_returns(tmp_path: Path) -
 
 
 @pytest.mark.usefixtures("local_pdf_extraction")
-def test_durable_ingest_reads_both_return_frequencies_from_the_same_report(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "frequency_order", [("M", "A"), ("A", "M")], ids=["monthly-first", "annual-first"]
+)
+def test_durable_ingest_reads_both_return_frequencies_from_the_same_report(
+    tmp_path: Path, frequency_order: tuple[str, str]
+) -> None:
     bundle = json.loads(_BUNDLE.read_text(encoding="utf-8"))
     entry = bundle["files"][-1]
     filename = entry["file_name"]
@@ -130,20 +135,27 @@ def test_durable_ingest_reads_both_return_frequencies_from_the_same_report(tmp_p
     registry_db = tmp_path / "registry.sqlite"
     store_root = tmp_path / "document-store"
     version_date = bundle["metadata"]["version_date"]
+    expected_returns = {"M": 0.06, "A": 17.85}
 
     facts = []
-    for frequency, received_at, reported in [
-        ("M", "2026-12-23T00:00:00Z", 0.06),
-        ("A", "2026-12-24T00:00:00Z", 17.85),
-    ]:
+    for day, frequency in enumerate(frequency_order, start=23):
         bundle_path = tmp_path / f"bundle-{frequency}.json"
         bundle_path.write_text(
             json.dumps(
                 {
                     **bundle,
                     "package_id": f"december-{frequency}",
-                    "metadata": {**bundle["metadata"], "received_at": received_at},
-                    "files": [{**entry, "return_frequency": frequency}],
+                    "metadata": {
+                        **bundle["metadata"],
+                        "received_at": f"2026-12-{day}T00:00:00Z",
+                    },
+                    "files": [
+                        {
+                            **entry,
+                            "return_frequency": frequency,
+                            "source_ref": f"mail:december-{frequency}",
+                        }
+                    ],
                 }
             ),
             encoding="utf-8",
@@ -158,7 +170,7 @@ def test_durable_ingest_reads_both_return_frequencies_from_the_same_report(tmp_p
         (fact,) = [item for item in result.facts if item["ontology_key"] == "perf.period_return"]
         assert fact["frequency"] == frequency
         assert fact["period_end"] == "2025-12-31"
-        assert fact["as_reported_value"] == reported
+        assert fact["as_reported_value"] == expected_returns[frequency]
         facts.append(fact)
 
     assert facts[0]["document_id"] == facts[1]["document_id"]
@@ -166,12 +178,18 @@ def test_durable_ingest_reads_both_return_frequencies_from_the_same_report(tmp_p
     source_hash = facts[0]["evidence"]["source_id"]
     with closing(sqlite3.connect(registry_db)) as connection:
         documents = connection.execute(
-            "SELECT document_id, file_hash, version_date, received_at "
+            "SELECT document_id, file_hash, version_date, received_at, source_ref "
             "FROM documents ORDER BY received_at"
         ).fetchall()
     assert documents == [
-        ("december-M:doc:0", source_hash, version_date, "2026-12-23T00:00:00+00:00"),
-        ("december-A:doc:0", source_hash, version_date, "2026-12-24T00:00:00+00:00"),
+        (
+            f"december-{frequency}:doc:0",
+            source_hash,
+            version_date,
+            f"2026-12-{day}T00:00:00+00:00",
+            f"mail:december-{frequency}",
+        )
+        for day, frequency in enumerate(frequency_order, start=23)
     ]
 
 
