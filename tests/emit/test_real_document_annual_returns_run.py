@@ -120,6 +120,45 @@ def test_december_reports_give_three_calendar_year_net_returns(tmp_path: Path) -
 
 
 @pytest.mark.usefixtures("local_pdf_extraction")
+def test_durable_ingest_reads_both_return_frequencies_from_the_same_report(tmp_path: Path) -> None:
+    bundle = json.loads(_BUNDLE.read_text(encoding="utf-8"))
+    entry = bundle["files"][-1]
+    filename = entry["file_name"]
+    shutil.copyfile(_FIXTURES / filename, tmp_path / filename)
+    registry_db = tmp_path / "registry.sqlite"
+    store_root = tmp_path / "document-store"
+
+    facts = []
+    for frequency, reported in [("M", 0.06), ("A", 17.85)]:
+        bundle_path = tmp_path / f"bundle-{frequency}.json"
+        bundle_path.write_text(
+            json.dumps(
+                {
+                    **bundle,
+                    "package_id": f"december-{frequency}",
+                    "files": [{**entry, "return_frequency": frequency}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = run_pipeline(
+            bundle_path,
+            output_dir=tmp_path / frequency,
+            registry_db=registry_db,
+            document_store_root=store_root,
+        )
+        assert result.inputs["document_ids"] == [f"december-{frequency}:doc:0"]
+        (fact,) = [item for item in result.facts if item["ontology_key"] == "perf.period_return"]
+        assert fact["frequency"] == frequency
+        assert fact["period_end"] == "2025-12-31"
+        assert fact["as_reported_value"] == reported
+        facts.append(fact)
+
+    assert facts[0]["document_id"] == facts[1]["document_id"]
+    assert facts[0]["variable_id"] != facts[1]["variable_id"]
+
+
+@pytest.mark.usefixtures("local_pdf_extraction")
 def test_december_annual_returns_deliberate_break_without_annual_title_pattern(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

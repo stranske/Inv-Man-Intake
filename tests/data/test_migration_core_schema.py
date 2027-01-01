@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import replace
 
 import pytest
 
 from inv_man_intake.data.migrations.core_schema import apply_core_schema, rollback_core_schema
+from inv_man_intake.data.migrations.provenance_history import apply_provenance_history_schema
+from inv_man_intake.data.repository import CoreRepository
 
 
 def _table_names(connection: sqlite3.Connection) -> set[str]:
@@ -70,6 +73,61 @@ def test_apply_core_schema_defines_required_columns() -> None:
     assert document_columns["created_at"] == ("TEXT", 1)
     assert document_columns["source_ref"] == ("TEXT", 0)
     assert document_columns["received_page_hint"] == ("INTEGER", 0)
+
+
+@pytest.mark.parametrize("use_repository", [False, True])
+@pytest.mark.parametrize("autocommit", [sqlite3.LEGACY_TRANSACTION_CONTROL, True])
+def test_document_schema_upgrade_preserves_existing_lineage(
+    use_repository: bool, autocommit: int | bool
+) -> None:
+    conn = sqlite3.connect(":memory:", autocommit=autocommit)
+    apply_core_schema(conn)
+    conn.executescript("""
+        DROP TABLE documents;
+        CREATE TABLE documents (
+            document_id TEXT PRIMARY KEY, fund_id TEXT NOT NULL, file_name TEXT NOT NULL,
+            file_hash TEXT NOT NULL, received_at TEXT NOT NULL, version_date TEXT NOT NULL,
+            source_channel TEXT NOT NULL, created_at TEXT NOT NULL, source_ref TEXT,
+            received_page_hint INTEGER,
+            CONSTRAINT uq_document_version UNIQUE (fund_id, file_hash, version_date),
+            FOREIGN KEY (fund_id) REFERENCES funds (fund_id) ON DELETE CASCADE
+        );
+        INSERT INTO firms (firm_id, legal_name, created_at)
+        VALUES ('firm_1', 'Alpha Capital', '2026-03-01T09:00:00Z');
+        INSERT INTO funds (fund_id, firm_id, fund_name, created_at)
+        VALUES ('fund_1', 'firm_1', 'Alpha Fund', '2026-03-01T09:00:00Z');
+        INSERT INTO documents VALUES (
+            'doc_1', 'fund_1', 'deck.pdf', 'hash-1', '2026-03-01T09:00:00Z', '2026-03-01',
+            'email', '2026-03-01T09:00:00Z', 'mail:deck', 2
+        );
+        """)
+    apply_provenance_history_schema(conn)
+    conn.executescript("""
+        INSERT INTO extracted_fields VALUES (
+            'field_1', 'doc_1', 'terms.management_fee', '1%', 0.8, 2, NULL, '2026-03-01T09:00:00Z'
+        );
+        INSERT INTO field_corrections (field_id, corrected_value, corrected_at)
+        VALUES ('field_1', '0.9%', '2026-03-02T09:00:00Z');
+        """)
+
+    repository = CoreRepository(conn)
+    if use_repository:
+        repository.ensure_core_schema()
+    else:
+        apply_core_schema(conn)
+
+    original = repository.get_document("doc_1")
+    assert original is not None
+    assert (original.source_ref, original.received_page_hint) == ("mail:deck", 2)
+    assert conn.execute("SELECT document_id FROM extracted_fields").fetchall() == [("doc_1",)]
+    assert conn.execute("SELECT corrected_value FROM field_corrections").fetchall() == [("0.9%",)]
+    assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    assert conn.execute("PRAGMA foreign_keys").fetchone() == (1,)
+    assert not conn.in_transaction
+
+    repository.create_document(replace(original, document_id="doc_2"))
+    apply_core_schema(conn)
+    assert len(repository.list_document_versions("fund_1", "deck.pdf")) == 2
 
 
 def test_apply_core_schema_enforces_foreign_key_relationships() -> None:

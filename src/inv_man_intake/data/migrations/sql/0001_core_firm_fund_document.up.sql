@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS funds (
         ON DELETE CASCADE
 );
 
+-- Document IDs belong to intake registrations. Separate packages can cite the same file version.
 CREATE TABLE IF NOT EXISTS documents (
     document_id TEXT PRIMARY KEY CHECK (length(trim(document_id)) > 0),
     fund_id TEXT NOT NULL CHECK (length(trim(fund_id)) > 0),
@@ -29,7 +30,6 @@ CREATE TABLE IF NOT EXISTS documents (
     version_date TEXT NOT NULL,
     source_channel TEXT NOT NULL CHECK (length(trim(source_channel)) > 0),
     created_at TEXT NOT NULL,
-    CONSTRAINT uq_document_version UNIQUE (fund_id, file_hash, version_date),
     CONSTRAINT fk_documents_fund
         FOREIGN KEY (fund_id)
         REFERENCES funds (fund_id)
