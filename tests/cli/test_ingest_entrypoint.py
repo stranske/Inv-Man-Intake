@@ -6277,36 +6277,45 @@ def native_pdf_text_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.usefixtures("native_pdf_text_adapter")
 @pytest.mark.parametrize(
-    ("short_history", "period_end", "return_lines"),
+    ("monthly_history", "period_end", "return_lines"),
     [
         pytest.param(
-            False, date(2024, 12, 31), ("Net Return 1Y: {claim:.1%} for 2024",), id="stated-year"
+            "complete",
+            date(2024, 12, 31),
+            ("Net Return 1Y: {claim:.1%} for 2024",),
+            id="stated-year",
         ),
         pytest.param(
-            False,
+            "complete",
             date(2024, 6, 30),
             ("Year ended June 30, 2024", "Net Return 1Y: {claim:.1%}"),
             id="rolling-year",
         ),
         pytest.param(
-            False,
+            "complete",
             date(2024, 12, 31),
             ("Performance as of 2025-12-31", "Net Return 1Y: {claim:.1%} as of 2024-12-31"),
             id="claim-date-overrides-page-date",
         ),
         pytest.param(
-            True,
+            "short",
             date(2024, 12, 31),
             ("Net Return 1Y: {claim:.1%} for 2024",),
             id="same-year-annual-row",
         ),
-        pytest.param(True, None, ("Net Return 1Y: {claim:.1%}",), id="undated-annual-row"),
+        pytest.param(
+            "later-complete",
+            date(2024, 12, 31),
+            ("Net Return 1Y: {claim:.1%} for 2024",),
+            id="same-year-annual-row-with-newer-monthly-window",
+        ),
+        pytest.param("short", None, ("Net Return 1Y: {claim:.1%}",), id="undated-annual-row"),
     ],
 )
 @pytest.mark.parametrize("matches", [False, True], ids=["mismatch", "aligned"])
 def test_ingest_pdf_annual_return_uses_matching_workbook_period(
     tmp_path: Path,
-    short_history: bool,
+    monthly_history: Literal["complete", "short", "later-complete"],
     period_end: date | None,
     return_lines: tuple[str, ...],
     matches: bool,
@@ -6316,8 +6325,9 @@ def test_ingest_pdf_annual_return_uses_matching_workbook_period(
     from inv_man_intake.workflow_validation import load_validation_queue
 
     bundle_path = _write_external_layout_bundle(tmp_path / "bundle")
-    expected_return = 0.07 if short_history else 1.00567**12 - 1
-    claim = expected_return if matches else (0.184 if short_history else 0.182)
+    uses_reported_annual = monthly_history != "complete"
+    expected_return = 0.07 if uses_reported_annual else 1.00567**12 - 1
+    claim = expected_return if matches else (0.184 if uses_reported_annual else 0.182)
     (bundle_path.parent / "summit_arc_investment_update.pdf").write_bytes(
         _annual_return_pdf_bytes(tuple(line.format(claim=claim) for line in return_lines))
     )
@@ -6325,12 +6335,19 @@ def test_ingest_pdf_annual_return_uses_matching_workbook_period(
     sheet = workbook.active
     assert sheet is not None
     sheet.append(("as_of", "value", "frequency", "return_basis"))
-    if short_history:
-        for month, value in enumerate((0.012, -0.004, 0.009), start=1):
+    if uses_reported_annual:
+        # Keep the longer history contiguous so the monthly gap policy does not affect scoring.
+        first_month = 10 if monthly_history == "later-complete" else 1
+        for month, value in enumerate((0.012, -0.004, 0.009), start=first_month):
             sheet.append((date(2024, month, 28), value, "monthly", "net"))
         sheet.append((date(2024, 12, 31), expected_return, "annual", "net"))
         # The newer annual row matches the disputed claim and would hide the conflict.
         sheet.append((date(2025, 12, 31), 0.184, "annual", "net"))
+        if monthly_history == "later-complete":
+            # The newer monthly window also compounds to the disputed claim.
+            later_monthly_return = 1.184 ** (1 / 12) - 1
+            for month in range(1, 13):
+                sheet.append((date(2025, month, 28), later_monthly_return, "monthly", "net"))
     else:
         assert period_end is not None
         for offset in range(24):
@@ -6353,13 +6370,16 @@ def test_ingest_pdf_annual_return_uses_matching_workbook_period(
         abs(round(claim, 3) - expected_return), abs=1e-8
     )
     assert annual.get("deck_period_end") == (period_end.isoformat() if period_end else None)
-    if short_history:
-        assert len(run["performance"]["monthly"]) == 3
+    if uses_reported_annual:
+        assert len(run["performance"]["monthly"]) == (
+            15 if monthly_history == "later-complete" else 3
+        )
         assert annual["workbook_reported_annual_return"] == pytest.approx(expected_return)
         assert annual["workbook_annual_period_end"] == "2024-12-31"
         assert annual["workbook_annual_evidence"]["row"] == 5
         assert annual["workbook_basis"] == "net"
         assert annual["workbook_compounded_return"] is None
+        assert annual["workbook_window"] is None
     else:
         assert period_end is not None
         assert annual["workbook_compounded_return"] == pytest.approx(expected_return, abs=1e-8)
