@@ -6295,7 +6295,10 @@ def native_pdf_text_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
             id="claim-date-overrides-page-date",
         ),
         pytest.param(
-            True, date(2024, 12, 31), ("Net Return 1Y: {claim:.1%} for 2024",), id="annual-row"
+            True,
+            date(2024, 12, 31),
+            ("Net Return 1Y: {claim:.1%} for 2024",),
+            id="same-year-annual-row",
         ),
         pytest.param(True, None, ("Net Return 1Y: {claim:.1%}",), id="undated-annual-row"),
     ],
@@ -6326,7 +6329,8 @@ def test_ingest_pdf_annual_return_uses_matching_workbook_period(
         for month, value in enumerate((0.012, -0.004, 0.009), start=1):
             sheet.append((date(2024, month, 28), value, "monthly", "net"))
         sheet.append((date(2024, 12, 31), expected_return, "annual", "net"))
-        sheet.append((date(2025, 12, 31), 0.184, "annual", "net"))
+        if period_end is None:
+            sheet.append((date(2025, 12, 31), 0.184, "annual", "net"))
     else:
         assert period_end is not None
         for offset in range(24):
@@ -6341,8 +6345,10 @@ def test_ingest_pdf_annual_return_uses_matching_workbook_period(
     assert main([str(bundle_path), "--out", str(output)]) == 0
     run = json.loads((output / "run.json").read_text(encoding="utf-8"))
     annual = run["performance"]["annual_return_comparison"]
-    assert annual["escalate"] is not matches
+    assert annual["escalate"] is (not matches), annual
     assert annual["status"] == "comparable"
+    assert annual["reason"] == (None if matches else "annual_return_mismatch")
+    assert annual["deck_return"] == pytest.approx(round(claim, 3))
     assert annual.get("deck_period_end") == (period_end.isoformat() if period_end else None)
     if short_history:
         assert len(run["performance"]["monthly"]) == 3
