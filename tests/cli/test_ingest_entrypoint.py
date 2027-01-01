@@ -6341,8 +6341,9 @@ def test_ingest_pdf_annual_return_uses_matching_workbook_period(
         for month, value in enumerate((0.012, -0.004, 0.009), start=first_month):
             sheet.append((date(2024, month, 28), value, "monthly", "net"))
         sheet.append((date(2024, 12, 31), expected_return, "annual", "net"))
-        # The newer annual row matches the disputed claim and would hide the conflict.
-        sheet.append((date(2025, 12, 31), 0.184, "annual", "net"))
+        if monthly_history == "later-complete" or period_end is None:
+            # The newer annual row matches the disputed claim and would hide the conflict.
+            sheet.append((date(2025, 12, 31), 0.184, "annual", "net"))
         if monthly_history == "later-complete":
             # The newer monthly window also compounds to the disputed claim.
             later_monthly_return = 1.184 ** (1 / 12) - 1
@@ -6350,10 +6351,11 @@ def test_ingest_pdf_annual_return_uses_matching_workbook_period(
                 sheet.append((date(2025, month, 28), later_monthly_return, "monthly", "net"))
     else:
         assert period_end is not None
+        later_monthly_return = 1.1816 ** (1 / 12) - 1
         for offset in range(24):
             year_offset, month_index = divmod(period_end.month + offset, 12)
             as_of = date(period_end.year - 1 + year_offset, month_index + 1, 28)
-            value = 0.00567 if offset < 12 else 0.014
+            value = 0.00567 if offset < 12 else later_monthly_return
             sheet.append((as_of, value, "monthly", "net"))
     workbook.save(bundle_path.parent / "summit_arc_track_record.xlsx")
     workbook.close()
@@ -6391,9 +6393,15 @@ def test_ingest_pdf_annual_return_uses_matching_workbook_period(
     queue = load_validation_queue(output / "validation-queue.json")
     if matches:
         assert isinstance(run["final_score"], float)
+        assert isinstance(_component_scores(run)["risk_adjusted_returns"], float)
         assert queue == ()
     else:
         assert run["final_score"] is None
-        assert run["explainability"]["reason"] == "annual_return_mismatch"
+        assert run["explainability"] == {
+            "status": "unavailable",
+            "overall_score": None,
+            "reason": "annual_return_mismatch",
+        }
         assert [item.escalation_reason for item in queue] == ["annual_return_mismatch"]
+        assert queue[0].state == "pending_triage"
         assert queue[0].details == annual
