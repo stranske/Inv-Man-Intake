@@ -6287,6 +6287,12 @@ def native_pdf_text_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
         ),
         pytest.param(
             "complete",
+            date(2024, 12, 31),
+            ("Net Return 1Y: {claim:.1%} for 2024-12-31",),
+            id="stated-iso-period-end",
+        ),
+        pytest.param(
+            "complete",
             date(2024, 6, 30),
             ("Year ended June 30, 2024", "Net Return 1Y: {claim:.1%}"),
             id="rolling-year",
@@ -6302,6 +6308,12 @@ def native_pdf_text_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
             date(2024, 12, 31),
             ("Net Return 1Y: {claim:.1%} for 2024",),
             id="same-year-annual-row",
+        ),
+        pytest.param(
+            "short",
+            date(2024, 6, 30),
+            ("Net Return 1Y: {claim:.1%} for 2024-06-30",),
+            id="stated-iso-period-end-annual-row",
         ),
         pytest.param(
             "short",

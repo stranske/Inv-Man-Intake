@@ -1991,8 +1991,9 @@ _DECK_PERIOD_END_RE = re.compile(
     r"(\d{4}-\d{2}-\d{2}|[A-Za-z]+[ \t]+\d{1,2},?[ \t]+\d{4}|\d{4})\b",
     re.IGNORECASE,
 )
-_DECK_RETURN_YEAR_RE = re.compile(
-    r"\b(?:for[ \t]+(?:(?:the[ \t]+)?(?:calendar[ \t]+)?year[ \t]+)?|CY)" r"(\d{4})(?![\d-])\b",
+_DECK_RETURN_FOR_PERIOD_RE = re.compile(
+    r"\b(?:for[ \t]+(?:(?:the[ \t]+)?(?:calendar[ \t]+)?year[ \t]+)?|CY)"
+    r"(\d{4}(?:-\d{2}-\d{2})?)(?![\d-])\b",
     re.IGNORECASE,
 )
 _DECK_NET_RETURN_LABEL_RE = re.compile(r"\bnet[ \t]+return[ \t]+1y\b", re.IGNORECASE)
@@ -2076,7 +2077,7 @@ def _deck_return_period(page_text: str, claim: re.Match[str] | None) -> tuple[da
         claim_line = page_text[line_start : line_end if line_end >= 0 else len(page_text)]
         periods = [match.group(1) for match in _DECK_PERIOD_END_RE.finditer(claim_line)]
         if not periods:
-            periods = [match.group(1) for match in _DECK_RETURN_YEAR_RE.finditer(claim_line)]
+            periods = [match.group(1) for match in _DECK_RETURN_FOR_PERIOD_RE.finditer(claim_line)]
     if not periods:
         periods = [
             match.group(1)
