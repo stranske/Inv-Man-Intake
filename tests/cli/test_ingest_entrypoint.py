@@ -6329,8 +6329,8 @@ def test_ingest_pdf_annual_return_uses_matching_workbook_period(
         for month, value in enumerate((0.012, -0.004, 0.009), start=1):
             sheet.append((date(2024, month, 28), value, "monthly", "net"))
         sheet.append((date(2024, 12, 31), expected_return, "annual", "net"))
-        if period_end is None:
-            sheet.append((date(2025, 12, 31), 0.184, "annual", "net"))
+        # The newer annual row matches the disputed claim and would hide the conflict.
+        sheet.append((date(2025, 12, 31), 0.184, "annual", "net"))
     else:
         assert period_end is not None
         for offset in range(24):
@@ -6349,6 +6349,9 @@ def test_ingest_pdf_annual_return_uses_matching_workbook_period(
     assert annual["status"] == "comparable"
     assert annual["reason"] == (None if matches else "annual_return_mismatch")
     assert annual["deck_return"] == pytest.approx(round(claim, 3))
+    assert annual["absolute_difference"] == pytest.approx(
+        abs(round(claim, 3) - expected_return), abs=1e-8
+    )
     assert annual.get("deck_period_end") == (period_end.isoformat() if period_end else None)
     if short_history:
         assert len(run["performance"]["monthly"]) == 3
