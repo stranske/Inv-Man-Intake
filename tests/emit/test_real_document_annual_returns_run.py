@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from io import BytesIO
 from pathlib import Path
 
@@ -127,15 +129,20 @@ def test_durable_ingest_reads_both_return_frequencies_from_the_same_report(tmp_p
     shutil.copyfile(_FIXTURES / filename, tmp_path / filename)
     registry_db = tmp_path / "registry.sqlite"
     store_root = tmp_path / "document-store"
+    version_date = bundle["metadata"]["version_date"]
 
     facts = []
-    for frequency, reported in [("M", 0.06), ("A", 17.85)]:
+    for frequency, received_at, reported in [
+        ("M", "2026-12-23T00:00:00Z", 0.06),
+        ("A", "2026-12-24T00:00:00Z", 17.85),
+    ]:
         bundle_path = tmp_path / f"bundle-{frequency}.json"
         bundle_path.write_text(
             json.dumps(
                 {
                     **bundle,
                     "package_id": f"december-{frequency}",
+                    "metadata": {**bundle["metadata"], "received_at": received_at},
                     "files": [{**entry, "return_frequency": frequency}],
                 }
             ),
@@ -156,6 +163,16 @@ def test_durable_ingest_reads_both_return_frequencies_from_the_same_report(tmp_p
 
     assert facts[0]["document_id"] == facts[1]["document_id"]
     assert facts[0]["variable_id"] != facts[1]["variable_id"]
+    source_hash = facts[0]["evidence"]["source_id"]
+    with closing(sqlite3.connect(registry_db)) as connection:
+        documents = connection.execute(
+            "SELECT document_id, file_hash, version_date, received_at "
+            "FROM documents ORDER BY received_at"
+        ).fetchall()
+    assert documents == [
+        ("december-M:doc:0", source_hash, version_date, "2026-12-23T00:00:00+00:00"),
+        ("december-A:doc:0", source_hash, version_date, "2026-12-24T00:00:00+00:00"),
+    ]
 
 
 @pytest.mark.usefixtures("local_pdf_extraction")
