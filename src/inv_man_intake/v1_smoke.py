@@ -1994,20 +1994,27 @@ _DECK_PERIOD_END_VALUE = (
     r"|\d{1,4}(?:[/.-]\d{1,4}){2}|\d{4}[/-]\d{1,4}|\d{1,2}[/-]\d{4}"
     r"|(?:\d{1,2}(?:st|nd|rd|th)?[ \t]+)?"
     r"(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?|q[1-4]),?[ \t]+\d{4}"
-    r")(?![/-])\b"
+    r"|FY[ \t]*\d{2,4}"
+    r")(?![/-]|\.\d)\b"
 )
 _DECK_PERIOD_END_RE = re.compile(
-    r"\b(?:as[ \t]+of|(?:period|(?:calendar[ \t]+)?year|12[ \t]+months|12-month[ \t]+period)"
+    r"\b(?:as[ \t]+of|(?:period|(?:(?:calendar|fiscal)[ \t]+)?year|12[ \t]+months|12-month[ \t]+period)"
     rf"[ \t]+end(?:ed|ing)?)[ \t]*:?[ \t]*{_DECK_PERIOD_END_VALUE}",
     re.IGNORECASE,
 )
 _DECK_RETURN_FOR_PERIOD_RE = re.compile(
-    r"\b(?:for[ \t]+(?:(?:the[ \t]+)?(?:calendar[ \t]+)?year[ \t]+)?|CY)" + _DECK_PERIOD_END_VALUE,
+    r"\b(?:for[ \t]+(?:(?:the[ \t]+)?(?:calendar[ \t]+)?year[ \t]+)?|CY[ \t]*)"
+    + _DECK_PERIOD_END_VALUE,
     re.IGNORECASE,
+)
+# A period written directly after the claim's value or directly before its label.
+_DECK_PERIOD_AFTER_CLAIM_RE = re.compile(r"\A[^\w%]*" + _DECK_PERIOD_END_VALUE, re.IGNORECASE)
+_DECK_PERIOD_BEFORE_CLAIM_RE = re.compile(
+    r"\b" + _DECK_PERIOD_END_VALUE + r"[^\w%]*\Z", re.IGNORECASE
 )
 # A page heading starts with its period, or names performance or returns shortly before it.
 _DECK_PERIOD_HEADING_RE = re.compile(
-    r"(?:[^;|%]*?\b(?:performance|returns?)\b(?:[^\w.;|%]*\b[A-Za-z]+\b){0,4}?)?[^\w.;|%]*"
+    r"(?:[^;|%]*?\b(?:performance|returns?)\b(?:[^\w.;|%]*\b[A-Za-z]+\b){0,4}?|[^\w%]*for(?:[ \t]+the)?\b)?[^\w.;|%]*"
     + _DECK_PERIOD_END_RE.pattern,
     re.IGNORECASE,
 )
@@ -2109,10 +2116,15 @@ def _deck_return_period(page_text: str, claim: re.Match[str] | None) -> tuple[da
         line_end = page_text.find("\n", claim.end())
         following_text = page_text[claim.end() : line_end if line_end >= 0 else None]
         preceding_text = page_text[line_start : claim.start()]
-        for context in (following_text, preceding_text):
+        for context, adjacent_period in (
+            (following_text, _DECK_PERIOD_AFTER_CLAIM_RE),
+            (preceding_text, _DECK_PERIOD_BEFORE_CLAIM_RE),
+        ):
             periods = _deck_period_values(context, _DECK_PERIOD_END_RE)
             if not periods:
                 periods = _deck_period_values(context, _DECK_RETURN_FOR_PERIOD_RE)
+            if not periods:
+                periods = _deck_period_values(context, adjacent_period)
             if periods:
                 break
     if not periods:
@@ -2120,6 +2132,13 @@ def _deck_return_period(page_text: str, claim: re.Match[str] | None) -> tuple[da
             period
             for line in page_text.splitlines()
             if _DECK_PERIOD_HEADING_RE.match(line.strip()) is not None
+            for period in _deck_period_values(line, _DECK_PERIOD_END_RE)
+        ]
+    if not periods:
+        # With no performance heading, any other stated period is better than assuming none.
+        periods = [
+            period
+            for line in page_text.splitlines()
             for period in _deck_period_values(line, _DECK_PERIOD_END_RE)
         ]
     if not periods:
@@ -2212,11 +2231,31 @@ def _extract_pdf_annual_return(
     return None
 
 
+def _is_month_end_market_holiday(day: date) -> bool:
+    """Identify Memorial Day and Good Friday, which can fall on a month's last weekday."""
+    if (day.month, day.day, day.weekday()) == (5, 31, 0):
+        return True
+    # Anonymous Gregorian algorithm for Easter Sunday; Good Friday is two days earlier.
+    century, year_of_century = divmod(day.year, 100)
+    golden = day.year % 19
+    moon = (
+        19 * golden + century - century // 4 - (century - (century + 8) // 25 + 1) // 3 + 15
+    ) % 30
+    weekday = (32 + 2 * (century % 4) + 2 * (year_of_century // 4) - moon - year_of_century % 4) % 7
+    correction = (golden + 11 * moon + 22 * weekday) // 451
+    month, day_index = divmod(moon + weekday - 7 * correction + 114, 31)
+    return day == date(day.year, month, day_index + 1) - timedelta(days=2)
+
+
 def _monthly_window_end(period_end: date, submitted_points: Sequence[PerformancePoint]) -> date:
-    """Map a month's last weekday, or a submitted row's own date, to its month-end."""
+    """Map a month's last trading day, or a submitted row's own date, to its month-end."""
     month_end = normalize_date_input(period_end, frequency="monthly")
-    last_weekday = month_end - timedelta(days=max(0, month_end.weekday() - 4))
-    if period_end == last_weekday or any(point.as_of == period_end for point in submitted_points):
+    last_trading_day = month_end - timedelta(days=max(0, month_end.weekday() - 4))
+    if _is_month_end_market_holiday(last_trading_day):
+        last_trading_day -= timedelta(days=3 if last_trading_day.weekday() == 0 else 1)
+    if period_end == last_trading_day or any(
+        point.as_of == period_end for point in submitted_points
+    ):
         return month_end
     return period_end
 

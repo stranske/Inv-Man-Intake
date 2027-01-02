@@ -6435,6 +6435,51 @@ def native_pdf_text_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
             ),
             id="other-metric-date-on-heading-line",
         ),
+        pytest.param(
+            "complete",
+            date(2024, 12, 31),
+            (
+                "For the year ended December 31, 2024",
+                "Net Return 1Y: {claim:.1%}",
+            ),
+            id="for-the-year-ended-heading",
+        ),
+        pytest.param(
+            "complete",
+            date(2024, 6, 30),
+            (
+                "Fiscal year ended June 30, 2024",
+                "Net Return 1Y: {claim:.1%}",
+            ),
+            id="fiscal-year-ended-heading",
+        ),
+        pytest.param(
+            "complete",
+            date(2024, 12, 31),
+            (
+                "Fund data as of December 31, 2024",
+                "Net Return 1Y: {claim:.1%}",
+            ),
+            id="other-page-date-without-heading",
+        ),
+        pytest.param(
+            "complete",
+            date(2024, 12, 31),
+            ("2024 Net Return 1Y: {claim:.1%}",),
+            id="year-before-claim",
+        ),
+        pytest.param(
+            "complete",
+            date(2024, 12, 31),
+            ("Net Return 1Y: {claim:.1%} (2024)",),
+            id="year-after-claim",
+        ),
+        pytest.param(
+            "complete",
+            date(2024, 12, 31),
+            ("Net Return 1Y: {claim:.1%} (CY 2024)",),
+            id="calendar-year-after-claim",
+        ),
         pytest.param("short", None, ("Net Return 1Y: {claim:.1%}",), id="undated-annual-row"),
     ],
 )
@@ -6496,14 +6541,17 @@ def test_ingest_pdf_annual_return_uses_matching_workbook_period(
     assert main([str(bundle_path), "--out", str(output)]) == 0
     run = json.loads((output / "run.json").read_text(encoding="utf-8"))
     annual = run["performance"]["annual_return_comparison"]
-    assert annual["escalate"] is (not matches), annual
+    assert annual["escalate"] is not matches
     assert annual["status"] == "comparable"
     assert annual["reason"] == (None if matches else "annual_return_mismatch")
     assert annual["deck_return"] == pytest.approx(round(claim, 3))
     assert annual["absolute_difference"] == pytest.approx(
         abs(round(claim, 3) - expected_return), abs=1e-8
     )
-    assert annual.get("deck_period_end") == (period_end.isoformat() if period_end else None)
+    if period_end is None:
+        assert "deck_period_end" not in annual
+    else:
+        assert annual["deck_period_end"] == period_end.isoformat()
     if uses_reported_annual:
         assert len(run["performance"]["monthly"]) == (
             15 if monthly_history == "later-complete" else 3
@@ -6530,6 +6578,7 @@ def test_ingest_pdf_annual_return_uses_matching_workbook_period(
     else:
         assert run["final_score"] is None
         assert run["status"] == "partial"
+        assert run["explainability"]["reason"] == "annual_return_mismatch"
         assert run["explainability"] == {
             "status": "unavailable",
             "overall_score": None,
@@ -6613,6 +6662,8 @@ def _assert_withheld_and_queued(
         ),
         pytest.param(("Year ended December 2024", "Net Return 1Y: 18.2%"), id="month-without-day"),
         pytest.param(("As of 2024-6-30", "Net Return 1Y: 18.2%"), id="unpadded-numeric-date"),
+        pytest.param(("As of 2024.06.30", "Net Return 1Y: 18.2%"), id="dotted-numeric-date"),
+        pytest.param(("Net Return 1Y: 18.2% for FY2024",), id="fiscal-year-without-end-date"),
     ],
 )
 def test_ingest_pdf_annual_return_unresolved_period_queues_review(
@@ -6640,6 +6691,10 @@ def test_ingest_pdf_annual_return_unresolved_period_queues_review(
         pytest.param(
             "March 28, 2024", "2024-03-28", {(2024, 3): 28}, "2024-03-31", id="market-holiday"
         ),
+        pytest.param(
+            "March 28, 2024", "2024-03-28", {}, "2024-03-31", id="good-friday-calendar-row"
+        ),
+        pytest.param("June 27, 2024", "2024-06-27", {}, None, id="day-before-last-trading-day"),
         pytest.param("June 14, 2024", "2024-06-14", {}, None, id="mid-month-is-not-equivalent"),
     ],
 )
@@ -6694,3 +6749,14 @@ def test_ingest_pdf_annual_return_keeps_basis_for_compact_annual_dates(
     assert annual["workbook_annual_evidence"]["row"] == 5
     assert annual["workbook_annual_evidence"]["return_basis"] == "gross"
     _assert_withheld_and_queued(run, queue, annual)
+
+
+def test_month_end_market_holidays_shift_the_last_trading_day() -> None:
+    def window_end(day: date) -> date:
+        return v1_smoke._monthly_window_end(day, ())
+
+    assert window_end(date(2021, 5, 28)) == date(2021, 5, 31)
+    assert window_end(date(2018, 3, 29)) == date(2018, 3, 31)
+    assert window_end(date(2024, 3, 28)) == date(2024, 3, 31)
+    # 31 March 2023 was a normal Friday, and Good Friday fell on 7 April.
+    assert window_end(date(2023, 3, 30)) == date(2023, 3, 30)
