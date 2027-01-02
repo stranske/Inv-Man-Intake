@@ -450,3 +450,200 @@ def test_pdf_primary_visible_text_ignores_commented_refs_and_spoofed_dict_string
     visible = PdfPrimaryExtractionProvider.visible_text(pdf)
     assert visible == "Portfolio Overview"
     assert classify_doc_type(visible) is DocumentType.UNKNOWN
+
+
+def test_pdf_primary_visible_text_skips_inline_image_binary_payload() -> None:
+    from inv_man_intake.extraction.doc_type import DocumentType, classify_doc_type
+
+    # Unmatched '(' and fake text ops inside BI ... ID ... EI must neither leak nor swallow text.
+    content_stream = (
+        b"q 10 0 0 10 0 0 cm\n"
+        b"BI /W 2 /H 2 /CS /G /BPC 8 ID (\x00BT (ddq) Tj ET %\n"
+        b"EI\n"
+        b"Q\n"
+        b"BT /F1 12 Tf 72 720 Td (Due Diligence Questionnaire) Tj ET\n"
+    )
+    pdf = (
+        b"%PDF-1.4\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n"
+        b"4 0 obj << /Length "
+        + str(len(content_stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + content_stream
+        + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    visible = PdfPrimaryExtractionProvider.visible_text(pdf)
+    assert visible == "Due Diligence Questionnaire"
+    assert "ddq" not in visible.lower()
+    assert classify_doc_type(visible) is DocumentType.DDQ
+
+
+def test_pdf_primary_visible_text_follows_last_trailer_root_for_incremental_updates() -> None:
+    from inv_man_intake.extraction.doc_type import DocumentType, classify_doc_type
+
+    stale_stream = b"BT /F1 12 Tf 72 720 Td (Due Diligence Questionnaire) Tj ET"
+    active_stream = b"BT /F1 12 Tf 72 720 Td (Quarterly Portfolio Review) Tj ET"
+    pdf = (
+        b"%PDF-1.4\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n"
+        b"4 0 obj << /Length "
+        + str(len(stale_stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + stale_stream
+        + b"\nendstream\nendobj\n"
+        b"trailer << /Root 1 0 R >>\n"
+        b"%%EOF\n"
+        b"10 0 obj << /Type /Catalog /Pages 11 0 R >> endobj\n"
+        b"11 0 obj << /Type /Pages /Kids [12 0 R] /Count 1 >> endobj\n"
+        b"12 0 obj << /Type /Page /Parent 11 0 R /Contents 13 0 R >> endobj\n"
+        b"13 0 obj << /Length "
+        + str(len(active_stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + active_stream
+        + b"\nendstream\nendobj\n"
+        b"trailer << /Root 10 0 R >>\n"
+        b"%%EOF\n"
+    )
+    visible = PdfPrimaryExtractionProvider.visible_text(pdf)
+    assert visible == "Quarterly Portfolio Review"
+    assert classify_doc_type(visible) is DocumentType.UNKNOWN
+
+    # PDF 1.5+ /Type /XRef stream carrying updated /Root also supersedes an earlier catalog.
+    xref_pdf = (
+        b"%PDF-1.5\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n"
+        b"4 0 obj << /Length "
+        + str(len(stale_stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + stale_stream
+        + b"\nendstream\nendobj\n"
+        b"10 0 obj << /Type /Catalog /Pages 11 0 R >> endobj\n"
+        b"11 0 obj << /Type /Pages /Kids [12 0 R] /Count 1 >> endobj\n"
+        b"12 0 obj << /Type /Page /Parent 11 0 R /Contents 13 0 R >> endobj\n"
+        b"13 0 obj << /Length "
+        + str(len(active_stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + active_stream
+        + b"\nendstream\nendobj\n"
+        b"14 0 obj << /Type /XRef /Root 10 0 R /Length 0 >>\nstream\n\nendstream\nendobj\n"
+        b"%%EOF\n"
+    )
+    assert PdfPrimaryExtractionProvider.visible_text(xref_pdf) == "Quarterly Portfolio Review"
+
+
+def test_pdf_primary_visible_text_decodes_hex_escaped_names_and_per_filter_decode_parms() -> None:
+    import base64
+    import zlib
+
+    from inv_man_intake.extraction.doc_type import DocumentType, classify_doc_type
+
+    compressed = zlib.compress(b"BT /F1 12 Tf 72 720 Td (Due Diligence Questionnaire) Tj ET")
+    escaped_name_pdf = (
+        b"%PDF-1.4\n"
+        b"1 0 obj << /Ty#70e /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"3 0 obj << /Type /Pa#67e /Parent 2 0 R /Contents 4 0 R >> endobj\n"
+        b"4 0 obj << /Fil#74er /Flate#44ecode /Length "
+        + str(len(compressed)).encode("ascii")
+        + b" >>\nstream\n"
+        + compressed
+        + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    visible = PdfPrimaryExtractionProvider.visible_text(escaped_name_pdf)
+    assert visible == "Due Diligence Questionnaire"
+    assert classify_doc_type(visible) is DocumentType.DDQ
+
+    # Per-filter /DecodeParms array with unsupported PNG predictor must return empty, not garbage.
+    predicted_payload = base64.a85encode(zlib.compress(b"\x02BT /F1 12 Tf (ddq) Tj ET"), adobe=True)
+    predicted_pdf = (
+        b"%PDF-1.4\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n"
+        b"4 0 obj << /Filter [/ASCII85Decode /FlateDecode] "
+        b"/DecodeParms [null << /Predictor 12 /Columns 4 >>] /Length "
+        + str(len(predicted_payload)).encode("ascii")
+        + b" >>\nstream\n"
+        + predicted_payload
+        + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    assert PdfPrimaryExtractionProvider.visible_text(predicted_pdf) == ""
+
+
+def test_pdf_primary_visible_text_handles_indirect_length_with_literal_endstream_and_forward_objstm() -> (
+    None
+):
+    import zlib
+
+    from inv_man_intake.extraction.doc_type import DocumentType, classify_doc_type
+
+    # Stream has indirect /Length and literal text containing "endstream" before real endstream.
+    stream_body = (
+        b"BT /F1 12 Tf (Note endstream token) Tj 0 -14 Td (Due Diligence Questionnaire) Tj ET"
+    )
+    indirect_len_pdf = (
+        b"%PDF-1.4\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n"
+        b"4 0 obj << /Length 5 0 R >>\nstream\n" + stream_body + b"\nendstream\nendobj\n"
+        b"5 0 obj\n" + str(len(stream_body)).encode("ascii") + b"\nendobj\n%%EOF\n"
+    )
+    visible = PdfPrimaryExtractionProvider.visible_text(indirect_len_pdf)
+    assert "Due Diligence Questionnaire" in visible
+    assert classify_doc_type(visible) is DocumentType.DDQ
+
+    # ObjStm referencing a /Filter object declared later in the file, without clobbering updates.
+    page_dict = b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>"
+    objstm_header = b"3 0 "
+    objstm_raw = zlib.compress(objstm_header + page_dict)
+    page_stream = b"BT /F1 12 Tf (Due Diligence Questionnaire) Tj ET"
+    forward_objstm_pdf = (
+        b"%PDF-1.5\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"4 0 obj << /Length "
+        + str(len(page_stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + page_stream
+        + b"\nendstream\nendobj\n"
+        b"5 0 obj << /Type /ObjStm /N 1 /First "
+        + str(len(objstm_header)).encode("ascii")
+        + b" /Filter 6 0 R /Length "
+        + str(len(objstm_raw)).encode("ascii")
+        + b" >>\nstream\n"
+        + objstm_raw
+        + b"\nendstream\nendobj\n"
+        b"6 0 obj /FlateDecode endobj\n"
+        b"%%EOF\n"
+    )
+    assert (
+        PdfPrimaryExtractionProvider.visible_text(forward_objstm_pdf)
+        == "Due Diligence Questionnaire"
+    )
+
+    # A later incremental update to object 3 must not be overwritten by the earlier ObjStm.
+    updated_stream = b"BT /F1 12 Tf (Quarterly Portfolio Review) Tj ET"
+    overridden_objstm_pdf = forward_objstm_pdf.replace(
+        b"%%EOF\n",
+        (
+            b"7 0 obj << /Length "
+            + str(len(updated_stream)).encode("ascii")
+            + b" >>\nstream\n"
+            + updated_stream
+            + b"\nendstream\nendobj\n"
+            b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 7 0 R >> endobj\n"
+            b"%%EOF\n"
+        ),
+        1,
+    )
+    assert (
+        PdfPrimaryExtractionProvider.visible_text(overridden_objstm_pdf)
+        == "Quarterly Portfolio Review"
+    )
