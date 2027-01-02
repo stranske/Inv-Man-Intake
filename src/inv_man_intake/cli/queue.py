@@ -14,9 +14,12 @@ Invocation forms (both supported):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
 import sys
-from collections.abc import Sequence
+import threading
+from collections.abc import Iterator, Sequence
 from dataclasses import asdict
 from pathlib import Path
 
@@ -25,11 +28,30 @@ from inv_man_intake.workflow_validation import (
     ValidationQueueItem,
     ValidationWorkflowError,
     claim_for_analyst_triage,
+    decode_validation_queue_bytes,
     load_validation_queue,
     load_validation_queue_rows,
     transition_state,
     write_validation_queue,
 )
+
+if sys.platform == "win32":  # pragma: no cover
+    import msvcrt
+else:
+    import fcntl
+
+
+class _ProcessPathLock:
+    """In-process per-path mutex with re-entrancy detection."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.owner_thread: int | None = None
+        self.waiters = 0
+
+
+_PROCESS_LOCKS_GUARD = threading.Lock()
+_PROCESS_LOCKS: dict[Path, _ProcessPathLock] = {}
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -206,17 +228,26 @@ def _cmd_claim(args: argparse.Namespace) -> int:
         print(f"error: validation queue not found: {source_path}", file=sys.stderr)
         return 2
 
-    items = _load_items_for_mutation(source_path=source_path, review_path=review_path)
-    updated = _replace_item(
-        items,
-        item_id=args.item_id,
-        new_item=claim_for_analyst_triage(
-            _item_by_id(items, args.item_id),
-            analyst_id=args.analyst_id,
-            note=args.note,
-        ),
+    source_items, snapshot_bytes, items = _load_items_for_mutation(
+        source_path=source_path,
+        review_path=review_path,
     )
-    write_validation_queue(review_path, updated)
+    original_item = _item_by_id(items, args.item_id)
+    new_item = claim_for_analyst_triage(
+        original_item,
+        analyst_id=args.analyst_id,
+        note=args.note,
+    )
+    _commit_item_mutation(
+        source_path=source_path,
+        review_path=review_path,
+        source_items=source_items,
+        snapshot_bytes=snapshot_bytes,
+        snapshot_items=items,
+        item_id=args.item_id,
+        original_item=original_item,
+        new_item=new_item,
+    )
     return 0
 
 
@@ -232,38 +263,176 @@ def _cmd_transition(args: argparse.Namespace) -> int:
         return 2
 
     source_items = load_validation_queue(source_path)
-    items = load_validation_queue(review_path)
+    snapshot_bytes, items = _read_review_snapshot(review_path)
+    if snapshot_bytes is None or items is None:
+        print(f"error: validation queue not found: {review_path}", file=sys.stderr)
+        return 2
     _require_review_aligned_with_source(
         source_items=source_items,
         review_items=items,
     )
-    updated = _replace_item(
-        items,
-        item_id=args.item_id,
-        new_item=transition_state(
-            _item_by_id(items, args.item_id),
-            actor_id=args.analyst_id,
-            actor_role=args.actor_role,
-            to_state=args.to_state,
-            note=args.note,
-        ),
+    original_item = _item_by_id(items, args.item_id)
+    new_item = transition_state(
+        original_item,
+        actor_id=args.analyst_id,
+        actor_role=args.actor_role,
+        to_state=args.to_state,
+        note=args.note,
     )
-    write_validation_queue(review_path, updated)
+    _commit_item_mutation(
+        source_path=source_path,
+        review_path=review_path,
+        source_items=source_items,
+        snapshot_bytes=snapshot_bytes,
+        snapshot_items=items,
+        item_id=args.item_id,
+        original_item=original_item,
+        new_item=new_item,
+    )
     return 0
 
 
-def _load_items_for_mutation(
-    *, source_path: Path, review_path: Path
-) -> tuple[ValidationQueueItem, ...]:
+def _read_review_snapshot(
+    review_path: Path,
+) -> tuple[bytes | None, tuple[ValidationQueueItem, ...] | None]:
+    try:
+        raw_bytes = review_path.read_bytes()
+    except FileNotFoundError:
+        return None, None
+    return raw_bytes, decode_validation_queue_bytes(raw_bytes)
+
+
+def _load_items_for_mutation(*, source_path: Path, review_path: Path) -> tuple[
+    tuple[ValidationQueueItem, ...],
+    bytes | None,
+    tuple[ValidationQueueItem, ...],
+]:
     source_items = load_validation_queue(source_path)
-    if not review_path.is_file():
-        return source_items
-    review_items = load_validation_queue(review_path)
+    snapshot_bytes, review_items = _read_review_snapshot(review_path)
+    if snapshot_bytes is None or review_items is None:
+        return source_items, None, source_items
     _require_review_aligned_with_source(
         source_items=source_items,
         review_items=review_items,
     )
-    return review_items
+    return source_items, snapshot_bytes, review_items
+
+
+def _commit_item_mutation(
+    *,
+    source_path: Path,
+    review_path: Path,
+    source_items: tuple[ValidationQueueItem, ...],
+    snapshot_bytes: bytes | None,
+    snapshot_items: tuple[ValidationQueueItem, ...],
+    item_id: str,
+    original_item: ValidationQueueItem,
+    new_item: ValidationQueueItem,
+) -> None:
+    with _review_queue_lock(review_path):
+        _reject_review_targets_source(source_path=source_path, review_path=review_path)
+        current_bytes, current_items = _read_review_snapshot(review_path)
+        if current_bytes == snapshot_bytes:
+            base_items = snapshot_items
+        else:
+            if current_bytes is None or current_items is None:
+                raise ValidationWorkflowError(
+                    "Review queue was removed concurrently; retry the command"
+                )
+            _require_review_aligned_with_source(
+                source_items=source_items,
+                review_items=current_items,
+            )
+            current_target = _item_by_id(current_items, item_id)
+            if current_target != original_item:
+                raise ValidationWorkflowError(
+                    f"Queue item '{item_id}' was modified concurrently; retry the command"
+                )
+            base_items = current_items
+        updated = _replace_item(base_items, item_id=item_id, new_item=new_item)
+        write_validation_queue(review_path, updated)
+
+
+@contextlib.contextmanager
+def _review_queue_lock(review_path: Path) -> Iterator[None]:
+    resolved = review_path.resolve()
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = resolved.parent / f".{resolved.name}.lock"
+    with _process_path_lock(resolved), _file_lock(lock_path):
+        yield
+
+
+@contextlib.contextmanager
+def _process_path_lock(lock_key: Path) -> Iterator[None]:
+    thread_id = threading.get_ident()
+    with _PROCESS_LOCKS_GUARD:
+        entry = _PROCESS_LOCKS.get(lock_key)
+        if entry is None:
+            entry = _ProcessPathLock()
+            _PROCESS_LOCKS[lock_key] = entry
+        if entry.owner_thread == thread_id:
+            raise ValidationWorkflowError(
+                "Review queue is locked by an active write; retry the command"
+            )
+        entry.waiters += 1
+    entry.lock.acquire()
+    try:
+        with _PROCESS_LOCKS_GUARD:
+            entry.owner_thread = thread_id
+        yield
+    finally:
+        with _PROCESS_LOCKS_GUARD:
+            entry.owner_thread = None
+            entry.waiters -= 1
+            if entry.waiters == 0:
+                _PROCESS_LOCKS.pop(lock_key, None)
+        entry.lock.release()
+
+
+@contextlib.contextmanager
+def _file_lock(lock_path: Path) -> Iterator[None]:
+    if sys.platform == "win32":  # pragma: no cover
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                with contextlib.suppress(OSError):
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        finally:
+            os.close(fd)
+            with contextlib.suppress(OSError):
+                lock_path.unlink()
+        return
+
+    while True:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                path_stat = os.stat(lock_path)
+            except FileNotFoundError:
+                os.close(fd)
+                continue
+            fd_stat = os.fstat(fd)
+            if path_stat.st_ino != fd_stat.st_ino or path_stat.st_dev != fd_stat.st_dev:
+                os.close(fd)
+                continue
+        except BaseException:
+            os.close(fd)
+            raise
+        break
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            lock_path.unlink()
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
 
 
 def _queue_item_baseline(item: ValidationQueueItem) -> tuple[object, ...]:

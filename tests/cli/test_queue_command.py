@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -17,7 +18,12 @@ from tests.cli.test_ingest_entrypoint import (
 )
 
 from inv_man_intake.cli.ingest import main as ingest_main
-from inv_man_intake.workflow_validation import load_validation_queue
+from inv_man_intake.workflow_validation import (
+    ValidationQueueItem,
+    create_queue_item,
+    load_validation_queue,
+    write_validation_queue,
+)
 
 _SCORE_ROWS_EUR = [(as_of, value, "net", "EUR") for as_of, value in _SCORE_ROWS]
 
@@ -450,4 +456,447 @@ def test_queue_cli_deliberate_break_without_claim_persists_review(
                 "explicit-owner",
             ]
         )
+    assert not review_path.exists()
+
+
+def _write_two_item_source_queue(tmp_path: Path) -> tuple[Path, Path, str, str]:
+    source_path = tmp_path / "validation-queue.json"
+    review_path = tmp_path / "review-queue.json"
+    item_1 = create_queue_item(
+        item_id="validation:item-1",
+        package_id="pkg-concurrent",
+        escalation_reason="operator_confirmation_required",
+    )
+    item_2 = create_queue_item(
+        item_id="validation:item-2",
+        package_id="pkg-concurrent",
+        escalation_reason="low_key_field_coverage",
+    )
+    write_validation_queue(source_path, [item_1, item_2])
+    return source_path, review_path, item_1.item_id, item_2.item_id
+
+
+def test_queue_cli_concurrent_claims_on_different_items_preserve_both(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deterministic interleaved claims on distinct items must retain both owners and events."""
+    from inv_man_intake.cli import queue as queue_cli
+
+    source_path, review_path, item_1_id, item_2_id = _write_two_item_source_queue(tmp_path)
+    orig_claim = queue_cli.claim_for_analyst_triage
+    fired = False
+    nested_rc: list[int] = []
+
+    def interleaved_claim(
+        item: ValidationQueueItem, *, analyst_id: str, note: str | None = None
+    ) -> ValidationQueueItem:
+        nonlocal fired
+        claimed = orig_claim(item, analyst_id=analyst_id, note=note)
+        if not fired and analyst_id == "analyst-1":
+            fired = True
+            nested_rc.append(
+                queue_cli.main(
+                    [
+                        "claim",
+                        "--queue",
+                        str(source_path),
+                        "--review",
+                        str(review_path),
+                        "--item-id",
+                        item_2_id,
+                        "--analyst-id",
+                        "analyst-2",
+                        "--note",
+                        "claimed item 2",
+                    ]
+                )
+            )
+        return claimed
+
+    monkeypatch.setattr(queue_cli, "claim_for_analyst_triage", interleaved_claim)
+    rc_1 = queue_cli.main(
+        [
+            "claim",
+            "--queue",
+            str(source_path),
+            "--review",
+            str(review_path),
+            "--item-id",
+            item_1_id,
+            "--analyst-id",
+            "analyst-1",
+            "--note",
+            "claimed item 1",
+        ]
+    )
+
+    assert rc_1 == 0
+    assert nested_rc == [0]
+    by_id = {item.item_id: item for item in load_validation_queue(review_path)}
+    assert by_id[item_1_id].owner_id == "analyst-1"
+    assert by_id[item_1_id].state == "in_validation"
+    assert [event.action for event in by_id[item_1_id].events] == ["claim"]
+    assert by_id[item_2_id].owner_id == "analyst-2"
+    assert by_id[item_2_id].state == "in_validation"
+    assert [event.action for event in by_id[item_2_id].events] == ["claim"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "review-queue.json",
+        "validation-queue.json",
+    ]
+
+
+def test_queue_cli_concurrent_claims_on_same_item_rejects_stale_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Two concurrent claims on the same item must not overwrite the winning owner."""
+    from inv_man_intake.cli import queue as queue_cli
+
+    source_path, review_path, item_1_id, _item_2_id = _write_two_item_source_queue(tmp_path)
+    orig_claim = queue_cli.claim_for_analyst_triage
+    fired = False
+    nested_rc: list[int] = []
+
+    def interleaved_same_item_claim(
+        item: ValidationQueueItem, *, analyst_id: str, note: str | None = None
+    ) -> ValidationQueueItem:
+        nonlocal fired
+        claimed = orig_claim(item, analyst_id=analyst_id, note=note)
+        if not fired and analyst_id == "analyst-1":
+            fired = True
+            nested_rc.append(
+                queue_cli.main(
+                    [
+                        "claim",
+                        "--queue",
+                        str(source_path),
+                        "--review",
+                        str(review_path),
+                        "--item-id",
+                        item_1_id,
+                        "--analyst-id",
+                        "analyst-2",
+                    ]
+                )
+            )
+        return claimed
+
+    monkeypatch.setattr(queue_cli, "claim_for_analyst_triage", interleaved_same_item_claim)
+    rc_1 = queue_cli.main(
+        [
+            "claim",
+            "--queue",
+            str(source_path),
+            "--review",
+            str(review_path),
+            "--item-id",
+            item_1_id,
+            "--analyst-id",
+            "analyst-1",
+        ]
+    )
+
+    assert nested_rc == [0]
+    assert rc_1 == 1
+    assert "modified concurrently" in capsys.readouterr().err
+    by_id = {item.item_id: item for item in load_validation_queue(review_path)}
+    assert by_id[item_1_id].owner_id == "analyst-2"
+    assert len(by_id[item_1_id].events) == 1
+
+
+def test_queue_cli_concurrent_transitions_preserve_disjoint_and_reject_same_item_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Interleaved transitions preserve disjoint edits and reject stale edits to the same item."""
+    from inv_man_intake.cli import queue as queue_cli
+
+    source_path, review_path, item_1_id, item_2_id = _write_two_item_source_queue(tmp_path)
+    assert (
+        queue_cli.main(
+            [
+                "claim",
+                "--queue",
+                str(source_path),
+                "--review",
+                str(review_path),
+                "--item-id",
+                item_1_id,
+                "--analyst-id",
+                "analyst-1",
+            ]
+        )
+        == 0
+    )
+    assert (
+        queue_cli.main(
+            [
+                "claim",
+                "--queue",
+                str(source_path),
+                "--review",
+                str(review_path),
+                "--item-id",
+                item_2_id,
+                "--analyst-id",
+                "analyst-2",
+            ]
+        )
+        == 0
+    )
+
+    orig_transition = queue_cli.transition_state
+    fired_disjoint = False
+    nested_disjoint_rc: list[int] = []
+
+    def interleaved_disjoint_transition(
+        item: ValidationQueueItem, **kwargs: object
+    ) -> ValidationQueueItem:
+        nonlocal fired_disjoint
+        updated = orig_transition(item, **kwargs)  # type: ignore[arg-type]
+        if not fired_disjoint and item.item_id == item_1_id:
+            fired_disjoint = True
+            nested_disjoint_rc.append(
+                queue_cli.main(
+                    [
+                        "transition",
+                        "--queue",
+                        str(source_path),
+                        "--review",
+                        str(review_path),
+                        "--item-id",
+                        item_2_id,
+                        "--analyst-id",
+                        "analyst-2",
+                        "--to-state",
+                        "awaiting_manager_response",
+                    ]
+                )
+            )
+        return updated
+
+    monkeypatch.setattr(queue_cli, "transition_state", interleaved_disjoint_transition)
+    rc_disjoint = queue_cli.main(
+        [
+            "transition",
+            "--queue",
+            str(source_path),
+            "--review",
+            str(review_path),
+            "--item-id",
+            item_1_id,
+            "--analyst-id",
+            "analyst-1",
+            "--to-state",
+            "completed",
+        ]
+    )
+    assert rc_disjoint == 0
+    assert nested_disjoint_rc == [0]
+    by_id = {item.item_id: item for item in load_validation_queue(review_path)}
+    assert by_id[item_1_id].state == "completed"
+    assert by_id[item_2_id].state == "awaiting_manager_response"
+
+    fired_conflict = False
+    nested_conflict_rc: list[int] = []
+
+    def interleaved_conflict_transition(
+        item: ValidationQueueItem, **kwargs: object
+    ) -> ValidationQueueItem:
+        nonlocal fired_conflict
+        updated = orig_transition(item, **kwargs)  # type: ignore[arg-type]
+        if not fired_conflict and kwargs.get("actor_role") == "analyst":
+            fired_conflict = True
+            nested_conflict_rc.append(
+                queue_cli.main(
+                    [
+                        "transition",
+                        "--queue",
+                        str(source_path),
+                        "--review",
+                        str(review_path),
+                        "--item-id",
+                        item_2_id,
+                        "--analyst-id",
+                        "ops-1",
+                        "--actor-role",
+                        "ops",
+                        "--to-state",
+                        "ops_review",
+                    ]
+                )
+            )
+        return updated
+
+    monkeypatch.setattr(queue_cli, "transition_state", interleaved_conflict_transition)
+    rc_conflict = queue_cli.main(
+        [
+            "transition",
+            "--queue",
+            str(source_path),
+            "--review",
+            str(review_path),
+            "--item-id",
+            item_2_id,
+            "--analyst-id",
+            "analyst-2",
+            "--to-state",
+            "in_validation",
+        ]
+    )
+    assert nested_conflict_rc == [0]
+    assert rc_conflict == 1
+    assert "modified concurrently" in capsys.readouterr().err
+    by_id = {item.item_id: item for item in load_validation_queue(review_path)}
+    assert by_id[item_2_id].state == "ops_review"
+
+
+def test_queue_cli_concurrent_claims_across_threads_and_subprocesses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Thread-synchronized and cross-process concurrent claims preserve both claims."""
+    from inv_man_intake.cli import queue as queue_cli
+
+    # 1. Two threads synchronized at a barrier between snapshot load and commit.
+    source_path, review_path, item_1_id, item_2_id = _write_two_item_source_queue(
+        tmp_path / "threads"
+    )
+    orig_claim = queue_cli.claim_for_analyst_triage
+    barrier = threading.Barrier(2, timeout=5.0)
+
+    def barrier_claim(
+        item: ValidationQueueItem, *, analyst_id: str, note: str | None = None
+    ) -> ValidationQueueItem:
+        claimed = orig_claim(item, analyst_id=analyst_id, note=note)
+        barrier.wait()
+        return claimed
+
+    monkeypatch.setattr(queue_cli, "claim_for_analyst_triage", barrier_claim)
+    results: dict[str, int] = {}
+
+    def _run_thread(name: str, item_id: str, analyst_id: str) -> None:
+        results[name] = queue_cli.main(
+            [
+                "claim",
+                "--queue",
+                str(source_path),
+                "--review",
+                str(review_path),
+                "--item-id",
+                item_id,
+                "--analyst-id",
+                analyst_id,
+            ]
+        )
+
+    t1 = threading.Thread(target=_run_thread, args=("t1", item_1_id, "analyst-1"))
+    t2 = threading.Thread(target=_run_thread, args=("t2", item_2_id, "analyst-2"))
+    t1.start()
+    t2.start()
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
+    monkeypatch.undo()
+
+    assert results == {"t1": 0, "t2": 0}
+    by_id = {item.item_id: item for item in load_validation_queue(review_path)}
+    assert by_id[item_1_id].owner_id == "analyst-1"
+    assert by_id[item_2_id].owner_id == "analyst-2"
+
+    # 2. Two independent OS processes claiming different items concurrently.
+    proc_source, proc_review, proc_item_1, proc_item_2 = _write_two_item_source_queue(
+        tmp_path / "procs"
+    )
+    p1 = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "inv_man_intake.cli.queue",
+            "claim",
+            "--queue",
+            str(proc_source),
+            "--review",
+            str(proc_review),
+            "--item-id",
+            proc_item_1,
+            "--analyst-id",
+            "proc-analyst-1",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    p2 = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "inv_man_intake.cli.queue",
+            "claim",
+            "--queue",
+            str(proc_source),
+            "--review",
+            str(proc_review),
+            "--item-id",
+            proc_item_2,
+            "--analyst-id",
+            "proc-analyst-2",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    _out1, err1 = p1.communicate(timeout=15)
+    _out2, err2 = p2.communicate(timeout=15)
+    assert p1.returncode == 0, err1
+    assert p2.returncode == 0, err2
+    proc_by_id = {item.item_id: item for item in load_validation_queue(proc_review)}
+    assert proc_by_id[proc_item_1].owner_id == "proc-analyst-1"
+    assert proc_by_id[proc_item_2].owner_id == "proc-analyst-2"
+
+
+def test_queue_cli_rejects_concurrent_review_removal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """If the review file disappears before commit, mutation fails instead of recreating it."""
+    from inv_man_intake.cli import queue as queue_cli
+
+    source_path, review_path, item_1_id, item_2_id = _write_two_item_source_queue(tmp_path)
+    assert (
+        queue_cli.main(
+            [
+                "claim",
+                "--queue",
+                str(source_path),
+                "--review",
+                str(review_path),
+                "--item-id",
+                item_1_id,
+                "--analyst-id",
+                "analyst-1",
+            ]
+        )
+        == 0
+    )
+
+    orig_claim = queue_cli.claim_for_analyst_triage
+
+    def unlink_during_claim(
+        item: ValidationQueueItem, *, analyst_id: str, note: str | None = None
+    ) -> ValidationQueueItem:
+        review_path.unlink()
+        return orig_claim(item, analyst_id=analyst_id, note=note)
+
+    monkeypatch.setattr(queue_cli, "claim_for_analyst_triage", unlink_during_claim)
+    rc = queue_cli.main(
+        [
+            "claim",
+            "--queue",
+            str(source_path),
+            "--review",
+            str(review_path),
+            "--item-id",
+            item_2_id,
+            "--analyst-id",
+            "analyst-2",
+        ]
+    )
+    assert rc == 1
+    assert "removed concurrently" in capsys.readouterr().err
     assert not review_path.exists()

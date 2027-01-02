@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import errno
+import io
 import json
 from dataclasses import asdict, replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -442,3 +445,67 @@ def test_queue_writer_rejects_invalid_records_without_overwriting(
     with pytest.raises(ValidationWorkflowError):
         write_validation_queue(file, records)
     assert file.read_bytes() == original
+
+
+def test_queue_writer_preserves_prior_review_on_short_write_enospc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A mid-write ENOSPC failure must leave the prior valid review file intact."""
+    item = create_queue_item(
+        item_id=queue_replay_key("pkg", "low_coverage"),
+        package_id="pkg",
+        escalation_reason="low_coverage",
+    )
+    claimed = claim_for_analyst_triage(item, analyst_id="analyst-1", note="initial review")
+    completed = transition_state(
+        claimed,
+        actor_id="analyst-1",
+        actor_role="analyst",
+        to_state="completed",
+        note="verified",
+    )
+    file = tmp_path / "review-queue.json"
+    write_validation_queue(file, [claimed])
+    original_bytes = file.read_bytes()
+
+    orig_io_open = io.open
+
+    class _ShortWriteENOSPCWrapper:
+        def __init__(self, wrapped: Any) -> None:
+            self._wrapped = wrapped
+
+        def write(self, data: str) -> int:
+            self._wrapped.write(data[:12])
+            self._wrapped.flush()
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._wrapped, name)
+
+        def __enter__(self) -> _ShortWriteENOSPCWrapper:
+            self._wrapped.__enter__()
+            return self
+
+        def __exit__(self, *exc: object) -> object:
+            return self._wrapped.__exit__(*exc)
+
+    def failing_open(
+        target: Any,
+        mode: str = "r",
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        handle = orig_io_open(target, mode, *args, **kwargs)
+        if "w" in mode:
+            return _ShortWriteENOSPCWrapper(handle)
+        return handle
+
+    monkeypatch.setattr(io, "open", failing_open)
+    with pytest.raises(OSError) as exc_info:
+        write_validation_queue(file, [completed])
+    assert exc_info.value.errno == errno.ENOSPC
+
+    monkeypatch.undo()
+    assert file.read_bytes() == original_bytes
+    assert load_validation_queue(file) == (claimed,)
+    assert list(tmp_path.iterdir()) == [file]
