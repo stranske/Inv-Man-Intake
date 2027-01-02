@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
+import io
 import json
 import os
 import subprocess
 import sys
 import threading
 from pathlib import Path
+from typing import Any
 
 import pytest
 from tests.cli.test_ingest_entrypoint import (
@@ -900,3 +903,168 @@ def test_queue_cli_rejects_concurrent_review_removal(
     assert rc == 1
     assert "removed concurrently" in capsys.readouterr().err
     assert not review_path.exists()
+
+
+def test_queue_cli_concurrent_claim_and_transition_via_symlink_preserve_both(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent mutations through a symlink and its target share locking and preserve the link."""
+    from inv_man_intake.cli import queue as queue_cli
+
+    source_path, review_path, item_1_id, item_2_id = _write_two_item_source_queue(tmp_path)
+    symlink_review = tmp_path / "review-alias.json"
+    symlink_review.symlink_to(review_path)
+
+    assert (
+        queue_cli.main(
+            [
+                "claim",
+                "--queue",
+                str(source_path),
+                "--review",
+                str(review_path),
+                "--item-id",
+                item_1_id,
+                "--analyst-id",
+                "analyst-1",
+            ]
+        )
+        == 0
+    )
+
+    orig_transition = queue_cli.transition_state
+    fired = False
+    nested_rc: list[int] = []
+
+    def interleaved_claim_during_transition(
+        item: ValidationQueueItem, **kwargs: object
+    ) -> ValidationQueueItem:
+        nonlocal fired
+        updated = orig_transition(item, **kwargs)  # type: ignore[arg-type]
+        if not fired:
+            fired = True
+            nested_rc.append(
+                queue_cli.main(
+                    [
+                        "claim",
+                        "--queue",
+                        str(source_path),
+                        "--review",
+                        str(symlink_review),
+                        "--item-id",
+                        item_2_id,
+                        "--analyst-id",
+                        "analyst-2",
+                    ]
+                )
+            )
+        return updated
+
+    monkeypatch.setattr(queue_cli, "transition_state", interleaved_claim_during_transition)
+    rc = queue_cli.main(
+        [
+            "transition",
+            "--queue",
+            str(source_path),
+            "--review",
+            str(review_path),
+            "--item-id",
+            item_1_id,
+            "--analyst-id",
+            "analyst-1",
+            "--to-state",
+            "completed",
+        ]
+    )
+
+    assert rc == 0
+    assert nested_rc == [0]
+    assert symlink_review.is_symlink()
+    assert symlink_review.resolve() == review_path.resolve()
+    by_id = {item.item_id: item for item in load_validation_queue(review_path)}
+    assert by_id[item_1_id].state == "completed"
+    assert by_id[item_2_id].owner_id == "analyst-2"
+    assert by_id[item_2_id].state == "in_validation"
+
+
+def test_queue_cli_transition_enospc_returns_error_and_preserves_prior_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An ENOSPC short write during CLI save returns exit 1 and keeps prior history intact."""
+    from inv_man_intake.cli import queue as queue_cli
+
+    source_path, review_path, item_1_id, _item_2_id = _write_two_item_source_queue(tmp_path)
+    assert (
+        queue_cli.main(
+            [
+                "claim",
+                "--queue",
+                str(source_path),
+                "--review",
+                str(review_path),
+                "--item-id",
+                item_1_id,
+                "--analyst-id",
+                "analyst-1",
+                "--note",
+                "initial claim",
+            ]
+        )
+        == 0
+    )
+    prior_bytes = review_path.read_bytes()
+    orig_io_open = io.open
+
+    class _ShortWriteENOSPC:
+        def __init__(self, wrapped: Any) -> None:
+            self._wrapped = wrapped
+
+        def write(self, data: str) -> int:
+            self._wrapped.write(data[:16])
+            self._wrapped.flush()
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._wrapped, name)
+
+        def __enter__(self) -> _ShortWriteENOSPC:
+            self._wrapped.__enter__()
+            return self
+
+        def __exit__(self, *exc: object) -> object:
+            return self._wrapped.__exit__(*exc)
+
+    def failing_open(target: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        handle = orig_io_open(target, mode, *args, **kwargs)
+        if "w" in mode:
+            return _ShortWriteENOSPC(handle)
+        return handle
+
+    monkeypatch.setattr(io, "open", failing_open)
+    rc = queue_cli.main(
+        [
+            "transition",
+            "--queue",
+            str(source_path),
+            "--review",
+            str(review_path),
+            "--item-id",
+            item_1_id,
+            "--analyst-id",
+            "analyst-1",
+            "--to-state",
+            "completed",
+        ]
+    )
+    monkeypatch.undo()
+
+    assert rc == 1
+    assert "No space left on device" in capsys.readouterr().err
+    assert review_path.read_bytes() == prior_bytes
+    by_id = {item.item_id: item for item in load_validation_queue(review_path)}
+    assert by_id[item_1_id].state == "in_validation"
+    assert [event.action for event in by_id[item_1_id].events] == ["claim"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "review-queue.json",
+        "validation-queue.json",
+    ]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import io
 import json
+import os
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
@@ -504,6 +505,40 @@ def test_queue_writer_preserves_prior_review_on_short_write_enospc(
     with pytest.raises(OSError) as exc_info:
         write_validation_queue(file, [completed])
     assert exc_info.value.errno == errno.ENOSPC
+
+    monkeypatch.undo()
+    assert file.read_bytes() == original_bytes
+    assert load_validation_queue(file) == (claimed,)
+    assert list(tmp_path.iterdir()) == [file]
+
+
+def test_queue_writer_preserves_prior_review_and_cleans_temp_on_replace_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If atomic replace fails, prior review bytes stay intact and no temp file remains."""
+    item = create_queue_item(
+        item_id=queue_replay_key("pkg", "low_coverage"),
+        package_id="pkg",
+        escalation_reason="low_coverage",
+    )
+    claimed = claim_for_analyst_triage(item, analyst_id="analyst-1")
+    completed = transition_state(
+        claimed,
+        actor_id="analyst-1",
+        actor_role="analyst",
+        to_state="completed",
+    )
+    file = tmp_path / "review-queue.json"
+    write_validation_queue(file, [claimed])
+    original_bytes = file.read_bytes()
+
+    def failing_replace(_src: object, _dst: object) -> None:
+        raise OSError(errno.EIO, "Simulated replace I/O failure")
+
+    monkeypatch.setattr(os, "replace", failing_replace)
+    with pytest.raises(OSError) as exc_info:
+        write_validation_queue(file, [completed])
+    assert exc_info.value.errno == errno.EIO
 
     monkeypatch.undo()
     assert file.read_bytes() == original_bytes

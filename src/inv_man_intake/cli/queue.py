@@ -180,6 +180,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
+    except OSError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
 
 def _cmd_list(args: argparse.Namespace) -> int:
@@ -329,9 +332,9 @@ def _commit_item_mutation(
     original_item: ValidationQueueItem,
     new_item: ValidationQueueItem,
 ) -> None:
-    with _review_queue_lock(review_path):
-        _reject_review_targets_source(source_path=source_path, review_path=review_path)
-        current_bytes, current_items = _read_review_snapshot(review_path)
+    with _review_queue_lock(review_path) as target_path:
+        _reject_review_targets_source(source_path=source_path, review_path=target_path)
+        current_bytes, current_items = _read_review_snapshot(target_path)
         if current_bytes == snapshot_bytes:
             base_items = snapshot_items
         else:
@@ -350,16 +353,16 @@ def _commit_item_mutation(
                 )
             base_items = current_items
         updated = _replace_item(base_items, item_id=item_id, new_item=new_item)
-        write_validation_queue(review_path, updated)
+        write_validation_queue(target_path, updated)
 
 
 @contextlib.contextmanager
-def _review_queue_lock(review_path: Path) -> Iterator[None]:
+def _review_queue_lock(review_path: Path) -> Iterator[Path]:
     resolved = review_path.resolve()
     resolved.parent.mkdir(parents=True, exist_ok=True)
     lock_path = resolved.parent / f".{resolved.name}.lock"
     with _process_path_lock(resolved), _file_lock(lock_path):
-        yield
+        yield resolved
 
 
 @contextlib.contextmanager
@@ -375,18 +378,21 @@ def _process_path_lock(lock_key: Path) -> Iterator[None]:
                 "Review queue is locked by an active write; retry the command"
             )
         entry.waiters += 1
-    entry.lock.acquire()
+    acquired = False
     try:
+        entry.lock.acquire()
+        acquired = True
         with _PROCESS_LOCKS_GUARD:
             entry.owner_thread = thread_id
         yield
     finally:
         with _PROCESS_LOCKS_GUARD:
-            entry.owner_thread = None
+            if acquired:
+                entry.owner_thread = None
+                entry.lock.release()
             entry.waiters -= 1
             if entry.waiters == 0:
                 _PROCESS_LOCKS.pop(lock_key, None)
-        entry.lock.release()
 
 
 @contextlib.contextmanager
