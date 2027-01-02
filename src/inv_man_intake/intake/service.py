@@ -67,6 +67,16 @@ class IngestionService:
         ]
         return record
 
+    def withdraw_package(self, package_id: str) -> None:
+        """Forget a received package whose registration failed, so it can be retried."""
+        record = self.get_record(package_id)
+        if record.status != "received":
+            raise ValueError(f"cannot withdraw package_id={package_id} in status={record.status}")
+        del self._records[package_id]
+        del self._events[package_id]
+        for document_id in record.document_ids:
+            del self._document_to_package[document_id]
+
     def mark_processing(self, package_id: str, at: str) -> IngestRecord:
         return self._transition(package_id=package_id, to_status="processing", at=at, note=None)
 

@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from inv_man_intake.data.repository import CoreRepository
-from inv_man_intake.intake.integration import register_intake_bundle_file
+from inv_man_intake.intake.integration import register_intake_bundle, register_intake_bundle_file
 from inv_man_intake.intake.service import IngestionService
-from inv_man_intake.storage.document_store import InMemoryDocumentStore
+from inv_man_intake.storage.document_store import DocumentVersionRecord, InMemoryDocumentStore
 
 _FIXTURE_ROOT = Path("tests/fixtures/intake")
 
@@ -705,3 +708,313 @@ def test_rejected_reingest_leaves_document_store_unchanged(tmp_path: Path) -> No
 
     # No orphan version may be left by the rejected re-ingest.
     assert len(store.list_versions(document_key)) == 1
+
+
+def _lineage_bundle(package_id: str, *files: dict[str, object]) -> dict[str, Any]:
+    return {
+        "package_id": package_id,
+        "metadata": {
+            "firm_id": "firm_lineage_race",
+            "fund_id": "fund_lineage_race",
+            "firm_name": "Lineage Race Firm",
+            "fund_name": "Lineage Race Fund",
+            "received_at": "2026-03-01T09:00:00Z",
+            "source_channel": "email",
+        },
+        "files": [{"role": "investment_deck", **entry} for entry in files],
+    }
+
+
+def test_overlapping_registration_cannot_replace_committed_lineage(tmp_path: Path) -> None:
+    """A registration that commits while another resolves content keeps its lineage (#1299)."""
+    db_path = tmp_path / "registry.sqlite"
+    store = InMemoryDocumentStore()
+    outer_connection = sqlite3.connect(db_path)
+    inner_connection = sqlite3.connect(db_path)
+    try:
+        outer = CoreRepository(outer_connection)
+        inner = CoreRepository(inner_connection)
+        entry: dict[str, object] = {"file_name": "deck.pdf", "document_id": "legacy_doc"}
+
+        def _content(_entry: dict[str, object], _package_id: str) -> bytes:
+            return b"same deck bytes"
+
+        legacy = register_intake_bundle(
+            _lineage_bundle("pkg_legacy", entry), IngestionService(), outer, store, _content
+        )
+        assert legacy.accepted is True
+
+        def _content_after_rival_commits(_entry: dict[str, object], _package_id: str) -> bytes:
+            rival = register_intake_bundle(
+                _lineage_bundle(
+                    "pkg_rival", {**entry, "source_ref": "email:rival", "received_page_hint": 3}
+                ),
+                IngestionService(),
+                inner,
+                store,
+                _content,
+            )
+            assert rival.accepted is True
+            return b"same deck bytes"
+
+        with pytest.raises(ValueError, match="document_id='legacy_doc' collision: source_ref"):
+            register_intake_bundle(
+                _lineage_bundle(
+                    "pkg_late", {**entry, "source_ref": "email:late", "received_page_hint": 9}
+                ),
+                IngestionService(),
+                outer,
+                store,
+                _content_after_rival_commits,
+            )
+
+        document = outer.get_document("legacy_doc")
+        assert document is not None
+        assert (document.source_ref, document.received_page_hint) == ("email:rival", 3)
+    finally:
+        inner_connection.close()
+        outer_connection.close()
+
+
+def test_conflict_on_later_file_rolls_back_package_and_allows_retry() -> None:
+    """A rejected package leaves no document, version or service record behind (#1299)."""
+    repository, store = _registry()
+    service = IngestionService()
+    first_file: dict[str, object] = {"file_name": "new.pdf", "document_id": "new_doc"}
+    shared: dict[str, object] = {"file_name": "shared.pdf", "document_id": "shared_doc"}
+
+    def _content(entry: dict[str, object], _package_id: str) -> bytes:
+        return str(entry["file_name"]).encode()
+
+    seeded = register_intake_bundle(
+        _lineage_bundle("pkg_seed", {**shared, "source_ref": "email:seed"}),
+        IngestionService(),
+        repository,
+        store,
+        _content,
+    )
+    assert seeded.accepted is True
+
+    with pytest.raises(ValueError, match="document_id='shared_doc' collision: source_ref"):
+        register_intake_bundle(
+            _lineage_bundle("pkg_two", first_file, {**shared, "source_ref": "email:other"}),
+            service,
+            repository,
+            store,
+            _content,
+        )
+
+    assert repository.get_document("new_doc") is None
+    assert store.list_versions("fund_lineage_race/new_doc") == ()
+    for lookup in (
+        lambda: service.get_record("pkg_two"),
+        lambda: service.get_events("pkg_two"),
+        lambda: service.get_record_by_document("new_doc"),
+    ):
+        with pytest.raises(KeyError):
+            lookup()
+
+    retry = register_intake_bundle(
+        _lineage_bundle("pkg_two", first_file, {**shared, "source_ref": "email:seed"}),
+        service,
+        repository,
+        store,
+        _content,
+    )
+    assert retry.accepted is True
+    assert repository.get_document("new_doc") is not None
+
+
+def test_store_failure_on_later_file_rolls_back_registry_rows() -> None:
+    """An error after the first row is written must not commit that row (#1299)."""
+
+    class _FailingStore(InMemoryDocumentStore):
+        def put(
+            self, document_key: str, file_name: str, content: bytes, received_at: str
+        ) -> DocumentVersionRecord:
+            if file_name == "second.pdf":
+                raise OSError("disk full")
+            return super().put(document_key, file_name, content, received_at)
+
+    repository, store = _registry()
+    service = IngestionService()
+    bundle = _lineage_bundle(
+        "pkg_disk",
+        {"file_name": "first.pdf", "document_id": "first_doc"},
+        {"file_name": "second.pdf", "document_id": "second_doc"},
+    )
+
+    with pytest.raises(OSError, match="disk full"):
+        register_intake_bundle(bundle, service, repository, _FailingStore())
+
+    assert repository.get_document("first_doc") is None
+    assert register_intake_bundle(bundle, service, repository, store).accepted is True
+
+
+@pytest.mark.parametrize("failure", ["lineage_conflict", "missing_source"])
+def test_rejected_package_leaves_firm_and_fund_unchanged(failure: str) -> None:
+    """Fund metadata and aliases from a rejected package must not reach the registry (#1299)."""
+    repository, store = _registry()
+    entry: dict[str, object] = {"file_name": "deck.pdf", "document_id": "curated_doc"}
+
+    def _content(_entry: dict[str, object], _package_id: str) -> bytes:
+        return b"deck bytes"
+
+    def _missing(_entry: dict[str, object], _package_id: str) -> bytes:
+        raise FileNotFoundError("deck.pdf")
+
+    curated = _lineage_bundle("pkg_curated", {**entry, "source_ref": "email:curated"})
+    curated["metadata"].update(strategy="Long/Short Equity", asset_class="equity")
+    service = IngestionService()
+    assert register_intake_bundle(curated, service, repository, store, _content).accepted is True
+    before = (repository.list_firms(), repository.list_funds())
+
+    rejected = _lineage_bundle("pkg_rejected", {**entry, "source_ref": "email:other"})
+    rejected["metadata"].update(
+        strategy="Macro",
+        asset_class="multi-asset",
+        firm_name="Renamed Firm",
+        fund_name="Renamed Fund",
+    )
+    with pytest.raises((ValueError, FileNotFoundError)):
+        register_intake_bundle(
+            rejected,
+            IngestionService(),
+            repository,
+            store,
+            _missing if failure == "missing_source" else _content,
+        )
+
+    assert (repository.list_firms(), repository.list_funds()) == before
+
+
+class _RivalDuringPutStore(InMemoryDocumentStore):
+    """Run another registration in the middle of the first store write."""
+
+    def __init__(self, rival: Callable[[], None]) -> None:
+        super().__init__()
+        self._rival: Callable[[], None] | None = rival
+
+    def put(
+        self, document_key: str, file_name: str, content: bytes, received_at: str
+    ) -> DocumentVersionRecord:
+        rival, self._rival = self._rival, None
+        if rival is not None:
+            rival()
+        return super().put(document_key, file_name, content, received_at)
+
+
+def test_store_writes_do_not_block_an_unrelated_registration(tmp_path: Path) -> None:
+    """A slow upload must not hold the registry's write lock (#1299)."""
+    db_path = tmp_path / "registry.sqlite"
+    with (
+        closing(sqlite3.connect(db_path)) as slow_connection,
+        closing(sqlite3.connect(db_path, timeout=0)) as rival_connection,
+    ):
+        slow = CoreRepository(slow_connection)
+        slow.ensure_core_schema()
+
+        def _rival() -> None:
+            rival = register_intake_bundle(
+                _lineage_bundle("pkg_rival", {"file_name": "r.pdf", "document_id": "rival_doc"}),
+                IngestionService(),
+                CoreRepository(rival_connection),
+                InMemoryDocumentStore(),
+            )
+            assert rival.accepted is True
+
+        result = register_intake_bundle(
+            _lineage_bundle("pkg_slow", {"file_name": "s.pdf", "document_id": "slow_doc"}),
+            IngestionService(),
+            slow,
+            _RivalDuringPutStore(_rival),
+        )
+
+        assert result.accepted is True
+        assert slow.get_document("rival_doc") is not None
+        assert slow.get_document("slow_doc") is not None
+
+
+def test_lineage_committed_during_store_write_is_not_replaced(tmp_path: Path) -> None:
+    """Checks are repeated after the unlocked store writes (#1299)."""
+    db_path = tmp_path / "registry.sqlite"
+    entry: dict[str, object] = {"file_name": "deck.pdf", "document_id": "raced_doc"}
+
+    def _content(_entry: dict[str, object], _package_id: str) -> bytes:
+        return b"same deck bytes"
+
+    with (
+        closing(sqlite3.connect(db_path)) as late_connection,
+        closing(sqlite3.connect(db_path, timeout=0)) as rival_connection,
+    ):
+        late = CoreRepository(late_connection)
+        late.ensure_core_schema()
+
+        def _rival() -> None:
+            register_intake_bundle(
+                _lineage_bundle("pkg_rival", {**entry, "source_ref": "email:rival"}),
+                IngestionService(),
+                CoreRepository(rival_connection),
+                InMemoryDocumentStore(),
+                _content,
+            )
+
+        bundle = _lineage_bundle("pkg_late", {**entry, "source_ref": "email:late"})
+        bundle["metadata"].update(strategy="Macro")
+        with pytest.raises(ValueError, match="document_id='raced_doc' collision: source_ref"):
+            register_intake_bundle(
+                bundle, IngestionService(), late, _RivalDuringPutStore(_rival), _content
+            )
+
+        document = late.get_document("raced_doc")
+        fund = late.get_fund("fund_lineage_race")
+        assert document is not None and document.source_ref == "email:rival"
+        assert fund is not None and fund.strategy is None
+
+
+@pytest.mark.parametrize("explicit_fund_id", [False, True])
+def test_fund_id_taken_during_store_write(tmp_path: Path, explicit_fund_id: bool) -> None:
+    """A fund ID claimed by another firm mid-upload is re-resolved or rejected (#1299)."""
+    db_path = tmp_path / "registry.sqlite"
+
+    def _bundle_for(firm: str) -> dict[str, Any]:
+        bundle = _lineage_bundle(
+            f"pkg_{firm}", {"file_name": "deck.pdf", "document_id": f"doc_{firm}"}
+        )
+        bundle["metadata"].update(firm_id=f"firm_{firm}", firm_name=firm)
+        if not explicit_fund_id:
+            del bundle["metadata"]["fund_id"]
+        return bundle
+
+    with (
+        closing(sqlite3.connect(db_path)) as late_connection,
+        closing(sqlite3.connect(db_path, timeout=0)) as rival_connection,
+    ):
+        late = CoreRepository(late_connection)
+        late.ensure_core_schema()
+
+        def _rival() -> None:
+            register_intake_bundle(
+                _bundle_for("rival"),
+                IngestionService(),
+                CoreRepository(rival_connection),
+                InMemoryDocumentStore(),
+            )
+
+        service = IngestionService()
+        result = register_intake_bundle(
+            _bundle_for("late"), service, late, _RivalDuringPutStore(_rival)
+        )
+
+        document = late.get_document("doc_late")
+        if explicit_fund_id:
+            assert [error.code for error in result.errors] == ["identity_resolution_error"]
+            assert document is None
+            assert late.get_firm("firm_late") is None
+            with pytest.raises(KeyError):
+                service.get_record("pkg_late")
+        else:
+            assert result.accepted is True
+            assert document is not None
+            assert document.fund_id == "fund_lineage_race_fund__firm_late"
+            assert service.get_record("pkg_late").fund_id == document.fund_id
