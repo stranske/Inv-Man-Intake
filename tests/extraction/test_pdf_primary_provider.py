@@ -479,6 +479,48 @@ def test_pdf_primary_visible_text_skips_inline_image_binary_payload() -> None:
     assert "ddq" not in visible.lower()
     assert classify_doc_type(visible) is DocumentType.DDQ
 
+    # Single-pixel '%' byte followed by visible text on the same line after EI.
+    same_line_stream = (
+        b"BI /W 1 /H 1 /CS /G /BPC 8 ID % EI "
+        b"BT /F1 12 Tf (Due Diligence Questionnaire) Tj 0 -14 Td (Management Fee: 1.25%) Tj ET"
+    )
+    same_line_pdf = (
+        b"%PDF-1.4\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n"
+        b"4 0 obj << /Length "
+        + str(len(same_line_stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + same_line_stream
+        + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    same_line_visible = PdfPrimaryExtractionProvider.visible_text(same_line_pdf)
+    assert "Due Diligence Questionnaire" in same_line_visible
+    assert classify_doc_type(same_line_visible) is DocumentType.DDQ
+    extracted = PdfPrimaryExtractionProvider().extract("doc_inline_same_line", same_line_pdf)
+    assert {field.key: field.value for field in extracted.fields}["terms.management_fee"] == "1.25%"
+
+    # Exact-length uncompressed binary payload containing unbalanced (, [, <<, and ' EI '.
+    binary_pixels = b"([<< EI \x00\xff"  # 10 bytes: 5x2 grayscale 8-bit image
+    exact_len_stream = (
+        b"BI /W 5 /H 2 /CS /G /BPC 8 ID "
+        + binary_pixels
+        + b" EI BT /F1 12 Tf (Due Diligence Questionnaire) Tj ET"
+    )
+    exact_len_pdf = (
+        b"%PDF-1.4\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n"
+        b"4 0 obj << /Length "
+        + str(len(exact_len_stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + exact_len_stream
+        + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    assert PdfPrimaryExtractionProvider.visible_text(exact_len_pdf) == "Due Diligence Questionnaire"
+
 
 def test_pdf_primary_visible_text_follows_last_trailer_root_for_incremental_updates() -> None:
     from inv_man_intake.extraction.doc_type import DocumentType, classify_doc_type
@@ -573,7 +615,10 @@ def test_pdf_primary_visible_text_decodes_hex_escaped_names_and_per_filter_decod
         + predicted_payload
         + b"\nendstream\nendobj\n%%EOF\n"
     )
-    assert PdfPrimaryExtractionProvider.visible_text(predicted_pdf) == ""
+    with pytest.warns(
+        UserWarning, match=r"^pdf_primary:stream_decode_failed:unsupported_predictor$"
+    ):
+        assert PdfPrimaryExtractionProvider.visible_text(predicted_pdf) == ""
 
 
 def test_pdf_primary_visible_text_handles_indirect_length_with_literal_endstream_and_forward_objstm() -> (
@@ -763,3 +808,358 @@ def test_pdf_primary_visible_text_respects_empty_catalog_page_tree_without_resur
     visible = PdfPrimaryExtractionProvider.visible_text(pdf)
     assert visible == ""
     assert classify_doc_type(visible) is DocumentType.UNKNOWN
+
+
+def test_pdf_primary_resolves_comment_separated_indirect_references() -> None:
+    page_stream = b"BT /F1 12 Tf (Due Diligence Questionnaire) Tj 0 -14 Td (Management Fee: 1.25%) Tj ET\n/Fm1 Do"
+    form_stream = b"BT /F1 12 Tf (Appendix Note) Tj ET"
+    plain_pdf = (
+        b"%PDF-1.4\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R "
+        b"/Resources << /XObject << /Fm1 5 0 R >> >> >> endobj\n"
+        b"4 0 obj << /Length "
+        + str(len(page_stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + page_stream
+        + b"\nendstream\nendobj\n"
+        b"5 0 obj << /Type /XObject /Subtype /Form /Length "
+        + str(len(form_stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + form_stream
+        + b"\nendstream\nendobj\n"
+        b"trailer << /Root 1 0 R >>\n%%EOF\n"
+    )
+    commented_pdf = (
+        b"%PDF-1.4\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 % pages ref\n0 % gen\nR >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 % kid ref\n0 R] /Count 1 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 % parent\n0 R /Contents 4 % stream\n0 R "
+        b"/Resources << /XObject << /Fm1 5 % form\n0 R >> >> >> endobj\n"
+        b"4 0 obj << /Length "
+        + str(len(page_stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + page_stream
+        + b"\nendstream\nendobj\n"
+        b"5 0 obj << /Type /XObject /Subtype /Form /Length "
+        + str(len(form_stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + form_stream
+        + b"\nendstream\nendobj\n"
+        b"trailer << /Root 1 % root\n0 R >>\n%%EOF\n"
+    )
+
+    plain_visible = PdfPrimaryExtractionProvider.visible_text(plain_pdf)
+    commented_visible = PdfPrimaryExtractionProvider.visible_text(commented_pdf)
+    assert commented_visible == plain_visible
+    assert "Due Diligence Questionnaire" in commented_visible
+    assert "Appendix Note" in commented_visible
+
+    provider = PdfPrimaryExtractionProvider()
+    plain_fields = {f.key: f.value for f in provider.extract("doc_plain_ref", plain_pdf).fields}
+    commented_fields = {
+        f.key: f.value for f in provider.extract("doc_comment_ref", commented_pdf).fields
+    }
+    assert commented_fields == plain_fields
+    assert commented_fields["terms.management_fee"] == "1.25%"
+
+
+def test_pdf_primary_emits_content_free_diagnostics_for_rejected_streams_and_objects() -> None:
+    def _wrap_stream(dict_extra: bytes, payload: bytes) -> bytes:
+        return (
+            b"%PDF-1.4\n"
+            b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+            b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+            b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n"
+            b"4 0 obj << "
+            + dict_extra
+            + b" /Length "
+            + str(len(payload)).encode("ascii")
+            + b" >>\nstream\n"
+            + payload
+            + b"\nendstream\nendobj\n%%EOF\n"
+        )
+
+    with pytest.warns(UserWarning, match=r"^pdf_primary:stream_decode_failed:flate$"):
+        assert (
+            PdfPrimaryExtractionProvider.visible_text(
+                _wrap_stream(b"/Filter /FlateDecode", b"not-valid-zlib-SECRET_TEXT")
+            )
+            == ""
+        )
+
+    with pytest.warns(UserWarning, match=r"^pdf_primary:stream_decode_failed:ascii85$"):
+        assert (
+            PdfPrimaryExtractionProvider.visible_text(
+                _wrap_stream(b"/Filter /ASCII85Decode", b"!!!invalid-a85!!!")
+            )
+            == ""
+        )
+
+    with pytest.warns(UserWarning, match=r"^pdf_primary:stream_decode_failed:asciihex$"):
+        assert (
+            PdfPrimaryExtractionProvider.visible_text(
+                _wrap_stream(b"/Filter /ASCIIHexDecode", b"ZZZZ>")
+            )
+            == ""
+        )
+
+    with pytest.warns(UserWarning, match=r"^pdf_primary:stream_decode_failed:unsupported_filter$"):
+        assert (
+            PdfPrimaryExtractionProvider.visible_text(
+                _wrap_stream(b"/Filter /LZWDecode", b"\x80\x00")
+            )
+            == ""
+        )
+
+    bad_objstm_body = b"bad offset << /Type /Page >>"
+    bad_objstm_pdf = (
+        b"%PDF-1.5\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"5 0 obj << /Type /ObjStm /N 1 /First 10 /Length "
+        + str(len(bad_objstm_body)).encode("ascii")
+        + b" >>\nstream\n"
+        + bad_objstm_body
+        + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    with pytest.warns(UserWarning, match=r"^pdf_primary:objstm_parse_failed$"):
+        assert PdfPrimaryExtractionProvider.visible_text(bad_objstm_pdf) == ""
+
+    bad_hex_stream = b"BT /F1 12 Tf <ZZZZ> Tj (Portfolio Overview) Tj ET"
+    with pytest.warns(UserWarning, match=r"^pdf_primary:hex_string_decode_failed$"):
+        assert (
+            PdfPrimaryExtractionProvider.visible_text(_wrap_stream(b"", bad_hex_stream))
+            == "Portfolio Overview"
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_mode",
+    [b"nan", b"inf", b"-inf", b"1e500", b"3.5", b"99", b"-1"],
+)
+def test_pdf_primary_validates_render_mode_operands_without_crashing(bad_mode: bytes) -> None:
+    content_stream = (
+        b"BT /F1 12 Tf "
+        + bad_mode
+        + b" Tr (Portfolio Overview) Tj 0 -14 Td (Management Fee: 1.25%) Tj ET"
+    )
+    pdf = (
+        b"%PDF-1.4\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n"
+        b"4 0 obj << /Length "
+        + str(len(content_stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + content_stream
+        + b"\nendstream\nendobj\n%%EOF\n"
+    )
+
+    with pytest.warns(UserWarning, match=r"^pdf_primary:invalid_render_mode$"):
+        visible = PdfPrimaryExtractionProvider.visible_text(pdf)
+    assert "Portfolio Overview" in visible
+
+    with pytest.warns(UserWarning, match=r"^pdf_primary:invalid_render_mode$"):
+        extracted = PdfPrimaryExtractionProvider().extract("doc_bad_tr", pdf)
+    assert {f.key: f.value for f in extracted.fields}["terms.management_fee"] == "1.25%"
+
+    # Control: valid invisible rendering modes (3 and 7) suppress text with no warning.
+    import warnings
+
+    for invisible_mode in (b"3", b"7"):
+        invisible_stream = (
+            b"BT /F1 12 Tf " + invisible_mode + b" Tr (ddq) Tj 0 Tr (Portfolio Overview) Tj ET"
+        )
+        invisible_pdf = (
+            b"%PDF-1.4\n"
+            b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+            b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+            b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n"
+            b"4 0 obj << /Length "
+            + str(len(invisible_stream)).encode("ascii")
+            + b" >>\nstream\n"
+            + invisible_stream
+            + b"\nendstream\nendobj\n%%EOF\n"
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            assert PdfPrimaryExtractionProvider.visible_text(invisible_pdf) == "Portfolio Overview"
+        assert caught == []
+
+
+def test_pdf_primary_bounds_form_xobject_dag_expansion_and_depth() -> None:
+    # 25-level Form XObject DAG where each form invokes the next twice (2^24 theoretical leaves).
+    num_forms = 25
+    parts: list[bytes] = [
+        b"%PDF-1.4\n",
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+        b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R "
+        b"/Resources << /XObject << /F0 10 0 R >> >> >> endobj\n",
+        b"4 0 obj << /Length 6 >>\nstream\n/F0 Do\nendstream\nendobj\n",
+    ]
+    for idx in range(num_forms):
+        obj_num = 10 + idx
+        if idx + 1 < num_forms:
+            next_name = f"/F{idx + 1}".encode("ascii")
+            next_obj = 10 + idx + 1
+            body = next_name + b" Do " + next_name + b" Do"
+            res = f"/Resources << /XObject << /F{idx + 1} {next_obj} 0 R >> >>".encode("ascii")
+        else:
+            body = b"BT /F1 12 Tf (Leaf) Tj ET"
+            res = b""
+        parts.append(
+            f"{obj_num} 0 obj << /Type /XObject /Subtype /Form ".encode("ascii")
+            + res
+            + f" /Length {len(body)} >>\nstream\n".encode("ascii")
+            + body
+            + b"\nendstream\nendobj\n"
+        )
+    parts.append(b"%%EOF\n")
+    dag_pdf = b"".join(parts)
+
+    with pytest.warns(UserWarning, match=r"^pdf_primary:form_xobject_expansion_limit$"):
+        visible = PdfPrimaryExtractionProvider.visible_text(dag_pdf)
+    assert len(visible) < 100_000
+
+    # 36-level linear Form XObject chain exceeds _MAX_FORM_XOBJECT_DEPTH (32).
+    depth_parts: list[bytes] = [
+        b"%PDF-1.4\n",
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+        b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R "
+        b"/Resources << /XObject << /F0 10 0 R >> >> >> endobj\n",
+        b"4 0 obj << /Length 6 >>\nstream\n/F0 Do\nendstream\nendobj\n",
+    ]
+    for idx in range(36):
+        obj_num = 10 + idx
+        if idx + 1 < 36:
+            body = f"BT (L{idx}) Tj ET /F{idx + 1} Do".encode("ascii")
+            res = f"/Resources << /XObject << /F{idx + 1} {obj_num + 1} 0 R >> >>".encode("ascii")
+        else:
+            body = b"BT (TooDeep) Tj ET"
+            res = b""
+        depth_parts.append(
+            f"{obj_num} 0 obj << /Type /XObject /Subtype /Form ".encode("ascii")
+            + res
+            + f" /Length {len(body)} >>\nstream\n".encode("ascii")
+            + body
+            + b"\nendstream\nendobj\n"
+        )
+    depth_parts.append(b"%%EOF\n")
+    deep_form_pdf = b"".join(depth_parts)
+
+    with pytest.warns(UserWarning, match=r"^pdf_primary:form_xobject_depth_limit$"):
+        deep_visible = PdfPrimaryExtractionProvider.visible_text(deep_form_pdf)
+    assert "L0" in deep_visible
+    assert "TooDeep" not in deep_visible
+
+
+def test_pdf_primary_traverses_deep_page_tree_iteratively_and_preserves_order() -> None:
+    depth = 1200
+    parts: list[bytes] = [
+        b"%PDF-1.4\n",
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+    ]
+    for level in range(depth):
+        node_num = 2 + level
+        child_num = node_num + 1
+        parts.append(
+            f"{node_num} 0 obj << /Type /Pages /Kids [{child_num} 0 R] /Count 1 >> endobj\n".encode(
+                "ascii"
+            )
+        )
+    page_num = 2 + depth
+    stream_num = page_num + 1
+    page_stream = b"BT /F1 12 Tf (Page 1) Tj 0 -14 Td (Management Fee: 1.25%) Tj ET"
+    parts.append(
+        f"{page_num} 0 obj << /Type /Page /Parent {page_num - 1} 0 R "
+        f"/Contents {stream_num} 0 R >> endobj\n".encode("ascii")
+    )
+    parts.append(
+        f"{stream_num} 0 obj << /Length {len(page_stream)} >>\nstream\n".encode("ascii")
+        + page_stream
+        + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    deep_pdf = b"".join(parts)
+
+    visible = PdfPrimaryExtractionProvider.visible_text(deep_pdf)
+    assert "Management Fee: 1.25%" in visible
+    extracted = PdfPrimaryExtractionProvider().extract("doc_deep_tree", deep_pdf)
+    assert {f.key: f.value for f in extracted.fields}["terms.management_fee"] == "1.25%"
+
+    # Normal multi-branch page tree control preserving left-to-right order and handling cycles.
+    s1 = b"BT (First Page) Tj ET"
+    s2 = b"BT (Second Page) Tj ET"
+    s3 = b"BT (Third Page) Tj ET"
+    tree_pdf = (
+        b"%PDF-1.4\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R 2 0 R] /Count 3 >> endobj\n"
+        b"3 0 obj << /Type /Pages /Kids [5 0 R 6 0 R] /Count 2 >> endobj\n"
+        b"4 0 obj << /Type /Page /Parent 2 0 R /Contents 9 0 R >> endobj\n"
+        b"5 0 obj << /Type /Page /Parent 3 0 R /Contents 7 0 R >> endobj\n"
+        b"6 0 obj << /Type /Page /Parent 3 0 R /Contents 8 0 R >> endobj\n"
+        b"7 0 obj << /Length "
+        + str(len(s1)).encode("ascii")
+        + b" >>\nstream\n"
+        + s1
+        + b"\nendstream\nendobj\n"
+        b"8 0 obj << /Length "
+        + str(len(s2)).encode("ascii")
+        + b" >>\nstream\n"
+        + s2
+        + b"\nendstream\nendobj\n"
+        b"9 0 obj << /Length "
+        + str(len(s3)).encode("ascii")
+        + b" >>\nstream\n"
+        + s3
+        + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    assert PdfPrimaryExtractionProvider.visible_text(tree_pdf) == (
+        "First Page\nSecond Page\nThird Page"
+    )
+
+
+def test_pdf_primary_bounds_deeply_nested_content_arrays_and_keeps_normal_tj() -> None:
+    nested = b"[" * 1200 + b"]" * 1200
+    content_stream = (
+        nested + b" pop\nBT /F1 12 Tf [(Due ) -10 (Diligence) -200 (Questionnaire)] TJ "
+        b"0 -14 Td (Management Fee: 1.25%) Tj ET"
+    )
+    nested_pdf = (
+        b"%PDF-1.4\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n"
+        b"4 0 obj << /Length "
+        + str(len(content_stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + content_stream
+        + b"\nendstream\nendobj\n%%EOF\n"
+    )
+
+    with pytest.warns(UserWarning, match=r"^pdf_primary:array_depth_limit$"):
+        visible = PdfPrimaryExtractionProvider.visible_text(nested_pdf)
+    assert "Due Diligence Questionnaire" in visible
+
+    with pytest.warns(UserWarning, match=r"^pdf_primary:array_depth_limit$"):
+        extracted = PdfPrimaryExtractionProvider().extract("doc_nested_array", nested_pdf)
+    assert {f.key: f.value for f in extracted.fields}["terms.management_fee"] == "1.25%"
+
+    # Normal TJ array control emits no diagnostics.
+    normal_stream = b"BT /F1 12 Tf [(Due ) -10 (Diligence) -200 (Questionnaire)] TJ ET"
+    normal_pdf = (
+        b"%PDF-1.4\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n"
+        b"4 0 obj << /Length "
+        + str(len(normal_stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + normal_stream
+        + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    assert PdfPrimaryExtractionProvider.visible_text(normal_pdf) == "Due Diligence Questionnaire"

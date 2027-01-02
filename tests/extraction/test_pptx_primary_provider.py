@@ -373,6 +373,7 @@ def test_hidden_slide_excludes_monthly_returns_and_fee_schedule_suppression(show
         'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
         "<p:cSld><p:spTree><p:sp><p:txBody><a:bodyPr/>"
         "<a:p><a:r><a:t>MONTHLY_RETURN as_of=2024-01-31 value=0.05 frequency=monthly</a:t></a:r></a:p>"
+        "<a:p><a:r><a:t>MONTHLY_RETURN as_of=2024-01-31 value=2% frequency=monthly</a:t></a:r></a:p>"
         "<a:p><a:r><a:t>"
         "Management Fee: 2.00% during the Commitment Period and 1.50% thereafter"
         "</a:t></a:r></a:p>"
