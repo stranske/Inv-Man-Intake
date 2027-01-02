@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import sqlite3
 from dataclasses import replace
 from pathlib import Path
 from zipfile import ZipFile
@@ -10,12 +11,14 @@ from zipfile import ZipFile
 import pytest
 
 import inv_man_intake.packet
+from inv_man_intake.data.repository import FieldProvenanceRepository
 from inv_man_intake.extraction.doc_type import DocumentType, classify_doc_type
 from inv_man_intake.extraction.providers.base import ExtractedDocumentResult, ExtractedField
 from inv_man_intake.extraction.service import DefaultExtractionService, ProviderTransportBackend
 from inv_man_intake.intake.standard_elements import load_standard_element_library
-from inv_man_intake.packet import PacketFile, ingest_packet
-from tests.conftest import ensure_extraction_doc_lineage
+from inv_man_intake.packet import ManagerProfile, PacketFile, ingest_packet
+from inv_man_intake.run import run_pipeline
+from tests.conftest import ensure_extraction_doc_lineage, stage_headless_reference_bundle
 
 
 def test_multi_doc_packet_assembles_profile_and_reconciles() -> None:
@@ -526,6 +529,86 @@ def test_packet_classification_content_classifies_visible_pptx_title(tmp_path: P
     )
     assert classify_doc_type(titled) is DocumentType.DDQ
     assert classify_doc_type(("fund addqm routing",)) is DocumentType.UNKNOWN
+
+
+def test_split_page_management_fee_tiers() -> None:
+    from tests.emit.test_real_document_run import _stepped_fee_split_page_pdf_bytes
+
+    profile = _ingest_pdf_with_doc_lineage(_stepped_fee_split_page_pdf_bytes())
+
+    assert [
+        (step.document_id, step.step, step.rate, step.label, step.source_page, step.snippet)
+        for step in profile.management_fee_steps
+    ] == [
+        (
+            "deck",
+            0,
+            "1.75%",
+            "during the Commitment Period",
+            1,
+            "1.75% during the Commitment Period",
+        ),
+        ("deck", 1, "1.25%", "thereafter", 2, "1.25% thereafter"),
+    ]
+    # The scalar summary keeps its existing first-rate meaning.
+    assert profile.terms["terms.management_fee"] == "1.75%"
+
+
+def test_flat_pdf_management_fee_control(tmp_path: Path) -> None:
+    bundle_path = stage_headless_reference_bundle(tmp_path)
+    content = (bundle_path.parent / "summit_arc_investment_update.pdf").read_bytes()
+    profile = _ingest_pdf_with_doc_lineage(content)
+
+    assert profile.terms["terms.management_fee"] == "1.25%"
+    assert profile.management_fee_steps == ()
+    (field,) = (
+        field
+        for field in profile.documents[0].extraction.fields
+        if field.key == "terms.management_fee"
+    )
+    assert (field.value, field.source_doc_id, field.source_page) == ("1.25%", "deck", 3)
+    assert field.snippet is not None and "1.25%" in field.snippet
+    assert f"deck:terms.management_fee:p3:{field.method}" in profile.lineage_refs
+
+    registry_db = tmp_path / "registry.sqlite"
+    run_pipeline(
+        bundle_path,
+        output_dir=tmp_path / "out",
+        registry_db=registry_db,
+        document_store_root=tmp_path / "document-store",
+    )
+    connection = sqlite3.connect(registry_db)
+    try:
+        ((document_id,),) = connection.execute(
+            "SELECT document_id FROM extracted_fields WHERE field_key = ?",
+            ("terms.management_fee",),
+        ).fetchall()
+        (row,) = (
+            row
+            for row in FieldProvenanceRepository(connection).list_extracted_fields(document_id)
+            if row.field_key == "terms.management_fee"
+        )
+    finally:
+        connection.close()
+    assert row.field_id == f"{document_id}:terms.management_fee"
+    assert (row.value, row.source_page, row.source_snippet) == (
+        field.value,
+        field.source_page,
+        field.snippet,
+    )
+
+
+def _ingest_pdf_with_doc_lineage(content: bytes) -> ManagerProfile:
+    ensure_extraction_doc_lineage()
+    from inv_man_intake.extraction.providers.doc_lineage_adapter import (
+        DocLineageExtractionProvider,
+    )
+
+    return ingest_packet(
+        (PacketFile(document_id="deck", content=content, filename="deck.pdf"),),
+        provider=DocLineageExtractionProvider(),
+        standard_library=_library_for_doc_type("deck"),
+    )
 
 
 class _PacketProvider:
