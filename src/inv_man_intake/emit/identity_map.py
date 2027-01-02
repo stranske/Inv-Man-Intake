@@ -17,8 +17,12 @@ from inv_man_intake.intake.integration import normalize_entity_name
 
 _PUBLISHER = "stranske/Inv-Man-Intake"
 _CANONICAL_KEY = re.compile(r"[a-z0-9][a-z0-9_.:-]*")
-_LEI_FUND_ID = re.compile(r"^fund:lei_([A-Za-z0-9]{20})$", re.IGNORECASE)
-_REGISTRY_ANCHORED_KEY = re.compile(r"lei_[a-z0-9]{20}|cik_[0-9]{10}|crd_[0-9]+")
+# Written without a separator, an LEI must end in its two check digits, so that a
+# long one-word name starting with "lei" is not read as one.
+_REGISTRY_ID = re.compile(
+    r"lei_(?P<lei>[a-z0-9]{20})|lei(?P<joined_lei>[a-z0-9]{18}[0-9]{2})"
+    r"|cik_?(?P<cik>[0-9]{1,10})|crd_(?P<crd>[0-9]+)"
+)
 _NATIVE_KEY_FIRM = "firm_id"
 _NATIVE_KEY_FUND = "fund_id"
 _QUALIFIER_DIGEST_LEN = 12
@@ -68,9 +72,31 @@ def _already_canonical(namespace: str, native_id: str) -> str | None:
     return None
 
 
-def _lei_registry_ids(native_id: str) -> dict[str, str] | None:
-    match = _LEI_FUND_ID.match(native_id.strip())
-    return None if match is None else {"lei": match.group(1).upper()}
+def _registry_key(namespace: str, local_type: str, native_id: str) -> str | None:
+    """Return the one standard key for any spelling of an LEI, CIK or CRD ID.
+
+    Case, separators, CIK zero-padding and the namespace or local type prefix do
+    not change which legal entity a registry ID names.
+    """
+    slug = _ascii_slug_key(unicodedata.normalize("NFKC", native_id).casefold())
+    for prefix in (f"{namespace}_", f"{local_type}_"):
+        if slug.startswith(prefix):
+            slug = slug.removeprefix(prefix)
+            break
+    match = _REGISTRY_ID.fullmatch(slug)
+    if match is None:
+        return None
+    if match["cik"]:
+        return f"cik_{match['cik'].zfill(10)}"
+    if match["crd"]:
+        return f"crd_{match['crd']}"
+    return f"lei_{match['lei'] or match['joined_lei']}"
+
+
+def _lei_registry_ids(key: str) -> dict[str, str] | None:
+    """Read the LEI from an assigned key, so every spelling publishes the same one."""
+    match = _REGISTRY_ID.fullmatch(key)
+    return {"lei": match["lei"].upper()} if match and match["lei"] else None
 
 
 def _aliases_for_entity(*, legal_name: str, aliases_json: str | None) -> list[str]:
@@ -115,22 +141,22 @@ def _assign_ascii_keys(
     assigned: dict[str, str] = {}
     used: set[str] = set()
     for native_id in native_ids:
+        registry_key = _registry_key(namespace, local_type, native_id)
+        if registry_key is not None and not _slug_drops_letters(native_id):
+            # Every spelling of a registry ID is the same legal entity, with or
+            # without the namespace, so all of them share the bare key.
+            used.add(registry_key)
+            assigned[native_id] = registry_key
+            continue
         canonical = _already_canonical(namespace, native_id)
-        if canonical is not None:
-            base = canonical.removeprefix(f"{namespace}:")
-            bare = True
+        if registry_key is not None:
+            base, bare = registry_key, False
+        elif canonical is not None:
+            base, bare = canonical.removeprefix(f"{namespace}:"), True
         else:
             base = _ascii_slug_key(_lossless_native_slug(local_type, native_id))
             base = base or f"id_{_digest_part(native_id)}"
             bare = _earns_bare_ascii_key(local_type=local_type, native_id=native_id, ascii_key=base)
-        if bare and _REGISTRY_ANCHORED_KEY.fullmatch(base):
-            if not _slug_drops_letters(native_id):
-                # Every spelling of a registry ID is the same legal entity, with or
-                # without the namespace, so all of them share the bare key.
-                used.add(base)
-                assigned[native_id] = base
-                continue
-            bare = False
         key = base if bare else _qualify(base, native_id)
         while key in used:
             key = _qualify(key, native_id)
@@ -179,12 +205,6 @@ def build_identity_maps(
         local_type="firm",
     )
 
-    fund_registry: dict[str, dict[str, str]] = {}
-    for fund in funds:
-        registry_ids = _lei_registry_ids(fund.fund_id)
-        if registry_ids is not None:
-            fund_registry[fund.fund_id] = registry_ids
-
     fund_keys = _assign_ascii_keys(
         namespace="fund",
         native_ids=tuple(fund.fund_id for fund in funds),
@@ -212,7 +232,7 @@ def build_identity_maps(
     fund_entries: list[dict[str, Any]] = []
     for fund in sorted(funds, key=lambda item: item.fund_id):
         key = fund_keys[fund.fund_id]
-        fund_row_registry_ids = fund_registry.get(fund.fund_id)
+        fund_row_registry_ids = _lei_registry_ids(key)
         fund_entries.append(
             _map_entry(
                 entity_type="fund",

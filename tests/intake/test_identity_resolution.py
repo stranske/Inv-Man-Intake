@@ -866,6 +866,51 @@ def test_registry_ids_share_one_ref_with_or_without_namespace(
     }
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_registry_id_spellings_publish_one_ref_and_the_same_entry(reverse: bool) -> None:
+    """Separators, padding and namespaces never split a registry ID or drop its LEI."""
+    from inv_man_intake.emit.identity_map import build_identity_maps
+
+    pairs = [
+        ("manager:cik_0001067983", "fund:lei_5493001KJTIIGC8Y1R12"),
+        ("manager:CIK:0001067983", "fund:LEI:5493001KJTIIGC8Y1R12"),
+        ("CIK 0001067983", "LEI:5493001KJTIIGC8Y1R12"),
+        ("CIK 1067983", "LEI_5493001KJTIIGC8Y1R12"),
+        ("manager:cik-1067983", "fund:lei-5493001kjtiigc8y1r12"),
+        ("CIK0001067983", "LEI5493001KJTIIGC8Y1R12"),
+        ("firm_cik_1067983", "fund_lei_5493001kjtiigc8y1r12"),
+    ]
+    if reverse:
+        pairs.reverse()
+    repository, _ = _registry()
+    for pair in pairs:
+        _register_pair(repository, *pair)
+
+    assert {pair: _published_refs(repository, *pair) for pair in pairs} == dict.fromkeys(
+        pairs, ("manager:cik_0001067983", "fund:lei_5493001kjtiigc8y1r12")
+    )
+    _, fund_map = build_identity_maps(repository, published_at=_IDENTITY_PUBLISHED_AT)
+    assert len(fund_map["entries"]) == len(pairs)
+    for entry in fund_map["entries"]:
+        assert entry.get("registry_ids") == {"lei": "5493001KJTIIGC8Y1R12"}, entry["native_keys"]
+        assert entry["confidence"] == 1.0
+
+
+def test_one_word_name_starting_with_lei_is_not_an_lei() -> None:
+    """A 23-letter name must not publish a made-up LEI with full confidence."""
+    from inv_man_intake.emit.identity_map import build_identity_maps
+
+    name = "leicesterpropertyfundsx"
+    assert len(name) == 23
+    repository, _ = _registry()
+    _register_pair(repository, "firm_a", name)
+
+    _, fund_map = build_identity_maps(repository, published_at=_IDENTITY_PUBLISHED_AT)
+    (entry,) = fund_map["entries"]
+    assert entry["canonical_id"] == f"fund:{name}"
+    assert "registry_ids" not in entry
+
+
 def test_id_that_only_slugs_to_a_registry_key_does_not_take_its_ref() -> None:
     """Dropping a non-ASCII letter must not turn an ID into someone's LEI or CRD."""
     lookalike = ("CRD 12é", "LEI_5493001KJTIIGC8Y1R12é")
@@ -896,22 +941,29 @@ def test_colliding_explicit_ids_stay_distinct_through_runs_and_replay(
         "bare_ref_claim": (("firm_mile", "fund_mile"), ("Mile", "Mile")),
     }[scenario]
 
+    bundles: dict[str, Path] = {}
+
     def export(label: str, pair: tuple[str, str], output_name: str) -> tuple[str, str]:
-        bundle_path = _write_score_bundle(
-            tmp_path / f"bundle_{output_name}",
-            name=label,
-            include_return_basis=True,
-            include_currency=True,
-        )
-        payload = json.loads(bundle_path.read_text(encoding="utf-8"))
-        payload["package_id"] = f"pkg_collision_{label}"
-        payload["metadata"].update(
-            firm_id=pair[0],
-            fund_id=pair[1],
-            firm_name=f"{label} Partners",
-            fund_name=f"{label} Opportunities",
-        )
-        bundle_path.write_text(json.dumps(payload), encoding="utf-8")
+        # A replay reads the same files: a rewritten workbook has new timestamps, so a
+        # new hash under the same document ID, which the document store rejects.
+        if label not in bundles:
+            bundle_path = _write_score_bundle(
+                tmp_path / f"bundle_{label}",
+                name=label,
+                include_return_basis=True,
+                include_currency=True,
+            )
+            payload = json.loads(bundle_path.read_text(encoding="utf-8"))
+            payload["package_id"] = f"pkg_collision_{label}"
+            payload["metadata"].update(
+                firm_id=pair[0],
+                fund_id=pair[1],
+                firm_name=f"{label} Partners",
+                fund_name=f"{label} Opportunities",
+            )
+            bundle_path.write_text(json.dumps(payload), encoding="utf-8")
+            bundles[label] = bundle_path
+        bundle_path = bundles[label]
         output_dir = tmp_path / output_name
         run_pipeline(
             bundle_path,
