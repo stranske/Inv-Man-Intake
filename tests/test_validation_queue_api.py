@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import errno
+import io
 import json
+import os
+import stat
+import sys
 from dataclasses import asdict, replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -442,3 +448,135 @@ def test_queue_writer_rejects_invalid_records_without_overwriting(
     with pytest.raises(ValidationWorkflowError):
         write_validation_queue(file, records)
     assert file.read_bytes() == original
+
+
+def test_queue_writer_preserves_prior_review_on_short_write_enospc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A mid-write ENOSPC failure must leave the prior valid review file intact."""
+    item = create_queue_item(
+        item_id=queue_replay_key("pkg", "low_coverage"),
+        package_id="pkg",
+        escalation_reason="low_coverage",
+    )
+    claimed = claim_for_analyst_triage(item, analyst_id="analyst-1", note="initial review")
+    completed = transition_state(
+        claimed,
+        actor_id="analyst-1",
+        actor_role="analyst",
+        to_state="completed",
+        note="verified",
+    )
+    file = tmp_path / "review-queue.json"
+    write_validation_queue(file, [claimed])
+    original_bytes = file.read_bytes()
+
+    orig_io_open = io.open
+
+    class _ShortWriteENOSPCWrapper:
+        def __init__(self, wrapped: Any) -> None:
+            self._wrapped = wrapped
+
+        def write(self, data: str) -> int:
+            self._wrapped.write(data[:12])
+            self._wrapped.flush()
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._wrapped, name)
+
+        def __enter__(self) -> _ShortWriteENOSPCWrapper:
+            self._wrapped.__enter__()
+            return self
+
+        def __exit__(self, *exc: object) -> object:
+            return self._wrapped.__exit__(*exc)
+
+    def failing_open(
+        target: Any,
+        mode: str = "r",
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        handle = orig_io_open(target, mode, *args, **kwargs)
+        if "w" in mode:
+            return _ShortWriteENOSPCWrapper(handle)
+        return handle
+
+    monkeypatch.setattr(io, "open", failing_open)
+    with pytest.raises(OSError) as exc_info:
+        write_validation_queue(file, [completed])
+    assert exc_info.value.errno == errno.ENOSPC
+
+    monkeypatch.undo()
+    assert file.read_bytes() == original_bytes
+    assert load_validation_queue(file) == (claimed,)
+    assert list(tmp_path.iterdir()) == [file]
+
+
+def test_queue_writer_preserves_prior_review_and_cleans_temp_on_replace_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If atomic replace fails, prior review bytes stay intact and no temp file remains."""
+    item = create_queue_item(
+        item_id=queue_replay_key("pkg", "low_coverage"),
+        package_id="pkg",
+        escalation_reason="low_coverage",
+    )
+    claimed = claim_for_analyst_triage(item, analyst_id="analyst-1")
+    completed = transition_state(
+        claimed,
+        actor_id="analyst-1",
+        actor_role="analyst",
+        to_state="completed",
+    )
+    file = tmp_path / "review-queue.json"
+    write_validation_queue(file, [claimed])
+    original_bytes = file.read_bytes()
+
+    def failing_replace(_src: object, _dst: object) -> None:
+        raise OSError(errno.EIO, "Simulated replace I/O failure")
+
+    monkeypatch.setattr(os, "replace", failing_replace)
+    with pytest.raises(OSError) as exc_info:
+        write_validation_queue(file, [completed])
+    assert exc_info.value.errno == errno.EIO
+
+    monkeypatch.undo()
+    assert file.read_bytes() == original_bytes
+    assert load_validation_queue(file) == (claimed,)
+    assert list(tmp_path.iterdir()) == [file]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file mode bits")
+def test_queue_writer_preserves_existing_permissions_and_applies_umask(tmp_path: Path) -> None:
+    """Atomic saves must follow umask for new files and preserve existing file modes."""
+    item = create_queue_item(
+        item_id=queue_replay_key("pkg", "low_coverage"),
+        package_id="pkg",
+        escalation_reason="low_coverage",
+    )
+    claimed = claim_for_analyst_triage(item, analyst_id="analyst-1")
+    completed = transition_state(
+        claimed,
+        actor_id="analyst-1",
+        actor_role="analyst",
+        to_state="completed",
+    )
+    file = tmp_path / "review-queue.json"
+
+    old_umask = os.umask(0o002)
+    try:
+        write_validation_queue(file, [item])
+        assert stat.S_IMODE(file.stat().st_mode) == 0o664
+
+        os.umask(0o077)
+        write_validation_queue(file, [claimed])
+        assert stat.S_IMODE(file.stat().st_mode) == 0o664
+
+        os.chmod(file, 0o600)
+        os.umask(0o002)
+        write_validation_queue(file, [completed])
+        assert stat.S_IMODE(file.stat().st_mode) == 0o600
+    finally:
+        os.umask(old_umask)

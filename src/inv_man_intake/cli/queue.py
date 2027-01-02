@@ -14,9 +14,14 @@ Invocation forms (both supported):
 from __future__ import annotations
 
 import argparse
+import contextlib
+import errno
 import json
+import os
+import stat
 import sys
-from collections.abc import Sequence
+import threading
+from collections.abc import Iterator, Sequence
 from dataclasses import asdict
 from pathlib import Path
 
@@ -25,11 +30,30 @@ from inv_man_intake.workflow_validation import (
     ValidationQueueItem,
     ValidationWorkflowError,
     claim_for_analyst_triage,
+    decode_validation_queue_bytes,
     load_validation_queue,
     load_validation_queue_rows,
     transition_state,
     write_validation_queue,
 )
+
+if sys.platform == "win32":  # pragma: no cover
+    import msvcrt
+else:
+    import fcntl
+
+
+class _ProcessPathLock:
+    """In-process per-path mutex with re-entrancy detection."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.owner_thread: int | None = None
+        self.waiters = 0
+
+
+_PROCESS_LOCKS_GUARD = threading.Lock()
+_PROCESS_LOCKS: dict[Path, _ProcessPathLock] = {}
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -158,6 +182,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
+    except OSError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
 
 def _cmd_list(args: argparse.Namespace) -> int:
@@ -206,17 +233,26 @@ def _cmd_claim(args: argparse.Namespace) -> int:
         print(f"error: validation queue not found: {source_path}", file=sys.stderr)
         return 2
 
-    items = _load_items_for_mutation(source_path=source_path, review_path=review_path)
-    updated = _replace_item(
-        items,
-        item_id=args.item_id,
-        new_item=claim_for_analyst_triage(
-            _item_by_id(items, args.item_id),
-            analyst_id=args.analyst_id,
-            note=args.note,
-        ),
+    source_items, snapshot_bytes, items = _load_items_for_mutation(
+        source_path=source_path,
+        review_path=review_path,
     )
-    write_validation_queue(review_path, updated)
+    original_item = _item_by_id(items, args.item_id)
+    new_item = claim_for_analyst_triage(
+        original_item,
+        analyst_id=args.analyst_id,
+        note=args.note,
+    )
+    _commit_item_mutation(
+        source_path=source_path,
+        review_path=review_path,
+        source_items=source_items,
+        snapshot_bytes=snapshot_bytes,
+        snapshot_items=items,
+        item_id=args.item_id,
+        original_item=original_item,
+        new_item=new_item,
+    )
     return 0
 
 
@@ -232,38 +268,229 @@ def _cmd_transition(args: argparse.Namespace) -> int:
         return 2
 
     source_items = load_validation_queue(source_path)
-    items = load_validation_queue(review_path)
+    snapshot_bytes, items = _read_review_snapshot(review_path)
+    if snapshot_bytes is None or items is None:
+        print(f"error: validation queue not found: {review_path}", file=sys.stderr)
+        return 2
     _require_review_aligned_with_source(
         source_items=source_items,
         review_items=items,
     )
-    updated = _replace_item(
-        items,
-        item_id=args.item_id,
-        new_item=transition_state(
-            _item_by_id(items, args.item_id),
-            actor_id=args.analyst_id,
-            actor_role=args.actor_role,
-            to_state=args.to_state,
-            note=args.note,
-        ),
+    original_item = _item_by_id(items, args.item_id)
+    new_item = transition_state(
+        original_item,
+        actor_id=args.analyst_id,
+        actor_role=args.actor_role,
+        to_state=args.to_state,
+        note=args.note,
     )
-    write_validation_queue(review_path, updated)
+    _commit_item_mutation(
+        source_path=source_path,
+        review_path=review_path,
+        source_items=source_items,
+        snapshot_bytes=snapshot_bytes,
+        snapshot_items=items,
+        item_id=args.item_id,
+        original_item=original_item,
+        new_item=new_item,
+    )
     return 0
 
 
-def _load_items_for_mutation(
-    *, source_path: Path, review_path: Path
-) -> tuple[ValidationQueueItem, ...]:
+def _read_review_snapshot(
+    review_path: Path,
+) -> tuple[bytes | None, tuple[ValidationQueueItem, ...] | None]:
+    try:
+        raw_bytes = review_path.read_bytes()
+    except FileNotFoundError:
+        return None, None
+    return raw_bytes, decode_validation_queue_bytes(raw_bytes)
+
+
+def _load_items_for_mutation(*, source_path: Path, review_path: Path) -> tuple[
+    tuple[ValidationQueueItem, ...],
+    bytes | None,
+    tuple[ValidationQueueItem, ...],
+]:
     source_items = load_validation_queue(source_path)
-    if not review_path.is_file():
-        return source_items
-    review_items = load_validation_queue(review_path)
+    snapshot_bytes, review_items = _read_review_snapshot(review_path)
+    if snapshot_bytes is None or review_items is None:
+        return source_items, None, source_items
     _require_review_aligned_with_source(
         source_items=source_items,
         review_items=review_items,
     )
-    return review_items
+    return source_items, snapshot_bytes, review_items
+
+
+def _commit_item_mutation(
+    *,
+    source_path: Path,
+    review_path: Path,
+    source_items: tuple[ValidationQueueItem, ...],
+    snapshot_bytes: bytes | None,
+    snapshot_items: tuple[ValidationQueueItem, ...],
+    item_id: str,
+    original_item: ValidationQueueItem,
+    new_item: ValidationQueueItem,
+) -> None:
+    with _review_queue_lock(source_path=source_path, review_path=review_path) as target_path:
+        _reject_review_targets_source(source_path=source_path, review_path=target_path)
+        current_bytes, current_items = _read_review_snapshot(target_path)
+        if current_bytes == snapshot_bytes:
+            base_items = snapshot_items
+        else:
+            if current_bytes is None or current_items is None:
+                raise ValidationWorkflowError(
+                    "Review queue was removed concurrently; retry the command"
+                )
+            _require_review_aligned_with_source(
+                source_items=source_items,
+                review_items=current_items,
+            )
+            current_target = _item_by_id(current_items, item_id)
+            if current_target != original_item:
+                raise ValidationWorkflowError(
+                    f"Queue item '{item_id}' was modified concurrently; retry the command"
+                )
+            base_items = current_items
+        updated = _replace_item(base_items, item_id=item_id, new_item=new_item)
+        write_validation_queue(target_path, updated)
+
+
+def _lock_path_for(resolved_review: Path) -> Path:
+    return resolved_review.parent / f".{resolved_review.name}.lock"
+
+
+@contextlib.contextmanager
+def _review_queue_lock(*, source_path: Path, review_path: Path) -> Iterator[Path]:
+    resolved = review_path.resolve()
+    lock_path = _lock_path_for(resolved)
+    _reject_path_targets_source(
+        source_path=source_path,
+        target_path=resolved,
+        message="review path must not resolve to the source validation queue file",
+    )
+    _reject_path_targets_source(
+        source_path=source_path,
+        target_path=lock_path,
+        message="review lock path must not resolve to the source validation queue file",
+    )
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    with _process_path_lock(resolved), _file_lock(lock_path, target_path=resolved):
+        yield resolved
+
+
+@contextlib.contextmanager
+def _process_path_lock(lock_key: Path) -> Iterator[None]:
+    thread_id = threading.get_ident()
+    with _PROCESS_LOCKS_GUARD:
+        entry = _PROCESS_LOCKS.get(lock_key)
+        if entry is None:
+            entry = _ProcessPathLock()
+            _PROCESS_LOCKS[lock_key] = entry
+        if entry.owner_thread == thread_id:
+            raise ValidationWorkflowError(
+                "Review queue is locked by an active write; retry the command"
+            )
+        entry.waiters += 1
+    acquired = False
+    try:
+        entry.lock.acquire()
+        acquired = True
+        with _PROCESS_LOCKS_GUARD:
+            entry.owner_thread = thread_id
+        yield
+    finally:
+        with _PROCESS_LOCKS_GUARD:
+            if acquired:
+                entry.owner_thread = None
+                entry.lock.release()
+            entry.waiters -= 1
+            if entry.waiters == 0:
+                _PROCESS_LOCKS.pop(lock_key, None)
+
+
+def _sync_lock_mode(fd: int, *, target_path: Path) -> None:
+    """Keep a lock file we own at least as openable as the review file it coordinates."""
+    if not hasattr(os, "fchmod"):  # pragma: no cover
+        return
+    try:
+        target_rw = stat.S_IMODE(os.stat(target_path).st_mode) & 0o666
+        fd_mode = stat.S_IMODE(os.fstat(fd).st_mode) & 0o777
+    except OSError:
+        return
+    desired_mode = fd_mode | target_rw
+    if desired_mode != fd_mode:
+        with contextlib.suppress(OSError):
+            os.fchmod(fd, desired_mode)
+
+
+def _open_posix_lock_fd(lock_path: Path, *, target_path: Path) -> int | None:
+    """Open or create a POSIX lock file without breaking multi-user contention."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | nofollow, 0o666)
+    except PermissionError:
+        try:
+            return os.open(lock_path, os.O_RDONLY | nofollow)
+        except FileNotFoundError:
+            return None
+    _sync_lock_mode(fd, target_path=target_path)
+    return fd
+
+
+@contextlib.contextmanager
+def _file_lock(lock_path: Path, *, target_path: Path) -> Iterator[None]:
+    if sys.platform == "win32":  # pragma: no cover
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                with contextlib.suppress(OSError):
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        finally:
+            os.close(fd)
+            with contextlib.suppress(OSError):
+                lock_path.unlink()
+        return
+
+    missing_after_eperm = 0
+    while True:
+        fd = _open_posix_lock_fd(lock_path, target_path=target_path)
+        if fd is None:
+            missing_after_eperm += 1
+            if missing_after_eperm > 3 or not os.access(lock_path.parent, os.W_OK):
+                raise PermissionError(errno.EACCES, "Permission denied", str(lock_path))
+            continue
+        missing_after_eperm = 0
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                path_stat = os.lstat(lock_path)
+            except FileNotFoundError:
+                os.close(fd)
+                continue
+            fd_stat = os.fstat(fd)
+            if path_stat.st_ino != fd_stat.st_ino or path_stat.st_dev != fd_stat.st_dev:
+                os.close(fd)
+                continue
+        except BaseException:
+            os.close(fd)
+            raise
+        break
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            lock_path.unlink()
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
 
 
 def _queue_item_baseline(item: ValidationQueueItem) -> tuple[object, ...]:
@@ -291,15 +518,37 @@ def _require_review_aligned_with_source(
             raise ValueError("review file does not match the source validation queue")
 
 
-def _reject_review_targets_source(*, source_path: Path, review_path: Path) -> None:
+def _reject_path_targets_source(
+    *,
+    source_path: Path,
+    target_path: Path,
+    message: str,
+) -> None:
     try:
-        same_path = source_path.resolve() == review_path.resolve()
+        same_path = source_path.resolve() == target_path.resolve()
     except OSError as exc:
         raise ValueError(f"cannot resolve queue paths: {exc}") from exc
     if same_path:
-        raise ValueError("review path must not resolve to the source validation queue file")
-    if source_path.is_file() and review_path.is_file() and source_path.samefile(review_path):
-        raise ValueError("review path must not resolve to the source validation queue file")
+        raise ValueError(message)
+    if source_path.exists() and target_path.exists() and source_path.samefile(target_path):
+        raise ValueError(message)
+
+
+def _reject_review_targets_source(*, source_path: Path, review_path: Path) -> None:
+    _reject_path_targets_source(
+        source_path=source_path,
+        target_path=review_path,
+        message="review path must not resolve to the source validation queue file",
+    )
+    try:
+        lock_path = _lock_path_for(review_path.resolve())
+    except OSError as exc:
+        raise ValueError(f"cannot resolve queue paths: {exc}") from exc
+    _reject_path_targets_source(
+        source_path=source_path,
+        target_path=lock_path,
+        message="review lock path must not resolve to the source validation queue file",
+    )
 
 
 def _item_by_id(items: Sequence[ValidationQueueItem], item_id: str) -> ValidationQueueItem:
