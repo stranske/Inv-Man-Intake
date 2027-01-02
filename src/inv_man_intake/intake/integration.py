@@ -116,6 +116,7 @@ def register_intake_bundle(
         for entry in file_entries
     ]
 
+    initial_firm_id, initial_fund_id = firm_id, fund_id
     if core_repository is not None and document_store is not None:
         core_repository.ensure_core_schema()
         duplicate_message = _duplicate_registration_message(
@@ -139,27 +140,15 @@ def register_intake_bundle(
             )
         try:
             firm_id, fund_id = core_repository.run_write_serialized(
-                lambda: _resolve_and_claim_firm_fund(
+                lambda: _resolve_firm_fund(
                     core_repository=core_repository,
                     metadata=metadata,
-                    initial_firm_id=firm_id,
-                    initial_fund_id=fund_id,
+                    initial_firm_id=initial_firm_id,
+                    initial_fund_id=initial_fund_id,
                 )
             )
         except ValueError as exc:
-            return IntakeRegistrationResult(
-                accepted=False,
-                package_id=package_id,
-                status=None,
-                errors=(
-                    IntakeValidationIssue(
-                        code="identity_resolution_error",
-                        path="metadata",
-                        message=str(exc),
-                    ),
-                ),
-                warnings=validation.warnings,
-            )
+            return _identity_error_result(package_id, exc, validation.warnings)
 
     try:
         record = service.receive_package(
@@ -194,15 +183,29 @@ def register_intake_bundle(
                 package_id=record.package_id,
                 firm_id=record.firm_id,
                 fund_id=record.fund_id,
+                initial_firm_id=initial_firm_id,
+                initial_fund_id=initial_fund_id,
                 document_ids=record.document_ids,
                 metadata=metadata,
                 file_entries=file_entries,
             )
-        except BaseException:
-            # Nothing from this package was committed, so a corrected retry must not be
-            # rejected as a duplicate.
+        except BaseException as exc:
+            # Nothing from this package was committed to the registry, so a corrected retry
+            # must not be rejected as a duplicate.
             service.withdraw_package(record.package_id)
-            raise
+            if isinstance(exc, _IdentityClaimError):
+                return _identity_error_result(package_id, exc, validation.warnings)
+            if not isinstance(exc, _IdentityChangedError):
+                raise
+            # Another registration committed first and now owns the planned IDs. Each restart
+            # needs such a commit, so this cannot loop on its own.
+            return register_intake_bundle(
+                bundle,
+                service,
+                core_repository=core_repository,
+                document_store=document_store,
+                content_resolver=content_resolver,
+            )
 
     return IntakeRegistrationResult(
         accepted=True,
@@ -211,6 +214,32 @@ def register_intake_bundle(
         errors=(),
         warnings=validation.warnings,
         persisted_documents=persisted_documents,
+    )
+
+
+class _IdentityChangedError(Exception):
+    """The firm/fund IDs planned for a package no longer match the registry."""
+
+
+class _IdentityClaimError(ValueError):
+    """The firm/fund claim was rejected inside the final registration transaction."""
+
+
+def _identity_error_result(
+    package_id: str, error: ValueError, warnings: tuple[IntakeValidationIssue, ...]
+) -> IntakeRegistrationResult:
+    return IntakeRegistrationResult(
+        accepted=False,
+        package_id=package_id,
+        status=None,
+        errors=(
+            IntakeValidationIssue(
+                code="identity_resolution_error",
+                path="metadata",
+                message=str(error),
+            ),
+        ),
+        warnings=warnings,
     )
 
 
@@ -364,11 +393,13 @@ def _persist_accepted_bundle(
     package_id: str,
     firm_id: str,
     fund_id: str,
+    initial_firm_id: str,
+    initial_fund_id: str,
     document_ids: tuple[str, ...],
     metadata: dict[str, Any],
     file_entries: list[dict[str, Any]],
 ) -> tuple[DocumentVersionRecord, ...]:
-    """Persist every document of a package, or none of them."""
+    """Commit a package's firm, fund and documents to the registry, or none of them."""
     core_repository.ensure_core_schema()
     received_at = _as_non_empty_str(metadata.get("received_at"))
     source_channel = _as_non_empty_str(metadata.get("source_channel"))
@@ -377,9 +408,7 @@ def _persist_accepted_bundle(
     # Resolve content before taking the write lock: resolvers run caller code and file I/O.
     contents = [content_resolver(entry, package_id) for entry in file_entries]
 
-    def _persist() -> tuple[DocumentVersionRecord, ...]:
-        # Validate every file before the first store write: the store cannot roll back, so a
-        # rejected package must not leave orphan versions (#697).
+    def _plan() -> list[tuple[Document, bool]]:
         pending: list[tuple[Document, bool]] = []
         for document_id, entry, content in zip(document_ids, file_entries, contents, strict=True):
             source_ref = _as_non_empty_str(entry.get("source_ref")) or None
@@ -408,26 +437,54 @@ def _persist_accepted_bundle(
             if existing is not None:
                 _ensure_document_invariants(existing=existing, incoming=document)
             pending.append((document, existing is not None))
+        return pending
 
-        version_records: list[DocumentVersionRecord] = []
-        for (document, is_update), content in zip(pending, contents, strict=True):
-            version = document_store.put(
-                document_key=_document_key(fund_id=fund_id, document_id=document.document_id),
-                file_name=document.file_name,
-                content=content,
+    # Validate every file before the first store write: the store cannot roll back, so a
+    # rejected package must not leave orphan versions (#697).
+    planned = core_repository.run_write_serialized(_plan)
+
+    # Store writes can be slow, so they must not hold the registry's write lock.
+    versions = tuple(
+        document_store.put(
+            document_key=_document_key(fund_id=fund_id, document_id=document.document_id),
+            file_name=document.file_name,
+            content=content,
+            received_at=received_at,
+        )
+        for (document, _), content in zip(planned, contents, strict=True)
+    )
+
+    def _commit() -> None:
+        # Other registrations may have committed during the store writes: resolve and check again.
+        try:
+            claimed = _resolve_firm_fund(
+                core_repository=core_repository,
+                metadata=metadata,
+                initial_firm_id=initial_firm_id,
+                initial_fund_id=initial_fund_id,
+            )
+            if claimed != (firm_id, fund_id):
+                raise _IdentityChangedError
+            _upsert_firm_and_fund(
+                core_repository=core_repository,
+                firm_id=firm_id,
+                fund_id=fund_id,
+                metadata=metadata,
                 received_at=received_at,
             )
+        except ValueError as exc:
+            raise _IdentityClaimError(str(exc)) from exc
+        for (document, is_update), version in zip(_plan(), versions, strict=True):
             stored = replace(document, file_hash=version.file_hash, received_at=version.received_at)
             if is_update:
                 core_repository.update_document(stored)
             else:
                 core_repository.create_document(stored)
-            version_records.append(version)
-        return tuple(version_records)
 
-    # One write transaction covers the lineage reads and all writes, so no other registration
-    # can commit between them and a failure on any file rolls back the whole package.
-    return core_repository.run_write_serialized(_persist)
+    # One write transaction covers the final checks and every registry write, so a failure
+    # leaves the firm, fund and document rows as they were.
+    core_repository.run_write_serialized(_commit)
+    return versions
 
 
 def _as_non_empty_str(value: Any) -> str:
@@ -559,7 +616,7 @@ def _duplicate_registration_message(
     return None
 
 
-def _resolve_and_claim_firm_fund(
+def _resolve_firm_fund(
     *,
     core_repository: CoreRepository,
     metadata: dict[str, Any],
@@ -580,14 +637,6 @@ def _resolve_and_claim_firm_fund(
         fallback_id=initial_fund_id,
         firm_id=firm_id,
         name=fund_name,
-    )
-    received_at = _as_non_empty_str(metadata.get("received_at"))
-    _upsert_firm_and_fund(
-        core_repository=core_repository,
-        firm_id=firm_id,
-        fund_id=fund_id,
-        metadata=metadata,
-        received_at=received_at,
     )
     return firm_id, fund_id
 
