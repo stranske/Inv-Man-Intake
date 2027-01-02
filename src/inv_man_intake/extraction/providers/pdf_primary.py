@@ -104,7 +104,7 @@ class _PdfObject:
 class _ToUnicodeCMap:
     """Parsed PDF ``/ToUnicode`` CMap for decoding CID/subset-font character codes."""
 
-    codespace_ranges: tuple[tuple[int, int, int], ...]
+    codespace_ranges: tuple[tuple[int, bytes, bytes], ...]
     fallback_lengths: tuple[int, ...]
     mapping: dict[bytes, str]
     ranges: tuple[tuple[int, int, int, bytes], ...]
@@ -140,12 +140,14 @@ class _ToUnicodeCMap:
         while pos < length:
             if self.codespace_ranges:
                 matched_len = 0
-                for byte_len, lo_int, hi_int in self.codespace_ranges:
+                for byte_len, lo_bytes, hi_bytes in self.codespace_ranges:
                     if pos + byte_len > length:
                         continue
                     code = raw[pos : pos + byte_len]
-                    code_int = int.from_bytes(code, "big")
-                    if lo_int <= code_int <= hi_int:
+                    if all(
+                        lo_b <= b <= hi_b
+                        for lo_b, b, hi_b in zip(lo_bytes, code, hi_bytes, strict=True)
+                    ):
                         matched_len = byte_len
                         decoded = self._lookup(code)
                         if decoded:
@@ -270,7 +272,7 @@ def _parse_tounicode_cmap(data: bytes) -> _ToUnicodeCMap | None:
     """Parse ``begincodespacerange``, ``beginbfchar``, and ``beginbfrange`` sections."""
 
     tokens = _tokenize_cmap(data)
-    codespace_ranges: list[tuple[int, int, int]] = []
+    codespace_ranges: list[tuple[int, bytes, bytes]] = []
     mapping: dict[bytes, str] = {}
     ranges: list[tuple[int, int, int, bytes]] = []
 
@@ -292,11 +294,9 @@ def _parse_tounicode_cmap(data: bytes) -> _ToUnicodeCMap | None:
                         and isinstance(hi_b, bytes)
                         and lo_b
                         and len(lo_b) == len(hi_b)
+                        and all(lo_val <= hi_val for lo_val, hi_val in zip(lo_b, hi_b, strict=True))
                     ):
-                        lo_int = int.from_bytes(lo_b, "big")
-                        hi_int = int.from_bytes(hi_b, "big")
-                        if lo_int <= hi_int:
-                            codespace_ranges.append((len(lo_b), lo_int, hi_int))
+                        codespace_ranges.append((len(lo_b), lo_b, hi_b))
                     idx += 2
                 else:
                     idx += 1
@@ -918,56 +918,86 @@ def _find_endstream(content: bytes, stream_start: int) -> int:
     return first_idx
 
 
-def _extract_trailer_root(segment: bytes) -> int | None:
-    """Find the last ``trailer << ... /Root N G R ... >>`` reference in a non-object gap."""
+def _scan_gap_before_object(
+    content: bytes, start: int, target: int
+) -> tuple[int | None, bool, int]:
+    """Scan non-object gap ``content[start:target]`` for trailer ``/Root`` and active skips.
+
+    Returns ``(trailer_root, target_inside_non_object, resume_pos)``. When ``target`` falls
+    inside a PDF ``%`` comment, literal/hex string, array, or ``trailer << ... >>`` dictionary
+    that started in the gap, ``target_inside_non_object`` is ``True`` and ``resume_pos`` points
+    immediately past that construct.
+    """
 
     root_num: int | None = None
-    pos = 0
-    length = len(segment)
-    while pos < length:
-        pos = _skip_ws_and_comments(segment, pos)
-        if pos >= length:
-            break
-        byte = segment[pos]
-        if byte == 0x28:
-            pos = _scan_literal_string(segment, pos)
+    pos = start
+    total_len = len(content)
+    while pos < target:
+        byte = content[pos]
+        if byte in _WHITESPACE_BYTES:
+            pos += 1
             continue
-        if segment[pos : pos + 2] == b"<<":
-            pos = _scan_dictionary(segment, pos)
+        if byte == 0x25:  # '%' comment until CR or LF
+            pos += 1
+            while pos < total_len and content[pos] not in (0x0A, 0x0D):
+                pos += 1
+            if pos > target:
+                next_pos = pos + 1 if pos < total_len else total_len
+                return root_num, True, next_pos
+            continue
+        if byte == 0x28:
+            pos = _scan_literal_string(content, pos)
+            if pos > target:
+                return root_num, True, pos
+            continue
+        if content[pos : pos + 2] == b"<<":
+            pos = _scan_dictionary(content, pos)
+            if pos > target:
+                return root_num, True, pos
             continue
         if byte == 0x3C:
-            pos = _scan_hex_string(segment, pos)
+            pos = _scan_hex_string(content, pos)
+            if pos > target:
+                return root_num, True, pos
             continue
         if byte == 0x5B:
-            pos = _scan_array(segment, pos)
+            pos = _scan_array(content, pos)
+            if pos > target:
+                return root_num, True, pos
             continue
         if byte == 0x2F:
-            pos = _scan_name(segment, pos)
+            pos = _scan_name(content, pos)
+            if pos > target:
+                return root_num, True, pos
             continue
         end = pos
         while (
-            end < length
-            and segment[end] not in _WHITESPACE_BYTES
-            and segment[end] not in _DELIMITER_BYTES
+            end < target
+            and content[end] not in _WHITESPACE_BYTES
+            and content[end] not in _DELIMITER_BYTES
         ):
             end += 1
         if end == pos:
             pos += 1
             continue
-        word = segment[pos:end]
+        word = content[pos:end]
         pos = end
         if word == b"trailer":
-            dict_start = _skip_ws_and_comments(segment, pos)
-            if segment[dict_start : dict_start + 2] == b"<<":
-                dict_end = _scan_dictionary(segment, dict_start)
-                entries = _parse_top_level_dict(segment[dict_start:dict_end])
+            dict_start = _skip_ws_and_comments(content, pos)
+            if content[dict_start : dict_start + 2] == b"<<":
+                dict_end = _scan_dictionary(content, dict_start)
+                entries = _parse_top_level_dict(content[dict_start:dict_end])
                 root_raw = entries.get(b"Root")
                 if root_raw is not None:
                     parsed_root = _parse_indirect_ref(root_raw)
                     if parsed_root is not None:
                         root_num = parsed_root
                 pos = dict_end
-    return root_num
+            else:
+                pos = dict_start
+            if pos > target:
+                return root_num, True, pos
+    return root_num, False, target
 
 
 def _parse_pdf_document(content: bytes) -> tuple[dict[int, _PdfObject], int | None]:
@@ -983,32 +1013,17 @@ def _parse_pdf_document(content: bytes) -> tuple[dict[int, _PdfObject], int | No
     while cursor < length:
         match = _INDIRECT_OBJ_RE.search(content, cursor)
         if match is None:
-            gap_root = _extract_trailer_root(content[cursor:])
+            gap_root, _, _ = _scan_gap_before_object(content, cursor, length)
             if gap_root is not None:
                 trailer_root = gap_root
             break
         obj_start = match.start(1)
-        line_start = (
-            max(
-                content.rfind(b"\n", 0, obj_start),
-                content.rfind(b"\r", 0, obj_start),
-            )
-            + 1
-        )
-        if b"%" in content[line_start:obj_start]:
-            gap_root = _extract_trailer_root(content[cursor:line_start])
-            if gap_root is not None:
-                trailer_root = gap_root
-            next_nl = content.find(b"\n", obj_start)
-            next_cr = content.find(b"\r", obj_start)
-            candidates = [idx for idx in (next_nl, next_cr) if idx != -1]
-            if not candidates:
-                break
-            cursor = min(candidates) + 1
-            continue
-        gap_root = _extract_trailer_root(content[cursor:obj_start])
+        gap_root, skipped, resume_pos = _scan_gap_before_object(content, cursor, obj_start)
         if gap_root is not None:
             trailer_root = gap_root
+        if skipped:
+            cursor = resume_pos
+            continue
         obj_num = int(match.group(1))
         pos = _skip_ws_and_comments(content, match.end())
         if content[pos : pos + 2] == b"<<":
@@ -1101,6 +1116,8 @@ def _parse_pdf_document(content: bytes) -> tuple[dict[int, _PdfObject], int | No
         cursor = after_endobj
 
     for stream_order, objstm in objstms:
+        if obj_order.get(objstm.obj_num) != stream_order:
+            continue
         _unpack_object_stream(objstm, objects, obj_order=obj_order, stream_order=stream_order)
 
     return objects, trailer_root
@@ -1670,7 +1687,7 @@ def _extract_rendered_text_from_stream(
     form_xobjects: dict[bytes, int],
     visited_forms: frozenset[int],
     font_cmaps: dict[bytes, _ToUnicodeCMap] | None = None,
-    initial_font: bytes | None = None,
+    initial_cmap: _ToUnicodeCMap | None = None,
     initial_render_mode: int = 0,
     decode_compressed: bool = True,
     cmap_cache: dict[int, _ToUnicodeCMap | None] | None = None,
@@ -1690,13 +1707,10 @@ def _extract_rendered_text_from_stream(
     operands: list[_Token] = []
     in_text = False
     render_mode = initial_render_mode
-    current_font = initial_font
-    gstate_stack: list[tuple[int, bytes | None]] = []
+    current_cmap = initial_cmap
+    gstate_stack: list[tuple[int, _ToUnicodeCMap | None]] = []
     last_tm_x: float | None = None
     last_tm_y: float | None = None
-
-    def active_cmap() -> _ToUnicodeCMap | None:
-        return resolved_fonts.get(current_font) if current_font is not None else None
 
     def flush_line() -> None:
         if current_line:
@@ -1730,10 +1744,10 @@ def _extract_rendered_text_from_stream(
 
         op = value
         if op == b"q":
-            gstate_stack.append((render_mode, current_font))
+            gstate_stack.append((render_mode, current_cmap))
         elif op == b"Q":
             if gstate_stack:
-                render_mode, current_font = gstate_stack.pop()
+                render_mode, current_cmap = gstate_stack.pop()
         elif op == b"BT":
             in_text = True
             last_tm_x = None
@@ -1749,7 +1763,7 @@ def _extract_rendered_text_from_stream(
                 and operands[-2][0] == "name"
                 and isinstance(operands[-2][1], bytes)
             ):
-                current_font = operands[-2][1]
+                current_cmap = resolved_fonts.get(operands[-2][1])
         elif op == b"Tr":
             if operands and operands[-1][0] == "num" and isinstance(operands[-1][1], float):
                 candidate = operands[-1][1]
@@ -1807,7 +1821,7 @@ def _extract_rendered_text_from_stream(
                 and operands[-1][0] == "bytes"
                 and isinstance(operands[-1][1], bytes)
             ):
-                append_visible_text(_decode_text_bytes(operands[-1][1], active_cmap()))
+                append_visible_text(_decode_text_bytes(operands[-1][1], current_cmap))
         elif op == b"'":
             flush_line()
             if (
@@ -1817,7 +1831,7 @@ def _extract_rendered_text_from_stream(
                 and operands[-1][0] == "bytes"
                 and isinstance(operands[-1][1], bytes)
             ):
-                append_visible_text(_decode_text_bytes(operands[-1][1], active_cmap()))
+                append_visible_text(_decode_text_bytes(operands[-1][1], current_cmap))
         elif op == b'"':
             flush_line()
             if (
@@ -1827,7 +1841,7 @@ def _extract_rendered_text_from_stream(
                 and operands[-1][0] == "bytes"
                 and isinstance(operands[-1][1], bytes)
             ):
-                append_visible_text(_decode_text_bytes(operands[-1][1], active_cmap()))
+                append_visible_text(_decode_text_bytes(operands[-1][1], current_cmap))
         elif op == b"TJ":
             if (
                 in_text
@@ -1836,7 +1850,7 @@ def _extract_rendered_text_from_stream(
                 and operands[-1][0] == "array"
                 and isinstance(operands[-1][1], list)
             ):
-                append_visible_text(_join_tj_array(operands[-1][1], active_cmap()))
+                append_visible_text(_join_tj_array(operands[-1][1], current_cmap))
         elif (
             op == b"Do"
             and operands
@@ -1878,7 +1892,7 @@ def _extract_rendered_text_from_stream(
                             form_xobjects=nested_forms,
                             visited_forms=visited_forms | {form_num},
                             font_cmaps=nested_fonts,
-                            initial_font=current_font,
+                            initial_cmap=current_cmap,
                             initial_render_mode=render_mode,
                             decode_compressed=decode_compressed,
                             cmap_cache=resolved_cache,

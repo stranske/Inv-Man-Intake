@@ -1163,3 +1163,183 @@ def test_pdf_primary_bounds_deeply_nested_content_arrays_and_keeps_normal_tj() -
         + b"\nendstream\nendobj\n%%EOF\n"
     )
     assert PdfPrimaryExtractionProvider.visible_text(normal_pdf) == "Due Diligence Questionnaire"
+
+
+def test_pdf_primary_parses_same_line_objects_after_percent_in_string_and_skips_trailer_strings() -> (
+    None
+):
+    from inv_man_intake.extraction.doc_type import DocumentType, classify_doc_type
+
+    page_stream = b"BT /F1 12 Tf (Due Diligence Questionnaire) Tj ET"
+    spoof_stream = b"BT /F1 12 Tf (Portfolio Overview) Tj ET"
+    # Object 10 contains '%' inside a literal string on the SAME line before object 1 (Catalog)
+    # and object 3 (Page), while a same-line '% 99 0 obj' comment and a fake '3 0 obj' inside a
+    # trailer string must still be ignored.
+    pdf = (
+        b"%PDF-1.4\n"
+        b"10 0 obj << /Title (Management Fee: 1.25%) >> endobj "
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj % 99 0 obj << /Type /Page >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"11 0 obj (50% target) endobj "
+        b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n"
+        b"4 0 obj << /Length "
+        + str(len(page_stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + page_stream
+        + b"\nendstream\nendobj\n"
+        b"5 0 obj << /Length "
+        + str(len(spoof_stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + spoof_stream
+        + b"\nendstream\nendobj\n"
+        b"trailer << /Note (fake 3 0 obj << /Type /Page /Contents 5 0 R >> endobj) "
+        b"/Root 1 0 R >>\n%%EOF\n"
+    )
+    visible = PdfPrimaryExtractionProvider.visible_text(pdf)
+    assert visible == "Due Diligence Questionnaire"
+    assert classify_doc_type(visible) is DocumentType.DDQ
+
+
+def test_pdf_primary_form_xobject_inherits_resolved_font_cmap_across_own_resources() -> None:
+    import zlib
+
+    from inv_man_intake.extraction.doc_type import DocumentType, classify_doc_type
+
+    cmap_stream = (
+        b"begincmap\n"
+        b"1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
+        b"3 beginbfchar\n<0002> <0044>\n<0010> <0075>\n<0011> <0065>\nendbfchar\n"
+        b"endcmap\n"
+    )
+    cmap_compressed = zlib.compress(cmap_stream)
+    # Page binds /F0 to the CID ToUnicode font and /F1 to plain Helvetica.
+    # /FmOwnRes has its own /Resources (without /Font) and relies on the inherited /F0 CMap.
+    # /FmShadow shadows /F0 with a CID font in its own /Resources, but draws ASCII text using
+    # the caller's inherited Helvetica font without calling Tf.
+    page_stream = b"q /F0 12 Tf /FmOwnRes Do Q\n" b"q /F1 12 Tf /FmShadow Do Q\n"
+    own_res_form = b"BT 72 720 Td <000200100011> Tj ET"
+    shadow_form = b"BT 72 700 Td (Diligence Questionnaire) Tj ET"
+    pdf = (
+        b"%PDF-1.4\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R "
+        b"/Resources << /Font << /F0 5 0 R /F1 7 0 R >> "
+        b"/XObject << /FmOwnRes 8 0 R /FmShadow 9 0 R >> >> >> endobj\n"
+        b"4 0 obj << /Length "
+        + str(len(page_stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + page_stream
+        + b"\nendstream\nendobj\n"
+        b"5 0 obj << /Type /Font /Subtype /Type0 /ToUnicode 6 0 R >> endobj\n"
+        b"6 0 obj << /Filter /FlateDecode /Length "
+        + str(len(cmap_compressed)).encode("ascii")
+        + b" >>\nstream\n"
+        + cmap_compressed
+        + b"\nendstream\nendobj\n"
+        b"7 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n"
+        b"8 0 obj << /Type /XObject /Subtype /Form /Resources << /ProcSet [/PDF /Text] >> "
+        b"/Length "
+        + str(len(own_res_form)).encode("ascii")
+        + b" >>\nstream\n"
+        + own_res_form
+        + b"\nendstream\nendobj\n"
+        b"9 0 obj << /Type /XObject /Subtype /Form /Resources << /Font << /F1 5 0 R >> >> "
+        b"/Length "
+        + str(len(shadow_form)).encode("ascii")
+        + b" >>\nstream\n"
+        + shadow_form
+        + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    visible = PdfPrimaryExtractionProvider.visible_text(pdf)
+    assert visible == "Due\nDiligence Questionnaire"
+    assert classify_doc_type(visible) is DocumentType.DDQ
+
+
+def test_pdf_primary_tounicode_cmap_matches_codespace_ranges_per_byte() -> None:
+    cmap_stream = (
+        b"begincmap\n"
+        b"2 begincodespacerange\n"
+        b"<00> <7F>\n"
+        b"<8140> <9FFC>\n"
+        b"endcodespacerange\n"
+        b"2 beginbfchar\n"
+        b"<30> <0051>\n"
+        b"<8140> <0041>\n"
+        b"endbfchar\n"
+        b"endcmap\n"
+    )
+    # 0x8230 lies numerically between 0x8140 and 0x9FFC, but its second byte 0x30 < 0x40 is
+    # outside the 2-byte codespace range; only 0x82 is invalid and 0x30 must decode to "Q".
+    page_stream = b"BT /F0 12 Tf <81408230> Tj ET"
+    pdf = (
+        b"%PDF-1.4\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R "
+        b"/Resources << /Font << /F0 5 0 R >> >> >> endobj\n"
+        b"4 0 obj << /Length "
+        + str(len(page_stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + page_stream
+        + b"\nendstream\nendobj\n"
+        b"5 0 obj << /Type /Font /Subtype /Type0 /ToUnicode 6 0 R >> endobj\n"
+        b"6 0 obj << /Length "
+        + str(len(cmap_stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + cmap_stream
+        + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    assert PdfPrimaryExtractionProvider.visible_text(pdf) == "AQ"
+
+
+def test_pdf_primary_ignores_superseded_objstm_on_incremental_update() -> None:
+    import zlib
+
+    from inv_man_intake.extraction.doc_type import DocumentType, classify_doc_type
+
+    stale_page = b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>"
+    old_objstm_header = b"3 0 "
+    old_objstm_raw = zlib.compress(old_objstm_header + stale_page)
+
+    replacement_obj = b"<< /Info (empty) >>"
+    new_objstm_header = b"99 0 "
+    new_objstm_raw = zlib.compress(new_objstm_header + replacement_obj)
+
+    stale_stream = b"BT /F1 12 Tf (Due Diligence Questionnaire) Tj ET"
+    active_stream = b"BT /F1 12 Tf (Quarterly Portfolio Review) Tj ET"
+    pdf = (
+        b"%PDF-1.5\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >> endobj\n"
+        b"4 0 obj << /Length "
+        + str(len(stale_stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + stale_stream
+        + b"\nendstream\nendobj\n"
+        b"5 0 obj << /Type /ObjStm /N 1 /First "
+        + str(len(old_objstm_header)).encode("ascii")
+        + b" /Filter /FlateDecode /Length "
+        + str(len(old_objstm_raw)).encode("ascii")
+        + b" >>\nstream\n"
+        + old_objstm_raw
+        + b"\nendstream\nendobj\n"
+        b"6 0 obj << /Type /Page /Parent 2 0 R /Contents 7 0 R >> endobj\n"
+        b"7 0 obj << /Length "
+        + str(len(active_stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + active_stream
+        + b"\nendstream\nendobj\n"
+        b"%%EOF\n"
+        b"5 0 obj << /Type /ObjStm /N 1 /First "
+        + str(len(new_objstm_header)).encode("ascii")
+        + b" /Filter /FlateDecode /Length "
+        + str(len(new_objstm_raw)).encode("ascii")
+        + b" >>\nstream\n"
+        + new_objstm_raw
+        + b"\nendstream\nendobj\n"
+        b"%%EOF\n"
+    )
+    visible = PdfPrimaryExtractionProvider.visible_text(pdf)
+    assert visible == "Quarterly Portfolio Review"
+    assert classify_doc_type(visible) is DocumentType.UNKNOWN
