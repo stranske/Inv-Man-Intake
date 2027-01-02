@@ -6316,6 +6316,12 @@ def native_pdf_text_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
             id="claim-date-overrides-page-date",
         ),
         pytest.param(
+            "complete",
+            date(2024, 12, 31),
+            ("Performance as of 2025-12-31 | Net Return 1Y: {claim:.1%} for 2024",),
+            id="claim-date-overrides-same-line-heading",
+        ),
+        pytest.param(
             "short",
             date(2024, 12, 31),
             ("Net Return 1Y: {claim:.1%} for 2024",),
@@ -6344,6 +6350,12 @@ def native_pdf_text_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
             date(2024, 12, 31),
             ("Net Return 1Y: {claim:.1%} for 2024",),
             id="same-year-annual-row-with-newer-monthly-window",
+        ),
+        pytest.param(
+            "later-complete",
+            date(2024, 12, 31),
+            ("Performance as of 2025-12-31 | Net Return 1Y: {claim:.1%} for 2024",),
+            id="annual-row-with-same-line-heading",
         ),
         pytest.param("short", None, ("Net Return 1Y: {claim:.1%}",), id="undated-annual-row"),
     ],

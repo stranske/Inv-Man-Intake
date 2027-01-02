@@ -2070,15 +2070,19 @@ def _parse_deck_period_end(value: str) -> date | None:
 
 
 def _deck_return_period(page_text: str, claim: re.Match[str] | None) -> tuple[date | None, bool]:
-    """Use a date attached to the claim, then a period label on its page."""
+    """Prefer a period following the claim, then a heading on its line or page."""
     periods: list[str] = []
     if claim is not None:
         line_start = page_text.rfind("\n", 0, claim.start()) + 1
         line_end = page_text.find("\n", claim.end())
-        claim_line = page_text[line_start : line_end if line_end >= 0 else len(page_text)]
-        periods = [match.group(1) for match in _DECK_PERIOD_END_RE.finditer(claim_line)]
-        if not periods:
-            periods = [match.group(1) for match in _DECK_RETURN_FOR_PERIOD_RE.finditer(claim_line)]
+        following_text = page_text[claim.end() : line_end if line_end >= 0 else None]
+        preceding_text = page_text[line_start : claim.start()]
+        for context in (following_text, preceding_text):
+            periods = [match.group(1) for match in _DECK_PERIOD_END_RE.finditer(context)]
+            if not periods:
+                periods = [match.group(1) for match in _DECK_RETURN_FOR_PERIOD_RE.finditer(context)]
+            if periods:
+                break
     if not periods:
         periods = [
             match.group(1)
