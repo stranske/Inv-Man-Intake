@@ -170,7 +170,8 @@ def test_durable_ingest_reads_both_return_frequencies_from_the_same_report(
         (fact,) = [item for item in result.facts if item["ontology_key"] == "perf.period_return"]
         assert fact["frequency"] == frequency
         assert fact["period_end"] == "2025-12-31"
-        assert fact["as_reported_value"] == expected_returns[frequency]
+        reported = expected_returns[frequency]
+        assert fact["as_reported_value"] == reported
         facts.append(fact)
 
     assert facts[0]["document_id"] == facts[1]["document_id"]

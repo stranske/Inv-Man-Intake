@@ -7,6 +7,9 @@ from pathlib import Path
 
 DOC_PATH = Path("docs/contracts/core_schema_migration.md")
 UP_SQL_PATH = Path("src/inv_man_intake/data/migrations/sql/0001_core_firm_fund_document.up.sql")
+REGISTRATION_SQL_PATH = Path(
+    "src/inv_man_intake/data/migrations/sql/0004_remove_document_version_uniqueness.up.sql"
+)
 DOWN_SQL_PATH = Path("src/inv_man_intake/data/migrations/sql/0001_core_firm_fund_document.down.sql")
 
 
@@ -19,8 +22,10 @@ def test_core_migration_docs_reference_existing_migration_files() -> None:
 
     assert DOC_PATH.exists()
     assert UP_SQL_PATH.exists()
+    assert REGISTRATION_SQL_PATH.exists()
     assert DOWN_SQL_PATH.exists()
     assert str(UP_SQL_PATH).replace("\\", "/") in doc_text
+    assert str(REGISTRATION_SQL_PATH).replace("\\", "/") in doc_text
     assert str(DOWN_SQL_PATH).replace("\\", "/") in doc_text
 
 
@@ -38,7 +43,9 @@ def test_core_migration_docs_match_tables_relationships_and_indexes() -> None:
 
     assert "`funds.firm_id` -> `firms.firm_id`" in doc_text
     assert "`documents.fund_id` -> `funds.fund_id`" in doc_text
-    assert "`(fund_id, file_hash, version_date)`" in doc_text
+    assert "Separate packages can register the same file version" in doc_text
+    assert "`(fund_id, file_hash, version_date)` is not unique" in doc_text
+    assert "Migration 0004 removes the former unique constraint" in doc_text
 
 
 def test_core_migration_docs_match_rollback_order_and_pragmas() -> None:

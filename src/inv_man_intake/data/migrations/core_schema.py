@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from collections import Counter
 from importlib import resources
 
 from inv_man_intake.data.migrations.document_intake_lineage import (
@@ -28,6 +29,11 @@ def _read_sql(resource_name: str) -> str:
     return (base / "sql" / resource_name).read_text(encoding="utf-8")
 
 
+def _foreign_key_violations(connection: sqlite3.Connection) -> Counter[tuple[object, ...]]:
+    """Count violations by (child table, child rowid, parent table, foreign key index)."""
+    return Counter(tuple(row) for row in connection.execute("PRAGMA foreign_key_check"))
+
+
 def upgrade_document_registration_schema(connection: sqlite3.Connection) -> None:
     """Remove the original document version constraint after the core schema is initialized."""
     legacy_table = connection.execute(
@@ -43,9 +49,22 @@ def upgrade_document_registration_schema(connection: sqlite3.Connection) -> None
     # on this connection during the swap so dependent provenance rows survive the drop.
     connection.execute("PRAGMA foreign_keys = OFF")
     try:
-        connection.executescript(_read_sql(_REMOVE_VERSION_UNIQUENESS_RESOURCE))
-        if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
-            raise sqlite3.IntegrityError("foreign key violation during document schema upgrade")
+        connection.execute("BEGIN IMMEDIATE")
+        # Violations the registry already had do not block the upgrade; only new ones do.
+        baseline = _foreign_key_violations(connection)
+        # executescript() would commit the open transaction, so run each statement separately.
+        for statement in _read_sql(_REMOVE_VERSION_UNIQUENESS_RESOURCE).split(";"):
+            connection.execute(statement)
+        introduced = _foreign_key_violations(connection) - baseline
+        if introduced:
+            details = ", ".join(
+                f"{table} row {rowid} (missing {parent} row)"
+                for table, rowid, parent, _ in list(introduced)[:5]
+            )
+            raise sqlite3.IntegrityError(
+                f"document schema upgrade introduced {introduced.total()} "
+                f"foreign key violation(s): {details}"
+            )
         connection.execute("COMMIT")
     except BaseException:
         if connection.in_transaction:

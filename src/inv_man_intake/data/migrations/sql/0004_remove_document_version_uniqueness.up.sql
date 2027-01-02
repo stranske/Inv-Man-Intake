@@ -1,5 +1,6 @@
 -- Rebuild legacy registries while keeping the IDs referenced by provenance and visual artifacts.
-BEGIN IMMEDIATE;
+-- The migration runner owns the transaction and compares foreign key violations around this script.
+-- It splits the script on semicolons, so keep them out of comments and string literals.
 
 CREATE TABLE documents_new (
     document_id TEXT PRIMARY KEY CHECK (length(trim(document_id)) > 0),
@@ -18,10 +19,12 @@ CREATE TABLE documents_new (
         ON DELETE CASCADE
 );
 
-INSERT INTO documents_new (document_id, fund_id, file_name, file_hash, received_at, version_date,
-                           source_channel, created_at, source_ref, received_page_hint)
-SELECT document_id, fund_id, file_name, file_hash, received_at, version_date,
-       source_channel, created_at, source_ref, received_page_hint
+-- Keep each rowid so an existing violation has the same identity before and after the copy.
+INSERT INTO documents_new (rowid, document_id, fund_id, file_name, file_hash, received_at,
+                           version_date, source_channel, created_at, source_ref,
+                           received_page_hint)
+SELECT rowid, document_id, fund_id, file_name, file_hash, received_at,
+       version_date, source_channel, created_at, source_ref, received_page_hint
 FROM documents;
 
 DROP TABLE documents;
