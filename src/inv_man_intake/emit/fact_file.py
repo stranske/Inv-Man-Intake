@@ -30,6 +30,7 @@ PERIOD_RETURN_REPORTED_UNIT_PERCENT = "percent_per_period"
 PERIOD_RETURN_BASIS_OR_CURRENCY_WARNING = "facts:period_return:basis_or_currency_unstated"
 
 _EVIDENCE_ID_PREFIX = "evidence:sha256:"
+EVIDENCE_EXCERPT_MAX_LENGTH = 2000
 _PERCENT_RATE_RE = re.compile(r"^(?:\d+(?:\.\d+)?|\.\d+)%$")
 _VALID_RETURN_BASES = frozenset({"net", "gross"})
 _VALID_PERIOD_FREQUENCIES = frozenset({"D", "W", "M", "Q", "A"})
@@ -91,7 +92,11 @@ def build_management_fee_fact(
 
     if step is None:
         step_value = field.get("step")
-        step = step_value if isinstance(step_value, int) and step_value >= 0 else None
+        step = (
+            step_value
+            if isinstance(step_value, int) and not isinstance(step_value, bool) and step_value >= 0
+            else None
+        )
     if step_label is None:
         raw_label = field.get("step_label")
         step_label = raw_label.strip() if isinstance(raw_label, str) and raw_label.strip() else None
@@ -370,11 +375,17 @@ def fee_evidence_lookup_key(field: Mapping[str, Any]) -> FeeEvidenceLookupKey | 
     """Stable key for binding a fee field to its exported evidence identifiers."""
     if field.get("key") != MANAGEMENT_FEE_FIELD_KEY:
         return None
-    source_doc_id = field.get("source_doc_id")
+    location = field.get("location")
+    location_map = location if isinstance(location, Mapping) else {}
+    source_doc_id = field.get("source_doc_id") or location_map.get("source_doc_id")
     if not isinstance(source_doc_id, str) or not source_doc_id.strip():
         raise ValueError("management fee field has no non-empty source document id")
     step_value = field.get("step")
-    step = step_value if isinstance(step_value, int) and step_value >= 0 else None
+    step = (
+        step_value
+        if isinstance(step_value, int) and not isinstance(step_value, bool) and step_value >= 0
+        else None
+    )
     return (MANAGEMENT_FEE_FIELD_KEY, source_doc_id, step, field.get("snippet"))
 
 
@@ -439,6 +450,25 @@ def _copy_locator(raw_locator: Any) -> dict[str, Any]:
     return locator
 
 
+def normalize_evidence_excerpt(value: Any) -> str | None:
+    """Return the schema-bounded ``evidence-object/v1`` excerpt string or ``None``."""
+    if value is None:
+        return None
+    return str(value)[:EVIDENCE_EXCERPT_MAX_LENGTH]
+
+
+def evidence_object_id(payload: Mapping[str, Any]) -> str:
+    """Return the deterministic content-hash ``evidence:sha256:`` identifier."""
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    digest = hashlib.sha256(canonical).hexdigest()
+    return f"{_EVIDENCE_ID_PREFIX}{digest}"
+
+
 def _build_embedded_evidence(
     *,
     variable_id: str,
@@ -451,19 +481,12 @@ def _build_embedded_evidence(
         "fact_ref": variable_id,
         "source_id": file_hash,
         "method": str(evidence.get("method") or "parser"),
-        "excerpt": evidence.get("excerpt"),
+        "excerpt": normalize_evidence_excerpt(evidence.get("excerpt")),
         "confidence": evidence.get("confidence"),
     }
     if locator:
         payload["locator"] = dict(locator)
-    canonical = json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-    ).encode("utf-8")
-    digest = hashlib.sha256(canonical).hexdigest()
-    return {"evidence_id": f"{_EVIDENCE_ID_PREFIX}{digest}", **payload}
+    return {"evidence_id": evidence_object_id(payload), **payload}
 
 
 def _text_basis(field_method: Any, evidence_method: Any) -> str:
@@ -488,6 +511,7 @@ def _fact_sort_key(fact: Mapping[str, Any]) -> tuple[str, str, str, str, int, st
 
 
 __all__ = [
+    "EVIDENCE_EXCERPT_MAX_LENGTH",
     "FACT_SET_DICTIONARY_VERSION",
     "FACT_SET_PRODUCER",
     "FACT_SET_SCHEMA_VERSION",
@@ -504,5 +528,7 @@ __all__ = [
     "build_fact_file",
     "build_management_fee_fact",
     "build_period_return_facts",
+    "evidence_object_id",
+    "normalize_evidence_excerpt",
     "parse_percent_rate",
 ]
