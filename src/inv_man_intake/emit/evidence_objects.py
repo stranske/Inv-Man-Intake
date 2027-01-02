@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import re
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-from inv_man_intake.emit.fact_file import fee_evidence_lookup_key
+from inv_man_intake.emit.fact_file import (
+    evidence_object_id,
+    fee_evidence_lookup_key,
+    normalize_evidence_excerpt,
+)
 
 _EVIDENCE_ID_PREFIX = "evidence:sha256:"
 _EVIDENCE_FILE_PREFIX = "evidence-"
@@ -64,16 +66,14 @@ def build_evidence_objects(
             "fact_ref": fact_ref,
             "source_id": source_id,
             "method": _evidence_method(field.get("method")),
-            "excerpt": _excerpt(field.get("snippet")),
+            "excerpt": normalize_evidence_excerpt(field.get("snippet")),
             "confidence": _confidence(field.get("confidence")),
         }
         locator = _locator(field=field, location=location_map)
         if locator:
             payload["locator"] = locator
 
-        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        digest = hashlib.sha256(canonical).hexdigest()
-        evidence_id = f"{_EVIDENCE_ID_PREFIX}{digest}"
+        evidence_id = evidence_object_id(payload)
         by_evidence_id.setdefault(evidence_id, {"evidence_id": evidence_id, **payload})
 
     return sorted(by_evidence_id.values(), key=lambda item: str(item["evidence_id"]))
@@ -117,13 +117,6 @@ def _evidence_method(value: Any) -> str:
     if "rule" in normalized:
         return "rule"
     return "parser"
-
-
-def _excerpt(value: Any) -> str | None:
-    if value is None:
-        return None
-    excerpt = str(value)
-    return excerpt[:2000]
 
 
 def _confidence(value: Any) -> float | None:
