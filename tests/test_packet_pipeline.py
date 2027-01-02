@@ -547,26 +547,35 @@ def _disable_doc_lineage_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_packet_classification_pdf_fallback_ignores_unrendered_stream_comment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from reportlab.pdfgen import canvas
+
     from inv_man_intake.packet import PacketFile, _classification_content
 
+    def build_pdf(comment: str = "") -> bytes:
+        stream = io.BytesIO()
+        pdf = canvas.Canvas(stream, pageCompression=0, invariant=1)
+        pdf.drawString(72, 720, "Quarterly strategy review")
+        pdf.addLiteral(comment)
+        pdf.save()
+        return stream.getvalue()
+
     _disable_doc_lineage_adapter(monkeypatch)
-    base_bytes = Path(
-        "tests/fixtures/extraction/summit_arc_investment_update_conforming.pdf"
-    ).read_bytes()
-    commented_bytes = base_bytes.replace(b"ET\n", b"ET\n% (ddq)\n", 1)
     extraction = ExtractedDocumentResult(
         source_doc_id="deck",
         provider_name="packet-test",
         fields=(),
     )
     baseline = _classification_content(
-        packet_file=PacketFile(document_id="deck", content=base_bytes, filename="deck.pdf"),
+        packet_file=PacketFile(document_id="deck", content=build_pdf(), filename="deck.pdf"),
         extraction=extraction,
     )
     commented = _classification_content(
-        packet_file=PacketFile(document_id="deck", content=commented_bytes, filename="deck.pdf"),
+        packet_file=PacketFile(
+            document_id="deck", content=build_pdf("% (ddq)"), filename="deck.pdf"
+        ),
         extraction=extraction,
     )
+    assert "Quarterly strategy review" in baseline[0]
     assert commented == baseline
     assert classify_doc_type(baseline) is DocumentType.UNKNOWN
     assert classify_doc_type(commented) is DocumentType.UNKNOWN
