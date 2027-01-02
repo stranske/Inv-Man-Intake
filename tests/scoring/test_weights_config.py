@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import tomllib
 from pathlib import Path
@@ -32,6 +33,10 @@ EXPECTED_V1_LAUNCH_ASSET_CLASSES = (
     "credit_relative_value",
     "activist",
 )
+_SCORING_WEIGHTS_RUNBOOK = (
+    Path(__file__).resolve().parents[2] / "docs" / "runbooks" / "scoring_weights.md"
+)
+_BACKTICK_RE = re.compile(r"`([^`]+)`")
 
 
 def _write_weight_file(
@@ -417,3 +422,63 @@ def test_resolve_default_config_dir_handles_shallow_pyodide_path(tmp_path: Path)
         weights_module._resolve_default_config_dir(deep_missing_module)
         == deep_missing_module.resolve().parents[3] / "config" / "scoring_weights"
     )
+
+
+def _extract_markdown_section(text: str, heading: str) -> str:
+    pattern = re.compile(rf"^{re.escape(heading)}\s*$", re.MULTILINE)
+    match = pattern.search(text)
+    assert match is not None, f"Section '{heading}' not found in {_SCORING_WEIGHTS_RUNBOOK}"
+    start = match.end()
+    next_heading = text.find("\n## ", start)
+    return text[start:next_heading] if next_heading != -1 else text[start:]
+
+
+def _parse_runbook_launch_classes(text: str) -> tuple[str, ...]:
+    prefix = "- All launch classes must have files:"
+    for line in text.splitlines():
+        if line.startswith(prefix):
+            return tuple(_BACKTICK_RE.findall(line[len(prefix) :]))
+    raise AssertionError(f"Line starting with {prefix!r} not found in {_SCORING_WEIGHTS_RUNBOOK}")
+
+
+def _parse_runbook_rationale_classes(text: str) -> tuple[str, ...]:
+    section = _extract_markdown_section(text, "## Default rationale (v1)")
+    return tuple(re.findall(r"^- `([a-z0-9_]+)`:", section, re.MULTILINE))
+
+
+def _parse_runbook_aliases(text: str) -> dict[str, str]:
+    section = _extract_markdown_section(text, "## Accepted inbound aliases")
+    aliases: dict[str, str] = {}
+    for line in section.splitlines():
+        if not line.startswith("- ") or "->" not in line:
+            continue
+        lhs, rhs = line[2:].split("->", maxsplit=1)
+        targets = _BACKTICK_RE.findall(rhs)
+        assert len(targets) == 1, f"Expected one canonical target on alias line: {line!r}"
+        canonical = targets[0]
+        for alias in _BACKTICK_RE.findall(lhs):
+            aliases[alias] = canonical
+    return aliases
+
+
+def test_scoring_weights_runbook_lists_all_launch_asset_classes() -> None:
+    """The scoring weights runbook must stay aligned with LAUNCH_ASSET_CLASSES."""
+    runbook_text = _SCORING_WEIGHTS_RUNBOOK.read_text(encoding="utf-8")
+
+    documented_files = _parse_runbook_launch_classes(runbook_text)
+    documented_rationales = _parse_runbook_rationale_classes(runbook_text)
+
+    assert documented_files == LAUNCH_ASSET_CLASSES
+    assert documented_rationales == LAUNCH_ASSET_CLASSES
+
+
+def test_scoring_weights_runbook_aliases_match_registry() -> None:
+    """Inbound aliases in the runbook must match ASSET_CLASS_ALIASES (e.g. multi_strategy -> multi_strat)."""
+    runbook_text = _SCORING_WEIGHTS_RUNBOOK.read_text(encoding="utf-8")
+
+    documented_aliases = _parse_runbook_aliases(runbook_text)
+
+    assert documented_aliases == dict(ASSET_CLASS_ALIASES)
+    assert documented_aliases["multi_strategy"] == "multi_strat"
+    assert "multi_strategy" not in _parse_runbook_launch_classes(runbook_text)
+    assert "multi_strategy" not in _parse_runbook_rationale_classes(runbook_text)
