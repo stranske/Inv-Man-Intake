@@ -347,7 +347,6 @@ function seedConflict(profile) {
 
 function renderProfile(profile) {
   state.profile = profile;
-  document.querySelector("main").dataset.packetPath = profile.packet_path || "unknown";
   renderOnePager(profile.one_pager);
   clearRows("coverage-table");
   clearRows("graphics-table");
@@ -410,6 +409,8 @@ function renderProfile(profile) {
     `Pyodide packet pipeline ready (${profile.packet_path || "unknown"}). `
       + `Deterministic outbound calls: ${profile.outbound_calls}`,
   );
+  // The browser verifier uses this mutation to detect a completed render.
+  document.querySelector("main").dataset.packetPath = profile.packet_path || "unknown";
 }
 
 async function loadProductionPacketModules(pyodide) {
