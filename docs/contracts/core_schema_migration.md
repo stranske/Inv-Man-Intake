@@ -17,7 +17,13 @@ This migration introduces the foundational relational hierarchy for v1:
 - Every table uses a text primary key (`firm_id`, `fund_id`, `document_id`).
 - Required identifier/name fields are guarded with non-blank `CHECK (length(trim(...)) > 0)` constraints.
 - Documents include date/version fields (`received_at`, `version_date`) to support version history.
-- Document uniqueness across versions uses `(fund_id, file_hash, version_date)`.
+- `document_id` identifies one document registration within an intake package. Separate packages can register the same file version, so `(fund_id, file_hash, version_date)` is not unique.
+
+## Upgrading Existing Registries
+
+Migration 0004 removes the former unique constraint on `(fund_id, file_hash, version_date)` by rebuilding `documents`. It keeps document IDs and the rows that reference them.
+
+The runner checks foreign keys before and after the rebuild in one write transaction. Violations that already existed are left in place. If the rebuild introduces a violation, the upgrade rolls back and the error names the child table and row.
 
 ## Indexes
 
@@ -46,6 +52,7 @@ Rollback is intended for test/dev environments or controlled migration reversal 
 
 - Up migration:
   - `src/inv_man_intake/data/migrations/sql/0001_core_firm_fund_document.up.sql`
+  - `src/inv_man_intake/data/migrations/sql/0004_remove_document_version_uniqueness.up.sql`
 - Down migration:
   - `src/inv_man_intake/data/migrations/sql/0001_core_firm_fund_document.down.sql`
 - Migration runner:
