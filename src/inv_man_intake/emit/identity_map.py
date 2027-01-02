@@ -17,11 +17,10 @@ from inv_man_intake.intake.integration import normalize_entity_name
 
 _PUBLISHER = "stranske/Inv-Man-Intake"
 _CANONICAL_KEY = re.compile(r"[a-z0-9][a-z0-9_.:-]*")
-# Written without a separator, an LEI must end in its two check digits, so that a
-# long one-word name starting with "lei" is not read as one.
+# An LEI must end in its two check digits, with or without a separator, so that a
+# name such as "Lei Internationalization" is not read as one.
 _REGISTRY_ID = re.compile(
-    r"lei_(?P<lei>[a-z0-9]{20})|lei(?P<joined_lei>[a-z0-9]{18}[0-9]{2})"
-    r"|cik_?(?P<cik>[0-9]{1,10})|crd_(?P<crd>[0-9]+)"
+    r"lei_?(?P<lei>[a-z0-9]{18}[0-9]{2})|cik_?(?P<cik>[0-9]{1,10})|crd_(?P<crd>[0-9]+)"
 )
 _NATIVE_KEY_FIRM = "firm_id"
 _NATIVE_KEY_FUND = "fund_id"
@@ -90,7 +89,7 @@ def _registry_key(namespace: str, local_type: str, native_id: str) -> str | None
         return f"cik_{match['cik'].zfill(10)}"
     if match["crd"]:
         return f"crd_{match['crd']}"
-    return f"lei_{match['lei'] or match['joined_lei']}"
+    return f"lei_{match['lei']}"
 
 
 def _lei_registry_ids(key: str) -> dict[str, str] | None:

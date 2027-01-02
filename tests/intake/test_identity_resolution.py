@@ -896,19 +896,27 @@ def test_registry_id_spellings_publish_one_ref_and_the_same_entry(reverse: bool)
         assert entry["confidence"] == 1.0
 
 
-def test_one_word_name_starting_with_lei_is_not_an_lei() -> None:
-    """A 23-letter name must not publish a made-up LEI with full confidence."""
+@pytest.mark.parametrize(
+    ("fund_id", "expected_ref"),
+    [
+        ("leicesterpropertyfundsx", "fund:leicesterpropertyfundsx"),
+        # Minted by intake from the fund name "Lei Internationalization LP".
+        ("fund_lei_internationalization", "fund:lei_internationalization"),
+        ("fund:lei_internationalization", "fund:lei_internationalization"),
+    ],
+)
+def test_name_starting_with_lei_is_not_an_lei(fund_id: str, expected_ref: str) -> None:
+    """A name shaped like an LEI must not publish a made-up one with full confidence."""
     from inv_man_intake.emit.identity_map import build_identity_maps
 
-    name = "leicesterpropertyfundsx"
-    assert len(name) == 23
     repository, _ = _registry()
-    _register_pair(repository, "firm_a", name)
+    _register_pair(repository, "firm_a", fund_id)
 
     _, fund_map = build_identity_maps(repository, published_at=_IDENTITY_PUBLISHED_AT)
     (entry,) = fund_map["entries"]
-    assert entry["canonical_id"] == f"fund:{name}"
+    assert entry["canonical_id"] == expected_ref
     assert "registry_ids" not in entry
+    assert entry["confidence"] == 0.82
 
 
 def test_id_that_only_slugs_to_a_registry_key_does_not_take_its_ref() -> None:
