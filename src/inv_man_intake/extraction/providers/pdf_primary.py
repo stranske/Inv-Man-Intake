@@ -22,9 +22,6 @@ _INDIRECT_OBJ_RE = re.compile(
     rb"(?:^|[\x00\t\n\x0c\r ])(\d+)\s+(\d+)\s+obj(?=[\x00\t\n\x0c\r <>/\[\(%])"
 )
 _DIRECT_LENGTH_RE = re.compile(rb"/Length\s+(\d+)(?!\s+\d+\s+R\b)")
-_FILTER_ARRAY_RE = re.compile(rb"/Filter\s*\[(.*?)\]", re.DOTALL)
-_FILTER_SINGLE_RE = re.compile(rb"/Filter\s*/([A-Za-z0-9]+)")
-_NAME_RE = re.compile(rb"/([A-Za-z0-9]+)")
 _REF_RE = re.compile(rb"(\d+)\s+\d+\s+R\b")
 _EXACT_REF_RE = re.compile(rb"^\s*(\d+)\s+\d+\s+R\s*$")
 _INT_PARAM_RE_CACHE: dict[bytes, re.Pattern[bytes]] = {}
@@ -277,19 +274,53 @@ def _find_endobj(data: bytes, pos: int) -> tuple[int, int]:
 
 
 def _decode_stream(
-    dict_bytes: bytes, raw_stream: bytes, *, decode_compressed: bool = True
+    dict_bytes: bytes,
+    raw_stream: bytes,
+    *,
+    decode_compressed: bool = True,
+    objects: dict[int, _PdfObject] | None = None,
 ) -> bytes | None:
     """Decode supported PDF stream filters; return ``None`` for unsupported/corrupt streams."""
 
-    filter_array_match = _FILTER_ARRAY_RE.search(dict_bytes)
-    if filter_array_match is not None:
-        filters = _NAME_RE.findall(filter_array_match.group(1))
-    else:
-        single_match = _FILTER_SINGLE_RE.search(dict_bytes)
-        filters = [single_match.group(1)] if single_match is not None else []
+    entries = _parse_top_level_dict(dict_bytes)
+    filter_raw = entries.get(b"Filter")
+    filters: list[bytes] = []
+    if filter_raw is not None:
+        resolved_filter = filter_raw.strip()
+        if objects is not None:
+            target = _resolve_ref(resolved_filter, objects)
+            if target is not None:
+                resolved_filter = target.body.strip()
+        if resolved_filter.startswith(b"["):
+            pos = 1
+            end_limit = (
+                len(resolved_filter) - 1 if resolved_filter.endswith(b"]") else len(resolved_filter)
+            )
+            while pos < end_limit:
+                pos = _skip_ws_and_comments(resolved_filter, pos)
+                if pos >= end_limit:
+                    break
+                if resolved_filter[pos] == 0x2F:
+                    name_end = _scan_name(resolved_filter, pos)
+                    filters.append(resolved_filter[pos + 1 : name_end])
+                    pos = name_end
+                else:
+                    pos += 1
+        elif resolved_filter.startswith(b"/"):
+            name_end = _scan_name(resolved_filter, 0)
+            filters.append(resolved_filter[1:name_end])
 
     if filters and not decode_compressed:
         return None
+
+    decode_parms_raw = entries.get(b"DecodeParms")
+    decode_parms_bytes = b""
+    if decode_parms_raw is not None:
+        decode_parms_bytes = (
+            _resolve_dict_bytes(decode_parms_raw, objects)
+            if objects is not None
+            else decode_parms_raw
+        )
 
     data = raw_stream
     for filter_name in filters:
@@ -324,7 +355,7 @@ def _decode_stream(
                 data = out + tail
             except zlib.error:
                 return None
-            predictor = _int_param(dict_bytes, b"Predictor")
+            predictor = _int_param(decode_parms_bytes or dict_bytes, b"Predictor")
             if predictor is not None and predictor != 1:
                 return None
         else:
@@ -383,6 +414,22 @@ def _parse_pdf_objects(content: bytes) -> dict[int, _PdfObject]:
         match = _INDIRECT_OBJ_RE.search(content, cursor)
         if match is None:
             break
+        obj_start = match.start(1)
+        line_start = (
+            max(
+                content.rfind(b"\n", 0, obj_start),
+                content.rfind(b"\r", 0, obj_start),
+            )
+            + 1
+        )
+        if b"%" in content[line_start:obj_start]:
+            next_nl = content.find(b"\n", obj_start)
+            next_cr = content.find(b"\r", obj_start)
+            candidates = [idx for idx in (next_nl, next_cr) if idx != -1]
+            if not candidates:
+                break
+            cursor = min(candidates) + 1
+            continue
         obj_num = int(match.group(1))
         pos = _skip_ws_and_comments(content, match.end())
         if content[pos : pos + 2] == b"<<":
@@ -506,6 +553,21 @@ def _form_xobjects_from_dict(dict_bytes: bytes, objects: dict[int, _PdfObject]) 
     return forms
 
 
+def _page_form_xobjects(page_obj: _PdfObject, objects: dict[int, _PdfObject]) -> dict[bytes, int]:
+    """Resolve Form XObjects on a page, inheriting ``/Resources`` up ``/Parent`` nodes."""
+
+    current: _PdfObject | None = page_obj
+    visited: set[int] = set()
+    while current is not None and current.obj_num not in visited:
+        visited.add(current.obj_num)
+        entries = _parse_top_level_dict(current.dictionary)
+        if b"Resources" in entries:
+            return _form_xobjects_from_dict(current.dictionary, objects)
+        parent_raw = entries.get(b"Parent")
+        current = _resolve_ref(parent_raw, objects) if parent_raw is not None else None
+    return {}
+
+
 def _collect_page_object_numbers(objects: dict[int, _PdfObject]) -> list[int]:
     """Return ``/Type /Page`` object numbers in ``/Pages`` tree order when available."""
 
@@ -591,11 +653,12 @@ def _page_content_streams(
                     stream_obj.dictionary,
                     stream_obj.raw_stream,
                     decode_compressed=decode_compressed,
+                    objects=objects,
                 )
                 if decoded is not None:
                     decoded_parts.append(decoded)
             if decoded_parts:
-                forms = _form_xobjects_from_dict(page_obj.dictionary, objects)
+                forms = _page_form_xobjects(page_obj, objects)
                 pages.append((b"\n".join(decoded_parts), forms))
         return pages, True
 
@@ -610,6 +673,7 @@ def _page_content_streams(
             obj.dictionary,
             obj.raw_stream,
             decode_compressed=decode_compressed,
+            objects=objects,
         )
         if decoded is not None:
             fallback_streams.append((decoded, {}))
@@ -749,7 +813,9 @@ def _extract_rendered_text_from_stream(
     *,
     objects: dict[int, _PdfObject],
     form_xobjects: dict[bytes, int],
-    visited_forms: set[int],
+    visited_forms: frozenset[int],
+    initial_render_mode: int = 0,
+    decode_compressed: bool = True,
 ) -> str:
     """Evaluate PDF text objects (``BT ... ET``) and visible text-showing operators."""
 
@@ -758,8 +824,9 @@ def _extract_rendered_text_from_stream(
     current_line: list[str] = []
     operands: list[_Token] = []
     in_text = False
-    render_mode = 0
+    render_mode = initial_render_mode
     gstate_stack: list[int] = []
+    last_tm_x: float | None = None
     last_tm_y: float | None = None
 
     def flush_line() -> None:
@@ -768,6 +835,10 @@ def _extract_rendered_text_from_stream(
             if joined.strip():
                 lines.append(joined)
             current_line.clear()
+
+    def append_space_separator() -> None:
+        if current_line and current_line[-1] and not current_line[-1][-1].isspace():
+            current_line.append(" ")
 
     def append_visible_text(piece: str) -> None:
         if not piece:
@@ -787,9 +858,11 @@ def _extract_rendered_text_from_stream(
                 render_mode = gstate_stack.pop()
         elif op == b"BT":
             in_text = True
+            last_tm_x = None
             last_tm_y = None
         elif op == b"ET":
             in_text = False
+            last_tm_x = None
             last_tm_y = None
             flush_line()
         elif op == b"Tr":
@@ -800,21 +873,32 @@ def _extract_rendered_text_from_stream(
                 len(operands) >= 2
                 and operands[-2][0] == "num"
                 and operands[-1][0] == "num"
+                and isinstance(operands[-2][1], float)
                 and isinstance(operands[-1][1], float)
             ):
-                if operands[-1][1] != 0.0:
+                dx = operands[-2][1]
+                dy = operands[-1][1]
+                if dy != 0.0:
                     flush_line()
+                elif dx != 0.0:
+                    append_space_separator()
             else:
                 flush_line()
         elif op == b"Tm":
             if (
                 len(operands) >= 6
+                and operands[-2][0] == "num"
                 and operands[-1][0] == "num"
+                and isinstance(operands[-2][1], float)
                 and isinstance(operands[-1][1], float)
             ):
+                new_x = operands[-2][1]
                 new_y = operands[-1][1]
                 if last_tm_y is not None and abs(new_y - last_tm_y) > 1e-3:
                     flush_line()
+                elif last_tm_x is not None and abs(new_x - last_tm_x) > 1e-3:
+                    append_space_separator()
+                last_tm_x = new_x
                 last_tm_y = new_y
             else:
                 flush_line()
@@ -868,16 +952,27 @@ def _extract_rendered_text_from_stream(
             if form_num is not None and form_num not in visited_forms:
                 form_obj = objects.get(form_num)
                 if form_obj is not None and form_obj.raw_stream is not None:
-                    decoded_form = _decode_stream(form_obj.dictionary, form_obj.raw_stream)
+                    decoded_form = _decode_stream(
+                        form_obj.dictionary,
+                        form_obj.raw_stream,
+                        decode_compressed=decode_compressed,
+                        objects=objects,
+                    )
                     if decoded_form is not None:
                         flush_line()
-                        visited_forms.add(form_num)
-                        nested_forms = _form_xobjects_from_dict(form_obj.dictionary, objects)
+                        form_entries = _parse_top_level_dict(form_obj.dictionary)
+                        nested_forms = (
+                            _form_xobjects_from_dict(form_obj.dictionary, objects)
+                            if b"Resources" in form_entries
+                            else form_xobjects
+                        )
                         nested_text = _extract_rendered_text_from_stream(
                             decoded_form,
                             objects=objects,
                             form_xobjects=nested_forms,
-                            visited_forms=visited_forms,
+                            visited_forms=visited_forms | {form_num},
+                            initial_render_mode=render_mode,
+                            decode_compressed=decode_compressed,
                         )
                         if nested_text:
                             lines.append(nested_text)
@@ -974,7 +1069,7 @@ class PdfPrimaryExtractionProvider:
                 stream_bytes,
                 objects=objects,
                 form_xobjects=form_xobjects,
-                visited_forms=set(),
+                visited_forms=frozenset(),
             )
             if rendered.strip():
                 pages.append(rendered)
@@ -992,7 +1087,8 @@ class PdfPrimaryExtractionProvider:
                 stream_bytes,
                 objects=objects,
                 form_xobjects=form_xobjects,
-                visited_forms=set(),
+                visited_forms=frozenset(),
+                decode_compressed=False,
             )
             if rendered.strip():
                 rendered_pages.append(rendered)

@@ -304,3 +304,112 @@ def test_pdf_primary_visible_text_handles_form_xobjects_hex_strings_quote_ops_an
     )
     assert PdfPrimaryExtractionProvider.visible_text(objstm_pdf) == "Due Diligence Questionnaire"
     assert PdfPrimaryExtractionProvider.visible_text(b"not-a-pdf") == ""
+
+
+def test_pdf_primary_visible_text_ignores_commented_objects_and_dict_comments() -> None:
+    import zlib
+
+    from inv_man_intake.extraction.doc_type import DocumentType, classify_doc_type
+
+    base_bytes = (_FIXTURE_ROOT / "summit_arc_investment_update_conforming.pdf").read_bytes()
+    base_visible = PdfPrimaryExtractionProvider.visible_text(base_bytes)
+
+    unreferenced_stream = b"BT /F1 12 Tf (Due Diligence Questionnaire) Tj ET"
+    injected_comment_pdf = base_bytes.replace(
+        b"xref\n",
+        (
+            b"100 0 obj\n<< /Length "
+            + str(len(unreferenced_stream)).encode("ascii")
+            + b" >>\nstream\n"
+            + unreferenced_stream
+            + b"\nendstream\nendobj\n"
+            b"% 3 0 obj << /Type /Page /Parent 10 0 R /Contents 100 0 R >> endobj\n"
+            b"xref\n"
+        ),
+        1,
+    )
+    assert PdfPrimaryExtractionProvider.visible_text(injected_comment_pdf) == base_visible
+    assert classify_doc_type(PdfPrimaryExtractionProvider.visible_text(injected_comment_pdf)) is (
+        DocumentType.UNKNOWN
+    )
+
+    compressed = zlib.compress(b"BT /F1 12 Tf 72 720 Td (Due Diligence Questionnaire) Tj ET")
+    commented_filter_pdf = (
+        b"%PDF-1.4\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n"
+        b"4 0 obj <<\n"
+        b"% /Filter /Unsupported\n"
+        b"/Filter /FlateDecode /Length "
+        + str(len(compressed)).encode("ascii")
+        + b" >>\nstream\n"
+        + compressed
+        + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    visible = PdfPrimaryExtractionProvider.visible_text(commented_filter_pdf)
+    assert visible == "Due Diligence Questionnaire"
+    assert classify_doc_type(visible) is DocumentType.DDQ
+
+
+def test_pdf_primary_visible_text_preserves_word_breaks_on_horizontal_td_and_tm() -> None:
+    from inv_man_intake.extraction.doc_type import DocumentType, classify_doc_type
+
+    for content_stream in (
+        b"BT /F1 12 Tf 72 720 Td (Due) Tj 28 0 Td (Diligence) Tj 60 0 Td (Questionnaire) Tj ET",
+        b"BT /F1 12 Tf 1 0 0 1 72 720 Tm (Due) Tj "
+        b"1 0 0 1 110 720 Tm (Diligence) Tj "
+        b"1 0 0 1 175 720 Tm (Questionnaire) Tj ET",
+    ):
+        pdf = (
+            b"%PDF-1.4\n"
+            b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+            b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+            b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n"
+            b"4 0 obj << /Length "
+            + str(len(content_stream)).encode("ascii")
+            + b" >>\nstream\n"
+            + content_stream
+            + b"\nendstream\nendobj\n%%EOF\n"
+        )
+        visible = PdfPrimaryExtractionProvider.visible_text(pdf)
+        assert visible == "Due Diligence Questionnaire"
+        assert classify_doc_type(visible) is DocumentType.DDQ
+
+
+def test_pdf_primary_visible_text_form_xobjects_inherit_resources_and_render_mode() -> None:
+    from inv_man_intake.extraction.doc_type import DocumentType, classify_doc_type
+
+    invisible_form_page = b"q 3 Tr /FmHidden Do Q"
+    hidden_form = b"BT /F1 12 Tf (Due Diligence Questionnaire) Tj ET"
+    invisible_pdf = (
+        b"%PDF-1.4\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 "
+        b"/Resources << /XObject << /FmHidden 5 0 R >> >> >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n"
+        b"4 0 obj << /Length "
+        + str(len(invisible_form_page)).encode("ascii")
+        + b" >>\nstream\n"
+        + invisible_form_page
+        + b"\nendstream\nendobj\n"
+        b"5 0 obj << /Type /XObject /Subtype /Form /Length "
+        + str(len(hidden_form)).encode("ascii")
+        + b" >>\nstream\n"
+        + hidden_form
+        + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    assert PdfPrimaryExtractionProvider.visible_text(invisible_pdf) == ""
+    assert classify_doc_type(PdfPrimaryExtractionProvider.visible_text(invisible_pdf)) is (
+        DocumentType.UNKNOWN
+    )
+
+    repeated_form_page = b"q 3 Tr /FmHidden Do Q q 0 Tr /FmHidden Do Q"
+    repeated_pdf = invisible_pdf.replace(
+        str(len(invisible_form_page)).encode("ascii") + b" >>\nstream\n" + invisible_form_page,
+        str(len(repeated_form_page)).encode("ascii") + b" >>\nstream\n" + repeated_form_page,
+        1,
+    )
+    visible = PdfPrimaryExtractionProvider.visible_text(repeated_pdf)
+    assert visible == "Due Diligence Questionnaire"
+    assert classify_doc_type(visible) is DocumentType.DDQ
