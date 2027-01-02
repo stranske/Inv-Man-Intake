@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 from contextlib import closing
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -21,6 +21,7 @@ DEFAULT_EXPECTED_PACKET_PATH = "inv-man-intake.ingest_packet"
 DEFAULT_EXPECTED_EXPLANATION = "extraction_confidence"
 DEFAULT_EXPECTED_UPLOAD_NAME = "pdf_primary_mixed_bundle.json"
 DEFAULT_PACKET_FIXTURE = Path("tests/fixtures/intake/pdf_primary_mixed_bundle.json")
+EXPECTED_FIXTURE_COVERAGE = ("upload_1", "deck", "1/4")
 DEFAULT_OUTPUT_DIR = Path("app/live-verification-artifacts")
 DEFAULT_SCREENSHOT_NAME = "browser-demo-score.png"
 DEFAULT_LOG_NAME = "browser-demo-score.json"
@@ -243,11 +244,6 @@ _OBSERVER_INIT_SCRIPT = """() => {
         attributes: true,
         attributeFilter: ["data-packet-path"],
       });
-    }
-    const coverageTable = document.getElementById("coverage-table");
-    if (coverageTable) {
-      const coverageBody = coverageTable.querySelector("tbody") || coverageTable;
-      new MutationObserver(bump).observe(coverageBody, { childList: true, subtree: true });
     }
   }
   return window.__VERIFY_PACKET_RENDER_GENERATION__;
@@ -517,36 +513,21 @@ def verify_browser_demo(
                 page.locator("#packet-upload").set_input_files(str(packet_fixture))
                 page.get_by_text("Uploaded file count: 1", exact=True).wait_for(timeout=timeout_ms)
                 wait_for_fresh_packet_render(page, render_generation, timeout_ms)
-                page.get_by_role("table", name="Packet coverage results").get_by_role(
-                    "row", name=re.compile(r"upload_1 .*")
-                ).wait_for(timeout=timeout_ms)
+                coverage_row = page.get_by_role(
+                    "table", name="Packet coverage results"
+                ).get_by_role("row", name=re.compile(r"^upload_1\b"))
+                coverage = tuple(coverage_row.get_by_role("cell").all_inner_texts())
+                if coverage != EXPECTED_FIXTURE_COVERAGE:
+                    raise RuntimeError(
+                        "Browser verification observations failed: "
+                        f"upload coverage {coverage!r} != expected {EXPECTED_FIXTURE_COVERAGE!r}"
+                    )
 
                 observations = read_browser_observations(page)
                 validate_browser_observations(expected_score=expected_score, **observations)
                 page.get_by_text("Final score", exact=True).wait_for(timeout=timeout_ms)
                 page.screenshot(path=str(screenshot_path), full_page=True)
                 body_text = page.locator("body").inner_text(timeout=timeout_ms)
-                if external_requests:
-                    result = build_browser_verification_result(
-                        status="fail",
-                        url=url,
-                        expected_score=expected_score,
-                        page=page,
-                        repo_root=repo_root,
-                        screenshot_path=screenshot_path,
-                        log_path=log_path,
-                        body_text=body_text,
-                        console_messages=console_messages,
-                        failed_requests=failed_requests,
-                        page_errors=page_errors,
-                        external_requests=external_requests,
-                        observations=observations,
-                    )
-                    persist_browser_result(log_path, result)
-                    raise RuntimeError(
-                        "Offline static-spa-pyodide verification attempted external requests: "
-                        + ", ".join(sorted(set(external_requests)))
-                    )
                 result = build_browser_verification_result(
                     status="pass",
                     url=url,
@@ -621,6 +602,18 @@ def verify_browser_demo(
             server.wait(timeout=5)
         except subprocess.TimeoutExpired:
             server.kill()
+
+    failure = None
+    if external_requests:
+        failure = (
+            "Offline static-spa-pyodide verification attempted external requests: "
+            + ", ".join(sorted(set(external_requests)))
+        )
+    elif page_errors:
+        failure = "Browser verification encountered uncaught page errors: " + "; ".join(page_errors)
+    if failure:
+        persist_browser_result(log_path, replace(result, status="fail"))
+        raise RuntimeError(failure)
 
     persist_browser_result(log_path, result)
     return result
