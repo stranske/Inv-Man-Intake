@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import re
+import zlib
+from dataclasses import dataclass
 
 from inv_man_intake.extraction.providers.base import (
     ExtractedDocumentResult,
@@ -13,6 +16,876 @@ from inv_man_intake.extraction.providers.base import (
 )
 from inv_man_intake.extraction.providers.primary import cap_categorical_field_value
 
+_WHITESPACE_BYTES = frozenset(b"\x00\t\n\x0c\r ")
+_DELIMITER_BYTES = frozenset(b"()<>[]{}/%")
+_INDIRECT_OBJ_RE = re.compile(
+    rb"(?:^|[\x00\t\n\x0c\r ])(\d+)\s+(\d+)\s+obj(?=[\x00\t\n\x0c\r <>/\[\(%])"
+)
+_DIRECT_LENGTH_RE = re.compile(rb"/Length\s+(\d+)(?!\s+\d+\s+R\b)")
+_FILTER_ARRAY_RE = re.compile(rb"/Filter\s*\[(.*?)\]", re.DOTALL)
+_FILTER_SINGLE_RE = re.compile(rb"/Filter\s*/([A-Za-z0-9]+)")
+_NAME_RE = re.compile(rb"/([A-Za-z0-9]+)")
+_REF_RE = re.compile(rb"(\d+)\s+\d+\s+R\b")
+_EXACT_REF_RE = re.compile(rb"^\s*(\d+)\s+\d+\s+R\s*$")
+_INT_PARAM_RE_CACHE: dict[bytes, re.Pattern[bytes]] = {}
+_TYPE_PAGE_RE = re.compile(rb"/Type\s*/Page(?![A-Za-z0-9_])")
+_TYPE_PAGES_RE = re.compile(rb"/Type\s*/Pages(?![A-Za-z0-9_])")
+_TYPE_CATALOG_RE = re.compile(rb"/Type\s*/Catalog(?![A-Za-z0-9_])")
+_TYPE_OBJSTM_RE = re.compile(rb"/Type\s*/ObjStm(?![A-Za-z0-9_])")
+_SUBTYPE_FORM_RE = re.compile(rb"/Subtype\s*/Form(?![A-Za-z0-9_])")
+_NON_CONTENT_STREAM_RE = re.compile(
+    rb"/(?:Type\s*/(?:Metadata|XRef|ObjStm|EmbeddedFile)"
+    rb"|Subtype\s*/(?:XML|Image|Type1C|CIDFontType0C)"
+    rb"|Length[123]\b)(?![A-Za-z0-9_])"
+)
+_MAX_DECOMPRESSED_STREAM_BYTES = 20 * 1024 * 1024
+_TJ_SPACE_THRESHOLD = -150.0
+_INVISIBLE_TEXT_RENDER_MODES = frozenset({3, 7})
+
+_Token = tuple[str, object]
+
+
+@dataclass(frozen=True)
+class _PdfObject:
+    obj_num: int
+    dictionary: bytes
+    body: bytes
+    raw_stream: bytes | None
+
+
+def _int_param(data: bytes, key: bytes) -> int | None:
+    pattern = _INT_PARAM_RE_CACHE.get(key)
+    if pattern is None:
+        pattern = re.compile(b"/" + re.escape(key) + rb"\s+(\d+)(?!\s+\d+\s+R\b)")
+        _INT_PARAM_RE_CACHE[key] = pattern
+    match = pattern.search(data)
+    return int(match.group(1)) if match is not None else None
+
+
+def _skip_ws_and_comments(data: bytes, pos: int) -> int:
+    length = len(data)
+    while pos < length:
+        byte = data[pos]
+        if byte in _WHITESPACE_BYTES:
+            pos += 1
+            continue
+        if byte == 0x25:  # '%' comment until CR or LF
+            pos += 1
+            while pos < length and data[pos] not in (0x0A, 0x0D):
+                pos += 1
+            continue
+        break
+    return pos
+
+
+def _scan_literal_string(data: bytes, pos: int) -> int:
+    """Return index immediately after matching ')' for literal string starting at '('."""
+
+    length = len(data)
+    if pos >= length or data[pos] != 0x28:
+        return pos
+    pos += 1
+    depth = 1
+    while pos < length and depth > 0:
+        byte = data[pos]
+        if byte == 0x5C:  # '\\' escape
+            pos += 2
+            continue
+        if byte == 0x28:  # '('
+            depth += 1
+        elif byte == 0x29:  # ')'
+            depth -= 1
+        pos += 1
+    return min(pos, length)
+
+
+def _scan_hex_string(data: bytes, pos: int) -> int:
+    """Return index immediately after '>' for hex string starting at '<'."""
+
+    end = data.find(b">", pos + 1)
+    return len(data) if end == -1 else end + 1
+
+
+def _scan_dictionary(data: bytes, pos: int) -> int:
+    """Return index immediately after matching '>>' for dict starting at '<<'."""
+
+    length = len(data)
+    if data[pos : pos + 2] != b"<<":
+        return pos
+    pos += 2
+    depth = 1
+    while pos < length and depth > 0:
+        pos = _skip_ws_and_comments(data, pos)
+        if pos >= length:
+            break
+        byte = data[pos]
+        if byte == 0x28:  # '('
+            pos = _scan_literal_string(data, pos)
+        elif data[pos : pos + 2] == b"<<":
+            depth += 1
+            pos += 2
+        elif data[pos : pos + 2] == b">>":
+            depth -= 1
+            pos += 2
+        elif byte == 0x3C:  # '<' hex string
+            pos = _scan_hex_string(data, pos)
+        else:
+            pos += 1
+    return pos
+
+
+def _scan_array(data: bytes, pos: int) -> int:
+    """Return index immediately after matching ']' for array starting at '['."""
+
+    length = len(data)
+    if pos >= length or data[pos] != 0x5B:
+        return pos
+    pos += 1
+    depth = 1
+    while pos < length and depth > 0:
+        pos = _skip_ws_and_comments(data, pos)
+        if pos >= length:
+            break
+        byte = data[pos]
+        if byte == 0x28:
+            pos = _scan_literal_string(data, pos)
+        elif data[pos : pos + 2] == b"<<":
+            pos = _scan_dictionary(data, pos)
+        elif byte == 0x3C:
+            pos = _scan_hex_string(data, pos)
+        elif byte == 0x5B:
+            depth += 1
+            pos += 1
+        elif byte == 0x5D:
+            depth -= 1
+            pos += 1
+        else:
+            pos += 1
+    return pos
+
+
+def _scan_name(data: bytes, pos: int) -> int:
+    length = len(data)
+    if pos >= length or data[pos] != 0x2F:
+        return pos
+    pos += 1
+    while pos < length and data[pos] not in _WHITESPACE_BYTES and data[pos] not in _DELIMITER_BYTES:
+        pos += 1
+    return pos
+
+
+def _scan_value(data: bytes, pos: int) -> int:
+    """Scan one PDF value (dict, array, string, name, indirect ref, or scalar)."""
+
+    length = len(data)
+    pos = _skip_ws_and_comments(data, pos)
+    if pos >= length:
+        return pos
+    byte = data[pos]
+    if data[pos : pos + 2] == b"<<":
+        return _scan_dictionary(data, pos)
+    if byte == 0x5B:
+        return _scan_array(data, pos)
+    if byte == 0x28:
+        return _scan_literal_string(data, pos)
+    if byte == 0x3C:
+        return _scan_hex_string(data, pos)
+    if byte == 0x2F:
+        return _scan_name(data, pos)
+    # Regular token; check if it starts an indirect reference "N G R".
+    first_end = pos
+    while (
+        first_end < length
+        and data[first_end] not in _WHITESPACE_BYTES
+        and data[first_end] not in _DELIMITER_BYTES
+    ):
+        first_end += 1
+    if data[pos:first_end].isdigit():
+        gen_start = _skip_ws_and_comments(data, first_end)
+        gen_end = gen_start
+        while (
+            gen_end < length
+            and data[gen_end] not in _WHITESPACE_BYTES
+            and data[gen_end] not in _DELIMITER_BYTES
+        ):
+            gen_end += 1
+        if gen_end > gen_start and data[gen_start:gen_end].isdigit():
+            r_start = _skip_ws_and_comments(data, gen_end)
+            if r_start < length and data[r_start : r_start + 1] == b"R":
+                after_r = r_start + 1
+                if (
+                    after_r >= length
+                    or data[after_r] in _WHITESPACE_BYTES
+                    or data[after_r] in _DELIMITER_BYTES
+                ):
+                    return after_r
+    return first_end
+
+
+def _parse_top_level_dict(dict_bytes: bytes) -> dict[bytes, bytes]:
+    """Parse top-level key -> raw value bytes from a PDF ``<< ... >>`` dictionary."""
+
+    entries: dict[bytes, bytes] = {}
+    pos = _skip_ws_and_comments(dict_bytes, 0)
+    if dict_bytes[pos : pos + 2] != b"<<":
+        return entries
+    pos += 2
+    length = len(dict_bytes)
+    while pos < length:
+        pos = _skip_ws_and_comments(dict_bytes, pos)
+        if pos >= length or dict_bytes[pos : pos + 2] == b">>":
+            break
+        if dict_bytes[pos] != 0x2F:  # Expected /Name key
+            pos += 1
+            continue
+        key_end = _scan_name(dict_bytes, pos)
+        key = dict_bytes[pos + 1 : key_end]
+        val_start = _skip_ws_and_comments(dict_bytes, key_end)
+        val_end = _scan_value(dict_bytes, val_start)
+        entries[key] = dict_bytes[val_start:val_end]
+        pos = val_end
+    return entries
+
+
+def _find_endobj(data: bytes, pos: int) -> tuple[int, int]:
+    """Return ``(body_end, after_endobj)`` scanning past strings and comments."""
+
+    length = len(data)
+    while pos < length:
+        byte = data[pos]
+        if byte == 0x25:  # '%' comment
+            while pos < length and data[pos] not in (0x0A, 0x0D):
+                pos += 1
+            continue
+        if byte == 0x28:  # '(' literal string
+            pos = _scan_literal_string(data, pos)
+            continue
+        if data[pos : pos + 6] == b"endobj":
+            before_ok = (
+                pos == 0 or data[pos - 1] in _WHITESPACE_BYTES or data[pos - 1] in _DELIMITER_BYTES
+            )
+            after = pos + 6
+            after_ok = (
+                after >= length
+                or data[after] in _WHITESPACE_BYTES
+                or data[after] in _DELIMITER_BYTES
+            )
+            if before_ok and after_ok:
+                return pos, after
+        pos += 1
+    return length, length
+
+
+def _decode_stream(
+    dict_bytes: bytes, raw_stream: bytes, *, decode_compressed: bool = True
+) -> bytes | None:
+    """Decode supported PDF stream filters; return ``None`` for unsupported/corrupt streams."""
+
+    filter_array_match = _FILTER_ARRAY_RE.search(dict_bytes)
+    if filter_array_match is not None:
+        filters = _NAME_RE.findall(filter_array_match.group(1))
+    else:
+        single_match = _FILTER_SINGLE_RE.search(dict_bytes)
+        filters = [single_match.group(1)] if single_match is not None else []
+
+    if filters and not decode_compressed:
+        return None
+
+    data = raw_stream
+    for filter_name in filters:
+        if filter_name in (b"ASCII85Decode", b"A85"):
+            stripped = data.strip()
+            try:
+                if stripped.endswith(b"~>"):
+                    data = base64.a85decode(stripped, adobe=True)
+                else:
+                    data = base64.a85decode(stripped, adobe=False)
+            except ValueError:
+                return None
+        elif filter_name in (b"ASCIIHexDecode", b"AHx"):
+            eod = data.find(b">")
+            hex_part = data[:eod] if eod != -1 else data
+            cleaned = re.sub(rb"[\x00\t\n\x0c\r ]+", b"", hex_part)
+            if len(cleaned) % 2 == 1:
+                cleaned += b"0"
+            try:
+                data = bytes.fromhex(cleaned.decode("ascii"))
+            except (ValueError, UnicodeDecodeError):
+                return None
+        elif filter_name in (b"FlateDecode", b"Fl"):
+            try:
+                decompressor = zlib.decompressobj()
+                out = decompressor.decompress(data, _MAX_DECOMPRESSED_STREAM_BYTES + 1)
+                if len(out) > _MAX_DECOMPRESSED_STREAM_BYTES:
+                    return None
+                tail = decompressor.flush(_MAX_DECOMPRESSED_STREAM_BYTES - len(out) + 1)
+                if len(out) + len(tail) > _MAX_DECOMPRESSED_STREAM_BYTES:
+                    return None
+                data = out + tail
+            except zlib.error:
+                return None
+            predictor = _int_param(dict_bytes, b"Predictor")
+            if predictor is not None and predictor != 1:
+                return None
+        else:
+            return None
+    return data
+
+
+def _unpack_object_stream(obj: _PdfObject, objects: dict[int, _PdfObject]) -> None:
+    """Unpack embedded non-stream indirect objects from a PDF 1.5+ ``/Type /ObjStm``."""
+
+    if obj.raw_stream is None:
+        return
+    count = _int_param(obj.dictionary, b"N")
+    first = _int_param(obj.dictionary, b"First")
+    if count is None or first is None or count <= 0 or first < 0:
+        return
+    decoded = _decode_stream(obj.dictionary, obj.raw_stream)
+    if decoded is None or first > len(decoded):
+        return
+    header_tokens = decoded[:first].split()
+    if len(header_tokens) < count * 2:
+        return
+    entries: list[tuple[int, int]] = []
+    for idx in range(count):
+        try:
+            embedded_num = int(header_tokens[idx * 2])
+            rel_offset = int(header_tokens[idx * 2 + 1])
+        except ValueError:
+            return
+        entries.append((embedded_num, rel_offset))
+    for idx, (embedded_num, rel_offset) in enumerate(entries):
+        start = first + rel_offset
+        end = first + entries[idx + 1][1] if idx + 1 < len(entries) else len(decoded)
+        if start < first or end < start or end > len(decoded):
+            continue
+        body = decoded[start:end].strip()
+        dict_bytes = b""
+        if body.startswith(b"<<"):
+            dict_end = _scan_dictionary(body, 0)
+            dict_bytes = body[:dict_end]
+        objects[embedded_num] = _PdfObject(
+            obj_num=embedded_num,
+            dictionary=dict_bytes,
+            body=body,
+            raw_stream=None,
+        )
+
+
+def _parse_pdf_objects(content: bytes) -> dict[int, _PdfObject]:
+    """Scan indirect PDF objects and streams in file order without regex-bleeding into streams."""
+
+    objects: dict[int, _PdfObject] = {}
+    length = len(content)
+    cursor = 0
+    while cursor < length:
+        match = _INDIRECT_OBJ_RE.search(content, cursor)
+        if match is None:
+            break
+        obj_num = int(match.group(1))
+        pos = _skip_ws_and_comments(content, match.end())
+        if content[pos : pos + 2] == b"<<":
+            dict_end = _scan_dictionary(content, pos)
+            dict_bytes = content[pos:dict_end]
+            after_dict = _skip_ws_and_comments(content, dict_end)
+            if content[after_dict : after_dict + 6] == b"stream":
+                eol_pos = after_dict + 6
+                if content[eol_pos : eol_pos + 2] == b"\r\n":
+                    stream_start = eol_pos + 2
+                elif content[eol_pos : eol_pos + 1] in (b"\n", b"\r"):
+                    stream_start = eol_pos + 1
+                else:
+                    cursor = after_dict + 6
+                    continue
+                raw_stream: bytes | None = None
+                endstream_end: int | None = None
+                length_match = _DIRECT_LENGTH_RE.search(dict_bytes)
+                if length_match is not None:
+                    declared_len = int(length_match.group(1))
+                    candidate_end = stream_start + declared_len
+                    if candidate_end <= length:
+                        check_pos = candidate_end
+                        if content[check_pos : check_pos + 2] == b"\r\n":
+                            check_pos += 2
+                        elif content[check_pos : check_pos + 1] in (b"\n", b"\r"):
+                            check_pos += 1
+                        if content[check_pos : check_pos + 9] == b"endstream":
+                            raw_stream = content[stream_start:candidate_end]
+                            endstream_end = check_pos + 9
+                if raw_stream is None or endstream_end is None:
+                    end_idx = content.find(b"endstream", stream_start)
+                    if end_idx == -1:
+                        break
+                    raw_slice = content[stream_start:end_idx]
+                    if raw_slice.endswith(b"\r\n"):
+                        raw_slice = raw_slice[:-2]
+                    elif raw_slice.endswith((b"\n", b"\r")):
+                        raw_slice = raw_slice[:-1]
+                    raw_stream = raw_slice
+                    endstream_end = end_idx + 9
+                pdf_obj = _PdfObject(
+                    obj_num=obj_num,
+                    dictionary=dict_bytes,
+                    body=dict_bytes,
+                    raw_stream=raw_stream,
+                )
+                objects[obj_num] = pdf_obj
+                if _TYPE_OBJSTM_RE.search(dict_bytes):
+                    _unpack_object_stream(pdf_obj, objects)
+                next_pos = _skip_ws_and_comments(content, endstream_end)
+                if content[next_pos : next_pos + 6] == b"endobj":
+                    cursor = next_pos + 6
+                else:
+                    cursor = endstream_end
+                continue
+            objects[obj_num] = _PdfObject(
+                obj_num=obj_num,
+                dictionary=dict_bytes,
+                body=dict_bytes,
+                raw_stream=None,
+            )
+            if content[after_dict : after_dict + 6] == b"endobj":
+                cursor = after_dict + 6
+            else:
+                cursor = after_dict
+            continue
+
+        body_end, after_endobj = _find_endobj(content, pos)
+        body = content[pos:body_end].strip()
+        objects[obj_num] = _PdfObject(
+            obj_num=obj_num,
+            dictionary=b"",
+            body=body,
+            raw_stream=None,
+        )
+        cursor = after_endobj
+    return objects
+
+
+def _resolve_ref(value: bytes, objects: dict[int, _PdfObject]) -> _PdfObject | None:
+    match = _EXACT_REF_RE.match(value)
+    if match is None:
+        return None
+    return objects.get(int(match.group(1)))
+
+
+def _resolve_dict_bytes(value: bytes, objects: dict[int, _PdfObject]) -> bytes:
+    stripped = value.strip()
+    if stripped.startswith(b"<<"):
+        return stripped
+    target = _resolve_ref(stripped, objects)
+    if target is not None and target.dictionary:
+        return target.dictionary
+    return b""
+
+
+def _form_xobjects_from_dict(dict_bytes: bytes, objects: dict[int, _PdfObject]) -> dict[bytes, int]:
+    entries = _parse_top_level_dict(dict_bytes)
+    resources_raw = entries.get(b"Resources")
+    if resources_raw is None:
+        return {}
+    resources_dict = _resolve_dict_bytes(resources_raw, objects)
+    if not resources_dict:
+        return {}
+    xobject_raw = _parse_top_level_dict(resources_dict).get(b"XObject")
+    if xobject_raw is None:
+        return {}
+    xobject_dict = _resolve_dict_bytes(xobject_raw, objects)
+    if not xobject_dict:
+        return {}
+    forms: dict[bytes, int] = {}
+    for name, ref_raw in _parse_top_level_dict(xobject_dict).items():
+        target = _resolve_ref(ref_raw, objects)
+        if (
+            target is not None
+            and target.raw_stream is not None
+            and _SUBTYPE_FORM_RE.search(target.dictionary)
+        ):
+            forms[name] = target.obj_num
+    return forms
+
+
+def _collect_page_object_numbers(objects: dict[int, _PdfObject]) -> list[int]:
+    """Return ``/Type /Page`` object numbers in ``/Pages`` tree order when available."""
+
+    catalog_root: int | None = None
+    for obj in objects.values():
+        if obj.dictionary and _TYPE_CATALOG_RE.search(obj.dictionary):
+            pages_raw = _parse_top_level_dict(obj.dictionary).get(b"Pages")
+            if pages_raw is not None:
+                ref_match = _EXACT_REF_RE.match(pages_raw)
+                if ref_match is not None:
+                    catalog_root = int(ref_match.group(1))
+                    break
+
+    ordered_pages: list[int] = []
+    visited: set[int] = set()
+
+    def walk(node_num: int) -> None:
+        if node_num in visited:
+            return
+        visited.add(node_num)
+        node = objects.get(node_num)
+        if node is None or not node.dictionary:
+            return
+        if _TYPE_PAGE_RE.search(node.dictionary):
+            ordered_pages.append(node_num)
+            return
+        if _TYPE_PAGES_RE.search(node.dictionary):
+            kids_raw = _parse_top_level_dict(node.dictionary).get(b"Kids")
+            if kids_raw is None:
+                return
+            kids_target = _resolve_ref(kids_raw, objects)
+            kids_bytes = kids_target.body if kids_target is not None else kids_raw
+            for ref_match in _REF_RE.finditer(kids_bytes):
+                walk(int(ref_match.group(1)))
+
+    if catalog_root is not None:
+        walk(catalog_root)
+
+    if ordered_pages:
+        return ordered_pages
+
+    return [
+        obj.obj_num
+        for obj in objects.values()
+        if obj.dictionary and _TYPE_PAGE_RE.search(obj.dictionary)
+    ]
+
+
+def _page_content_streams(
+    objects: dict[int, _PdfObject],
+    *,
+    decode_compressed: bool = True,
+) -> tuple[list[tuple[bytes, dict[bytes, int]]], bool]:
+    """Return ``([(stream_bytes, form_xobjects), ...], has_page_tree)``."""
+
+    page_nums = _collect_page_object_numbers(objects)
+    if page_nums:
+        pages: list[tuple[bytes, dict[bytes, int]]] = []
+        for page_num in page_nums:
+            page_obj = objects[page_num]
+            entries = _parse_top_level_dict(page_obj.dictionary)
+            contents_raw = entries.get(b"Contents")
+            if contents_raw is None:
+                continue
+            stream_nums: list[int] = []
+            direct_ref = _EXACT_REF_RE.match(contents_raw)
+            if direct_ref is not None:
+                target = objects.get(int(direct_ref.group(1)))
+                if target is not None:
+                    if target.raw_stream is not None:
+                        stream_nums.append(target.obj_num)
+                    elif target.body.startswith(b"["):
+                        stream_nums.extend(int(m.group(1)) for m in _REF_RE.finditer(target.body))
+            elif contents_raw.strip().startswith(b"["):
+                stream_nums.extend(int(m.group(1)) for m in _REF_RE.finditer(contents_raw))
+
+            decoded_parts: list[bytes] = []
+            for stream_num in stream_nums:
+                stream_obj = objects.get(stream_num)
+                if stream_obj is None or stream_obj.raw_stream is None:
+                    continue
+                decoded = _decode_stream(
+                    stream_obj.dictionary,
+                    stream_obj.raw_stream,
+                    decode_compressed=decode_compressed,
+                )
+                if decoded is not None:
+                    decoded_parts.append(decoded)
+            if decoded_parts:
+                forms = _form_xobjects_from_dict(page_obj.dictionary, objects)
+                pages.append((b"\n".join(decoded_parts), forms))
+        return pages, True
+
+    # Fallback only for minimal synthetic PDF fixtures that omit a /Type /Page tree.
+    fallback_streams: list[tuple[bytes, dict[bytes, int]]] = []
+    for obj in objects.values():
+        if obj.raw_stream is None:
+            continue
+        if _NON_CONTENT_STREAM_RE.search(obj.dictionary):
+            continue
+        decoded = _decode_stream(
+            obj.dictionary,
+            obj.raw_stream,
+            decode_compressed=decode_compressed,
+        )
+        if decoded is not None:
+            fallback_streams.append((decoded, {}))
+    return fallback_streams, False
+
+
+def _unescape_pdf_literal_bytes(raw: bytes) -> bytes:
+    decoded = bytearray()
+    index = 0
+    length = len(raw)
+    while index < length:
+        current = raw[index]
+        if current == 92 and index + 1 < length:
+            index += 1
+            escaped = raw[index]
+            if escaped in (10, 13):
+                if escaped == 13 and index + 1 < length and raw[index + 1] == 10:
+                    index += 1
+                index += 1
+                continue
+            if 48 <= escaped <= 55:
+                octal = bytes([escaped])
+                while len(octal) < 3 and index + 1 < length and 48 <= raw[index + 1] <= 55:
+                    index += 1
+                    octal += bytes([raw[index]])
+                decoded.append(int(octal, 8) & 0xFF)
+                index += 1
+                continue
+            decoded.append(
+                {
+                    ord("n"): 10,
+                    ord("r"): 13,
+                    ord("t"): 9,
+                    ord("b"): 8,
+                    ord("f"): 12,
+                    ord("("): 40,
+                    ord(")"): 41,
+                    ord("\\"): 92,
+                }.get(escaped, escaped)
+            )
+        else:
+            decoded.append(current)
+        index += 1
+    return bytes(decoded)
+
+
+def _decode_pdf_bytes_as_text(raw: bytes) -> str:
+    if raw.startswith(b"\xfe\xff"):
+        return raw[2:].decode("utf-16-be", errors="ignore")
+    return raw.decode("latin-1")
+
+
+def _decode_hex_string(raw: bytes) -> str:
+    cleaned = re.sub(rb"[\x00\t\n\x0c\r ]+", b"", raw)
+    if len(cleaned) % 2 == 1:
+        cleaned += b"0"
+    try:
+        decoded = bytes.fromhex(cleaned.decode("ascii"))
+    except (ValueError, UnicodeDecodeError):
+        return ""
+    return _decode_pdf_bytes_as_text(decoded)
+
+
+def _tokenize_content_stream(stream: bytes) -> list[_Token]:
+    """Tokenize a PDF content stream, skipping ``% ...`` comments and dictionaries."""
+
+    tokens: list[_Token] = []
+    length = len(stream)
+    pos = 0
+    while pos < length:
+        pos = _skip_ws_and_comments(stream, pos)
+        if pos >= length:
+            break
+        byte = stream[pos]
+        if byte == 0x28:  # '(' literal string
+            end = _scan_literal_string(stream, pos)
+            inner = stream[pos + 1 : end - 1] if end > pos + 1 and stream[end - 1] == 0x29 else b""
+            tokens.append(("str", _decode_pdf_bytes_as_text(_unescape_pdf_literal_bytes(inner))))
+            pos = end
+        elif stream[pos : pos + 2] == b"<<":
+            pos = _scan_dictionary(stream, pos)
+            tokens.append(("dict", None))
+        elif byte == 0x3C:  # '<' hex string
+            end = _scan_hex_string(stream, pos)
+            inner = stream[pos + 1 : end - 1] if end > pos + 1 and stream[end - 1] == 0x3E else b""
+            tokens.append(("str", _decode_hex_string(inner)))
+            pos = end
+        elif byte == 0x5B:  # '[' array
+            end = _scan_array(stream, pos)
+            inner_bytes = stream[pos + 1 : end - 1] if end > pos + 1 else b""
+            tokens.append(("array", _tokenize_content_stream(inner_bytes)))
+            pos = end
+        elif byte == 0x2F:  # '/Name'
+            end = _scan_name(stream, pos)
+            tokens.append(("name", stream[pos + 1 : end]))
+            pos = end
+        elif byte in (0x29, 0x3E, 0x5D, 0x7B, 0x7D):
+            pos += 1
+        else:
+            end = pos
+            while (
+                end < length
+                and stream[end] not in _WHITESPACE_BYTES
+                and stream[end] not in _DELIMITER_BYTES
+            ):
+                end += 1
+            word = stream[pos:end]
+            pos = end
+            try:
+                num = float(word)
+            except ValueError:
+                tokens.append(("op", word))
+            else:
+                tokens.append(("num", num))
+    return tokens
+
+
+def _join_tj_array(elements: list[_Token]) -> str:
+    parts: list[str] = []
+    for kind, value in elements:
+        if kind == "str" and isinstance(value, str):
+            parts.append(value)
+        elif (
+            kind == "num"
+            and isinstance(value, float)
+            and value <= _TJ_SPACE_THRESHOLD
+            and parts
+            and parts[-1]
+            and not parts[-1][-1].isspace()
+        ):
+            parts.append(" ")
+    return "".join(parts)
+
+
+def _extract_rendered_text_from_stream(
+    stream: bytes,
+    *,
+    objects: dict[int, _PdfObject],
+    form_xobjects: dict[bytes, int],
+    visited_forms: set[int],
+) -> str:
+    """Evaluate PDF text objects (``BT ... ET``) and visible text-showing operators."""
+
+    tokens = _tokenize_content_stream(stream)
+    lines: list[str] = []
+    current_line: list[str] = []
+    operands: list[_Token] = []
+    in_text = False
+    render_mode = 0
+    gstate_stack: list[int] = []
+    last_tm_y: float | None = None
+
+    def flush_line() -> None:
+        if current_line:
+            joined = "".join(current_line)
+            if joined.strip():
+                lines.append(joined)
+            current_line.clear()
+
+    def append_visible_text(piece: str) -> None:
+        if not piece:
+            return
+        current_line.append(piece)
+
+    for kind, value in tokens:
+        if kind != "op":
+            operands.append((kind, value))
+            continue
+
+        op = value
+        if op == b"q":
+            gstate_stack.append(render_mode)
+        elif op == b"Q":
+            if gstate_stack:
+                render_mode = gstate_stack.pop()
+        elif op == b"BT":
+            in_text = True
+            last_tm_y = None
+        elif op == b"ET":
+            in_text = False
+            last_tm_y = None
+            flush_line()
+        elif op == b"Tr":
+            if operands and operands[-1][0] == "num" and isinstance(operands[-1][1], float):
+                render_mode = int(operands[-1][1])
+        elif op in (b"Td", b"TD"):
+            if (
+                len(operands) >= 2
+                and operands[-2][0] == "num"
+                and operands[-1][0] == "num"
+                and isinstance(operands[-1][1], float)
+            ):
+                if operands[-1][1] != 0.0:
+                    flush_line()
+            else:
+                flush_line()
+        elif op == b"Tm":
+            if (
+                len(operands) >= 6
+                and operands[-1][0] == "num"
+                and isinstance(operands[-1][1], float)
+            ):
+                new_y = operands[-1][1]
+                if last_tm_y is not None and abs(new_y - last_tm_y) > 1e-3:
+                    flush_line()
+                last_tm_y = new_y
+            else:
+                flush_line()
+        elif op == b"T*":
+            flush_line()
+        elif op == b"Tj":
+            if (
+                in_text
+                and render_mode not in _INVISIBLE_TEXT_RENDER_MODES
+                and operands
+                and operands[-1][0] == "str"
+                and isinstance(operands[-1][1], str)
+            ):
+                append_visible_text(operands[-1][1])
+        elif op == b"'":
+            flush_line()
+            if (
+                in_text
+                and render_mode not in _INVISIBLE_TEXT_RENDER_MODES
+                and operands
+                and operands[-1][0] == "str"
+                and isinstance(operands[-1][1], str)
+            ):
+                append_visible_text(operands[-1][1])
+        elif op == b'"':
+            flush_line()
+            if (
+                in_text
+                and render_mode not in _INVISIBLE_TEXT_RENDER_MODES
+                and len(operands) >= 3
+                and operands[-1][0] == "str"
+                and isinstance(operands[-1][1], str)
+            ):
+                append_visible_text(operands[-1][1])
+        elif op == b"TJ":
+            if (
+                in_text
+                and render_mode not in _INVISIBLE_TEXT_RENDER_MODES
+                and operands
+                and operands[-1][0] == "array"
+                and isinstance(operands[-1][1], list)
+            ):
+                append_visible_text(_join_tj_array(operands[-1][1]))
+        elif (
+            op == b"Do"
+            and operands
+            and operands[-1][0] == "name"
+            and isinstance(operands[-1][1], bytes)
+        ):
+            form_num = form_xobjects.get(operands[-1][1])
+            if form_num is not None and form_num not in visited_forms:
+                form_obj = objects.get(form_num)
+                if form_obj is not None and form_obj.raw_stream is not None:
+                    decoded_form = _decode_stream(form_obj.dictionary, form_obj.raw_stream)
+                    if decoded_form is not None:
+                        flush_line()
+                        visited_forms.add(form_num)
+                        nested_forms = _form_xobjects_from_dict(form_obj.dictionary, objects)
+                        nested_text = _extract_rendered_text_from_stream(
+                            decoded_form,
+                            objects=objects,
+                            form_xobjects=nested_forms,
+                            visited_forms=visited_forms,
+                        )
+                        if nested_text:
+                            lines.append(nested_text)
+        operands.clear()
+
+    flush_line()
+    return "\n".join(lines)
+
 
 class UnsupportedDocumentFormatError(ValueError):
     """Raised when a provider receives bytes outside its narrow format support."""
@@ -21,9 +894,10 @@ class UnsupportedDocumentFormatError(ValueError):
 class PdfPrimaryExtractionProvider:
     """Extract canonical v1 fields from small text-bearing PDF bytes.
 
-    This is intentionally narrow: it validates PDF framing and reads literal text
-    operands from content streams. It is suitable for committed smoke fixtures,
-    not production OCR or layout reconstruction.
+    This is intentionally narrow: it validates PDF framing and reads rendered
+    text operands from decoded PDF page content streams. It is suitable for
+    committed smoke fixtures and dependency-free classifier fallback, not
+    production OCR or layout reconstruction.
     """
 
     _PATTERNS: tuple[tuple[str, str, float], ...] = (
@@ -34,8 +908,6 @@ class PdfPrimaryExtractionProvider:
         ("team.key_person_risk", r"key person risk\s*[:\-]\s*([^;\n]+)", 0.50),
     )
     _PAGE_PATTERN = re.compile(r"\bpage\s+(?P<page>[0-9]+)\b", re.IGNORECASE)
-    _TEXT_LITERAL_PATTERN = re.compile(rb"\((?:\\.|[^\\()])*\)")
-    _STREAM_PATTERN = re.compile(rb"stream\r?\n(.*?)\r?\nendstream", re.DOTALL)
 
     @property
     def name(self) -> str:
@@ -84,12 +956,60 @@ class PdfPrimaryExtractionProvider:
         return result
 
     @classmethod
+    def visible_text(cls, content: bytes) -> str:
+        """Return rendered text from decoded PDF page content streams.
+
+        Ignores PDF comments (``% ...``), non-page streams (e.g. metadata),
+        dictionary operands, invisible text rendering modes (``3 Tr``/``7 Tr``),
+        and strings outside ``BT ... ET`` text-showing operators.
+        """
+
+        if not cls._is_supported_pdf(content):
+            return ""
+        objects = _parse_pdf_objects(content)
+        streams, _ = _page_content_streams(objects)
+        pages: list[str] = []
+        for stream_bytes, form_xobjects in streams:
+            rendered = _extract_rendered_text_from_stream(
+                stream_bytes,
+                objects=objects,
+                form_xobjects=form_xobjects,
+                visited_forms=set(),
+            )
+            if rendered.strip():
+                pages.append(rendered)
+        return "\n".join(pages)
+
+    @classmethod
     def _extract_literal_text(cls, content: bytes) -> str:
-        chunks = []
-        for stream_body in cls._STREAM_PATTERN.findall(content):
-            for raw_literal in cls._TEXT_LITERAL_PATTERN.findall(stream_body):
-                chunks.append(cls._decode_pdf_literal(raw_literal[1:-1]))
-        return "\n".join(chunk for chunk in chunks if chunk.strip())
+        if not cls._is_supported_pdf(content):
+            return ""
+        objects = _parse_pdf_objects(content)
+        streams, has_page_tree = _page_content_streams(objects, decode_compressed=False)
+        rendered_pages: list[str] = []
+        for stream_bytes, form_xobjects in streams:
+            rendered = _extract_rendered_text_from_stream(
+                stream_bytes,
+                objects=objects,
+                form_xobjects=form_xobjects,
+                visited_forms=set(),
+            )
+            if rendered.strip():
+                rendered_pages.append(rendered)
+        if rendered_pages or has_page_tree:
+            return "\n".join(rendered_pages)
+
+        # Compatibility fallback for minimal synthetic PDF streams without a /Page tree or BT/ET.
+        chunks: list[str] = []
+        for stream_bytes, _ in streams:
+            for kind, value in _tokenize_content_stream(stream_bytes):
+                if kind == "str" and isinstance(value, str) and value.strip():
+                    chunks.append(value)
+                elif kind == "array" and isinstance(value, list):
+                    joined = _join_tj_array(value)
+                    if joined.strip():
+                        chunks.append(joined)
+        return "\n".join(chunks)
 
     @staticmethod
     def _is_supported_pdf(content: bytes) -> bool:
@@ -99,42 +1019,7 @@ class PdfPrimaryExtractionProvider:
 
     @staticmethod
     def _decode_pdf_literal(raw: bytes) -> str:
-        decoded: list[str] = []
-        index = 0
-        while index < len(raw):
-            current = raw[index]
-            if current == 92 and index + 1 < len(raw):
-                index += 1
-                escaped = raw[index]
-                if escaped in (10, 13):
-                    if escaped == 13 and index + 1 < len(raw) and raw[index + 1] == 10:
-                        index += 1
-                    index += 1
-                    continue
-                if 48 <= escaped <= 55:
-                    octal = bytes([escaped])
-                    while len(octal) < 3 and index + 1 < len(raw) and 48 <= raw[index + 1] <= 55:
-                        index += 1
-                        octal += bytes([raw[index]])
-                    decoded.append(chr(int(octal, 8)))
-                    index += 1
-                    continue
-                decoded.append(
-                    {
-                        ord("n"): "\n",
-                        ord("r"): "\r",
-                        ord("t"): "\t",
-                        ord("b"): "\b",
-                        ord("f"): "\f",
-                        ord("("): "(",
-                        ord(")"): ")",
-                        ord("\\"): "\\",
-                    }.get(escaped, chr(escaped))
-                )
-            else:
-                decoded.append(chr(current))
-            index += 1
-        return "".join(decoded)
+        return _decode_pdf_bytes_as_text(_unescape_pdf_literal_bytes(raw))
 
     @classmethod
     def _source_page_for_match(cls, *, text: str, match_start: int) -> int:

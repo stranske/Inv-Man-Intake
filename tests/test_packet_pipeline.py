@@ -528,6 +528,131 @@ def test_packet_classification_content_classifies_visible_pptx_title(tmp_path: P
     assert classify_doc_type(("fund addqm routing",)) is DocumentType.UNKNOWN
 
 
+def _disable_doc_lineage_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
+    import builtins
+
+    real_import = builtins.__import__
+
+    def guarded_import(name: str, *args: object, **kwargs: object) -> object:
+        if name == "inv_man_intake.extraction.providers.doc_lineage_adapter":
+            raise ModuleNotFoundError(name)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", guarded_import)
+
+
+def test_packet_classification_pdf_fallback_ignores_unrendered_stream_comment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inv_man_intake.packet import PacketFile, _classification_content
+
+    _disable_doc_lineage_adapter(monkeypatch)
+    base_bytes = Path(
+        "tests/fixtures/extraction/summit_arc_investment_update_conforming.pdf"
+    ).read_bytes()
+    commented_bytes = base_bytes.replace(b"ET\n", b"ET\n% (ddq)\n", 1)
+    extraction = ExtractedDocumentResult(
+        source_doc_id="deck",
+        provider_name="packet-test",
+        fields=(),
+    )
+    baseline = _classification_content(
+        packet_file=PacketFile(document_id="deck", content=base_bytes, filename="deck.pdf"),
+        extraction=extraction,
+    )
+    commented = _classification_content(
+        packet_file=PacketFile(document_id="deck", content=commented_bytes, filename="deck.pdf"),
+        extraction=extraction,
+    )
+    assert commented == baseline
+    assert classify_doc_type(baseline) is DocumentType.UNKNOWN
+    assert classify_doc_type(commented) is DocumentType.UNKNOWN
+
+
+def test_packet_classification_pdf_fallback_reads_compressed_visible_title(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from reportlab.pdfgen import canvas
+
+    from inv_man_intake.packet import PacketFile, _classification_content
+
+    _disable_doc_lineage_adapter(monkeypatch)
+    stream = io.BytesIO()
+    pdf = canvas.Canvas(stream, pageCompression=1, invariant=1)
+    pdf.drawString(72, 720, "Due Diligence Questionnaire")
+    pdf.drawString(72, 700, "Management Fee: 1.25%")
+    pdf.save()
+    compressed_bytes = stream.getvalue()
+    assert b"/FlateDecode" in compressed_bytes
+
+    extraction = ExtractedDocumentResult(
+        source_doc_id="deck",
+        provider_name="packet-test",
+        fields=(),
+    )
+    compressed = _classification_content(
+        packet_file=PacketFile(document_id="deck", content=compressed_bytes, filename="deck.pdf"),
+        extraction=extraction,
+    )
+    assert classify_doc_type(compressed) is DocumentType.DDQ
+
+
+def test_packet_classification_ignores_hidden_pptx_slide(tmp_path: Path) -> None:
+    from inv_man_intake.packet import PacketFile, _classification_content
+
+    source = Path("tests/fixtures/extraction/harborline_strategy_review.pptx")
+    hidden_target = tmp_path / "hidden-ddq-title.pptx"
+    hidden_slide = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<p:sld show="0" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+        "<p:cSld><p:spTree><p:sp><p:txBody><a:bodyPr/>"
+        "<a:p><a:r><a:t>Due Diligence Questionnaire</a:t></a:r></a:p>"
+        "</p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+    )
+    with ZipFile(source) as original, ZipFile(hidden_target, "w") as updated:
+        for info in original.infolist():
+            data = original.read(info.filename)
+            if info.filename == "ppt/presentation.xml":
+                data = data.replace(
+                    b"</p:sldIdLst>",
+                    b'<p:sldId id="258" r:id="rId3"/></p:sldIdLst>',
+                )
+            elif info.filename == "ppt/_rels/presentation.xml.rels":
+                data = data.replace(
+                    b"</Relationships>",
+                    b'<Relationship Id="rId3" '
+                    b'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" '
+                    b'Target="slides/slide3.xml"/></Relationships>',
+                )
+            updated.writestr(info, data)
+        updated.writestr("ppt/slides/slide3.xml", hidden_slide)
+
+    extraction = ExtractedDocumentResult(
+        source_doc_id="deck",
+        provider_name="packet-test",
+        fields=(),
+    )
+    baseline = _classification_content(
+        packet_file=PacketFile(
+            document_id="deck",
+            content=source.read_bytes(),
+            filename="manager-deck.pptx",
+        ),
+        extraction=extraction,
+    )
+    hidden = _classification_content(
+        packet_file=PacketFile(
+            document_id="deck",
+            content=hidden_target.read_bytes(),
+            filename="manager-deck.pptx",
+        ),
+        extraction=extraction,
+    )
+    assert hidden == baseline
+    assert classify_doc_type(hidden) is DocumentType.UNKNOWN
+
+
 class _PacketProvider:
     name = "packet-test"
 

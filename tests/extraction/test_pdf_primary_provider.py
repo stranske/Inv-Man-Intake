@@ -171,3 +171,136 @@ def test_single_text_preserves_partial_fee_detection(text: str, is_partial: bool
     fee_fields = [field for field in result.fields if field.key == "terms.management_fee"]
     assert [field.value for field in fee_fields] == ([] if is_partial else ["1.75%"])
     assert all(management_fee_schedule_step(field) is None for field in fee_fields)
+
+
+def test_pdf_primary_visible_text_ignores_comments_non_text_operands_and_metadata() -> None:
+    from inv_man_intake.extraction.doc_type import DocumentType, classify_doc_type
+
+    base_bytes = (_FIXTURE_ROOT / "summit_arc_investment_update_conforming.pdf").read_bytes()
+    base_visible = PdfPrimaryExtractionProvider.visible_text(base_bytes)
+    assert classify_doc_type(base_visible) is DocumentType.UNKNOWN
+
+    commented = base_bytes.replace(b"ET\n", b"ET\n% (ddq)\n", 1)
+    assert PdfPrimaryExtractionProvider.visible_text(commented) == base_visible
+    assert classify_doc_type(PdfPrimaryExtractionProvider.visible_text(commented)) is (
+        DocumentType.UNKNOWN
+    )
+
+    invisible_tr = base_bytes.replace(b"ET\n", b"ET\nq BT /F1 12 Tf 3 Tr (ddq) Tj ET Q\n", 1)
+    assert PdfPrimaryExtractionProvider.visible_text(invisible_tr) == base_visible
+
+    bdc_dict = base_bytes.replace(b"ET\n", b"ET\n/Span << /ActualText (ddq) >> BDC EMC\n", 1)
+    assert PdfPrimaryExtractionProvider.visible_text(bdc_dict) == base_visible
+
+    with_metadata_stream = base_bytes.replace(
+        b"xref\n",
+        (
+            b"99 0 obj\n<< /Type /Metadata /Subtype /XML /Length 26 >>\n"
+            b"stream\nBT (ddq) Tj ET\nendstream\nendobj\nxref\n"
+        ),
+        1,
+    )
+    assert PdfPrimaryExtractionProvider.visible_text(with_metadata_stream) == base_visible
+
+
+def test_pdf_primary_visible_text_decodes_compressed_page_streams() -> None:
+    import io
+    import zlib
+
+    from reportlab.pdfgen import canvas
+
+    from inv_man_intake.extraction.doc_type import DocumentType, classify_doc_type
+
+    stream = io.BytesIO()
+    pdf = canvas.Canvas(stream, pageCompression=1, invariant=1)
+    pdf.drawString(72, 720, "Due Diligence Questionnaire")
+    pdf.drawString(72, 700, "Management Fee: 1.25%")
+    pdf.save()
+    reportlab_pdf = stream.getvalue()
+    assert b"/FlateDecode" in reportlab_pdf
+
+    visible = PdfPrimaryExtractionProvider.visible_text(reportlab_pdf)
+    assert "Due Diligence Questionnaire" in visible
+    assert classify_doc_type(visible) is DocumentType.DDQ
+
+    raw_stream = b"BT /F1 12 Tf 72 720 Td [(Due ) -10 (Diligence) -200 (Questionnaire)] TJ ET"
+    compressed = zlib.compress(raw_stream)
+    flate_pdf = (
+        b"%PDF-1.4\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n"
+        b"4 0 obj << /Filter /FlateDecode /Length "
+        + str(len(compressed)).encode("ascii")
+        + b" >>\nstream\n"
+        + compressed
+        + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    flate_visible = PdfPrimaryExtractionProvider.visible_text(flate_pdf)
+    assert "Due Diligence Questionnaire" in flate_visible
+    assert classify_doc_type(flate_visible) is DocumentType.DDQ
+
+
+def test_pdf_primary_visible_text_handles_form_xobjects_hex_strings_quote_ops_and_objstm() -> None:
+    import zlib
+
+    # Multi-stream /Contents array + /ASCIIHexDecode + hex/UTF-16BE strings + ' and " ops + Form XObject
+    utf16_hex = (b"\xfe\xff" + "Questionnaire".encode("utf-16-be")).hex().encode("ascii")
+    s1 = b"BT /F1 12 Tf 72 720 Td <447565> Tj (Diligence) ' 0 0 <" + utf16_hex + b'> " ET'
+    s1_hex = s1.hex().encode("ascii") + b">"
+    s2 = b"/Fm1 Do"
+    form_stream = b"BT /F1 12 Tf (Tear Sheet Appendix) Tj ET"
+    pdf = (
+        b"%PDF-1.4\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 0 R /Contents [4 0 R 5 0 R] "
+        b"/Resources << /XObject << /Fm1 6 0 R >> >> >> endobj\n"
+        b"4 0 obj << /Filter /ASCIIHexDecode /Length "
+        + str(len(s1_hex)).encode("ascii")
+        + b" >>\nstream\n"
+        + s1_hex
+        + b"\nendstream\nendobj\n"
+        b"5 0 obj << /Length "
+        + str(len(s2)).encode("ascii")
+        + b" >>\nstream\n"
+        + s2
+        + b"\nendstream\nendobj\n"
+        b"6 0 obj << /Type /XObject /Subtype /Form /Length "
+        + str(len(form_stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + form_stream
+        + b"\nendstream\nendobj\n"
+        b"%%EOF\n"
+    )
+    visible = PdfPrimaryExtractionProvider.visible_text(pdf)
+    assert "Due" in visible
+    assert "Diligence" in visible
+    assert "Questionnaire" in visible
+    assert "Tear Sheet Appendix" in visible
+
+    # PDF 1.5+ /ObjStm carrying /Type /Page dictionary
+    page_dict = b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>"
+    objstm_header = b"3 0 "
+    objstm_raw = zlib.compress(objstm_header + page_dict)
+    page_stream = b"BT /F1 12 Tf (Due Diligence Questionnaire) Tj ET"
+    objstm_pdf = (
+        b"%PDF-1.5\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"4 0 obj << /Length "
+        + str(len(page_stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + page_stream
+        + b"\nendstream\nendobj\n"
+        b"5 0 obj << /Type /ObjStm /N 1 /First "
+        + str(len(objstm_header)).encode("ascii")
+        + b" /Filter /FlateDecode /Length "
+        + str(len(objstm_raw)).encode("ascii")
+        + b" >>\nstream\n"
+        + objstm_raw
+        + b"\nendstream\nendobj\n"
+        b"%%EOF\n"
+    )
+    assert PdfPrimaryExtractionProvider.visible_text(objstm_pdf) == "Due Diligence Questionnaire"
+    assert PdfPrimaryExtractionProvider.visible_text(b"not-a-pdf") == ""
