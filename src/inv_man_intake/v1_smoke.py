@@ -13,7 +13,7 @@ import sqlite3
 import zipfile
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from xml.etree.ElementTree import ParseError
@@ -1986,20 +1986,41 @@ _PDF_ANNUAL_RETURN_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         ),
     ),
 )
-_DECK_NUMERIC_PERIOD_END = r"\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4}|\d{4}"
+# The alternatives after the month-day form name periods the parser may reject. They must still
+# match, so an unreadable reporting date is reviewed instead of being treated as undated.
+_DECK_PERIOD_END_VALUE = (
+    r"(\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4}|\d{4}"
+    r"|[A-Za-z]+\.?[ \t]+\d{1,2}(?:st|nd|rd|th)?,?[ \t]+\d{4}"
+    r"|\d{1,4}(?:[/.-]\d{1,4}){2}|\d{4}[/-]\d{1,4}|\d{1,2}[/-]\d{4}"
+    r"|(?:\d{1,2}(?:st|nd|rd|th)?[ \t]+)?"
+    r"(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?|q[1-4]),?[ \t]+\d{4}"
+    r")(?![/-])\b"
+)
 _DECK_PERIOD_END_RE = re.compile(
-    r"\b(?:(?:performance|returns?)[ \t]+)?"
-    r"(?:as[ \t]+of|(?:period|(?:calendar[ \t]+)?year|12[ \t]+months|12-month[ \t]+period)"
-    r"[ \t]+end(?:ed|ing)?)[ \t]*:?[ \t]*"
-    rf"({_DECK_NUMERIC_PERIOD_END}|[A-Za-z]+[ \t]+\d{{1,2}},?[ \t]+\d{{4}})(?![/-])\b",
+    r"\b(?:as[ \t]+of|(?:period|(?:calendar[ \t]+)?year|12[ \t]+months|12-month[ \t]+period)"
+    rf"[ \t]+end(?:ed|ing)?)[ \t]*:?[ \t]*{_DECK_PERIOD_END_VALUE}",
     re.IGNORECASE,
 )
 _DECK_RETURN_FOR_PERIOD_RE = re.compile(
-    r"\b(?:for[ \t]+(?:(?:the[ \t]+)?(?:calendar[ \t]+)?year[ \t]+)?|CY)"
-    rf"({_DECK_NUMERIC_PERIOD_END})(?![/-])\b",
+    r"\b(?:for[ \t]+(?:(?:the[ \t]+)?(?:calendar[ \t]+)?year[ \t]+)?|CY)" + _DECK_PERIOD_END_VALUE,
+    re.IGNORECASE,
+)
+# A page heading starts with its period, or names performance or returns shortly before it.
+_DECK_PERIOD_HEADING_RE = re.compile(
+    r"(?:[^;|%]*?\b(?:performance|returns?)\b(?:[^\w.;|%]*\b[A-Za-z]+\b){0,4}?)?[^\w.;|%]*"
+    + _DECK_PERIOD_END_RE.pattern,
+    re.IGNORECASE,
+)
+_DECK_OTHER_METRIC_DATE_RE = re.compile(
+    r"(?<!\band )(?<!& )\b(?:AUM|assets(?:[ \t]+under[ \t]+management)?|NAV)[ \t]*[(:,-]?[ \t]*\Z",
     re.IGNORECASE,
 )
 _DECK_NET_RETURN_LABEL_RE = re.compile(r"\bnet[ \t]+return[ \t]+1y\b", re.IGNORECASE)
+# Mirrors the field extractor, which accepts a line break between the label and value.
+_DECK_NET_RETURN_CLAIM_RE = re.compile(
+    r"\bnet return 1y\s*[:\-]?\s*[0-9.-]+%",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -2071,6 +2092,15 @@ def _parse_deck_period_end(value: str) -> date | None:
         return None
 
 
+def _deck_period_values(text: str, pattern: re.Pattern[str]) -> list[str]:
+    """Collect reporting periods, leaving out dates that label assets or NAV."""
+    return [
+        match.group(1)
+        for match in pattern.finditer(text)
+        if _DECK_OTHER_METRIC_DATE_RE.search(text[: match.start()]) is None
+    ]
+
+
 def _deck_return_period(page_text: str, claim: re.Match[str] | None) -> tuple[date | None, bool]:
     """Prefer a period following the claim, then a heading on its line or page."""
     periods: list[str] = []
@@ -2080,16 +2110,17 @@ def _deck_return_period(page_text: str, claim: re.Match[str] | None) -> tuple[da
         following_text = page_text[claim.end() : line_end if line_end >= 0 else None]
         preceding_text = page_text[line_start : claim.start()]
         for context in (following_text, preceding_text):
-            periods = [match.group(1) for match in _DECK_PERIOD_END_RE.finditer(context)]
+            periods = _deck_period_values(context, _DECK_PERIOD_END_RE)
             if not periods:
-                periods = [match.group(1) for match in _DECK_RETURN_FOR_PERIOD_RE.finditer(context)]
+                periods = _deck_period_values(context, _DECK_RETURN_FOR_PERIOD_RE)
             if periods:
                 break
     if not periods:
         periods = [
-            match.group(1)
+            period
             for line in page_text.splitlines()
-            if (match := _DECK_PERIOD_END_RE.match(line.strip())) is not None
+            if _DECK_PERIOD_HEADING_RE.match(line.strip()) is not None
+            for period in _deck_period_values(line, _DECK_PERIOD_END_RE)
         ]
     if not periods:
         return None, False
@@ -2146,7 +2177,9 @@ def _extract_pdf_annual_return(
                 snippet = " ".join(page_gross.group(0).split())
                 break
         period_end, period_unresolved = _deck_return_period(
-            claim_page, _DECK_NET_RETURN_LABEL_RE.search(claim_page)
+            claim_page,
+            _DECK_NET_RETURN_CLAIM_RE.search(claim_page)
+            or _DECK_NET_RETURN_LABEL_RE.search(claim_page),
         )
         return _PdfAnnualReturnObservation(
             raw_value=raw_value,
@@ -2177,6 +2210,15 @@ def _extract_pdf_annual_return(
                 period_unresolved=period_unresolved,
             )
     return None
+
+
+def _monthly_window_end(period_end: date, submitted_points: Sequence[PerformancePoint]) -> date:
+    """Map a month's last weekday, or a submitted row's own date, to its month-end."""
+    month_end = normalize_date_input(period_end, frequency="monthly")
+    last_weekday = month_end - timedelta(days=max(0, month_end.weekday() - 4))
+    if period_end == last_weekday or any(point.as_of == period_end for point in submitted_points):
+        return month_end
+    return period_end
 
 
 def _workbook_window_basis(
@@ -2263,12 +2305,15 @@ def _compare_pdf_annual_return(
     period_end = deck_observation.period_end
     if period_end is not None:
         details["deck_period_end"] = period_end.isoformat()
+    window_end = (
+        _monthly_window_end(period_end, workbook_series.points) if period_end is not None else None
+    )
     monthly_points = normalized_workbook.points
     window = tuple(
-        point for point in monthly_points if period_end is None or point.as_of <= period_end
+        point for point in monthly_points if window_end is None or point.as_of <= window_end
     )[-_ANNUAL_WINDOW_MONTHS:]
     window_reason = None
-    if period_end is not None and (not window or window[-1].as_of != period_end):
+    if window_end is not None and (not window or window[-1].as_of != window_end):
         window_reason = "workbook_period_end_unavailable"
     elif len(window) < _ANNUAL_WINDOW_MONTHS:
         window_reason = "insufficient_workbook_history"
@@ -2596,7 +2641,13 @@ def _workbook_performance_series(
                             if normalized_frequency == "monthly"
                             else metadata.annual
                         )
-                        frequency_metadata[as_of] = {
+                        # Annual lookups use the exact parsed date, so 20241231 needs its ISO key.
+                        metadata_key = (
+                            date.fromisoformat(as_of).isoformat()
+                            if normalized_frequency == "annual"
+                            else as_of
+                        )
+                        frequency_metadata[metadata_key] = {
                             "sheet": sheet.title,
                             "row": row_number,
                             "return_basis": (

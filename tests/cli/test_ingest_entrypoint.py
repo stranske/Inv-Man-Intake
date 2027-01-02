@@ -6375,6 +6375,66 @@ def native_pdf_text_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
             ("Performance as of 2025-12-31 | Net Return 1Y: {claim:.1%} for 2024",),
             id="annual-row-with-same-line-heading",
         ),
+        pytest.param(
+            "complete",
+            date(2024, 12, 31),
+            (
+                "Fund Performance as of December 31, 2024",
+                "Net Return 1Y: {claim:.1%}",
+            ),
+            id="fund-performance-heading",
+        ),
+        pytest.param(
+            "complete",
+            date(2024, 12, 31),
+            (
+                "Net performance as of December 31, 2024",
+                "Net Return 1Y: {claim:.1%}",
+            ),
+            id="net-performance-heading",
+        ),
+        pytest.param(
+            "complete",
+            date(2024, 12, 31),
+            (
+                "Performance (as of December 31, 2024)",
+                "Net Return 1Y: {claim:.1%}",
+            ),
+            id="parenthesized-heading",
+        ),
+        pytest.param(
+            "complete",
+            date(2024, 12, 31),
+            (
+                "Net Return 1Y:",
+                "{claim:.1%} for 2024",
+            ),
+            id="split-line-claim",
+        ),
+        pytest.param(
+            "complete",
+            date(2024, 12, 31),
+            (
+                "Year ended 2024 | Year ended 2024",
+                "Net Return 1Y: {claim:.1%}",
+            ),
+            id="repeated-consistent-heading",
+        ),
+        pytest.param(
+            "complete",
+            date(2024, 12, 31),
+            ("Net Return 1Y: {claim:.1%} for 2024; AUM as of 2025-03-31: $1.2bn",),
+            id="other-metric-date-on-claim-line",
+        ),
+        pytest.param(
+            "complete",
+            date(2024, 12, 31),
+            (
+                "Performance as of 2024-12-31 | AUM as of 2025-03-31",
+                "Net Return 1Y: {claim:.1%}",
+            ),
+            id="other-metric-date-on-heading-line",
+        ),
         pytest.param("short", None, ("Net Return 1Y: {claim:.1%}",), id="undated-annual-row"),
     ],
 )
@@ -6479,3 +6539,158 @@ def test_ingest_pdf_annual_return_uses_matching_workbook_period(
         assert queue[0].state == "pending_triage"
         assert queue[0].document_id == annual["document_source"]["document_id"]
         assert queue[0].details == annual
+
+
+def _run_annual_return_case(
+    tmp_path: Path,
+    return_lines: Sequence[str],
+    rows: Sequence[tuple[object, float, str, str]],
+) -> tuple[dict[str, object], tuple[object, ...]]:
+    from openpyxl import Workbook
+
+    from inv_man_intake.workflow_validation import load_validation_queue
+
+    bundle_path = _write_external_layout_bundle(tmp_path / "bundle")
+    (bundle_path.parent / "summit_arc_investment_update.pdf").write_bytes(
+        _annual_return_pdf_bytes(return_lines)
+    )
+    workbook = Workbook()
+    sheet = workbook.active
+    assert sheet is not None
+    sheet.append(("as_of", "value", "frequency", "return_basis"))
+    for row in rows:
+        sheet.append(row)
+    workbook.save(bundle_path.parent / "summit_arc_track_record.xlsx")
+    workbook.close()
+    output = tmp_path / "out"
+    assert main([str(bundle_path), "--out", str(output)]) == 0
+    run = json.loads((output / "run.json").read_text(encoding="utf-8"))
+    return run, load_validation_queue(output / "validation-queue.json")
+
+
+def _monthly_rows_through_june_2025(
+    last_day_overrides: dict[tuple[int, int], int] | None = None,
+) -> list[tuple[object, float, str, str]]:
+    """Monthly rows for January 2023 to June 2025; the last 12 compound to about 18.2%."""
+    rows: list[tuple[object, float, str, str]] = []
+    for offset in range(30):
+        year_offset, month_index = divmod(offset, 12)
+        year, month = 2023 + year_offset, month_index + 1
+        day = (last_day_overrides or {}).get((year, month), monthrange(year, month)[1])
+        value = 0.00567 if offset < 18 else 1.1816 ** (1 / 12) - 1
+        rows.append((date(year, month, day), value, "monthly", "net"))
+    return rows
+
+
+def _assert_withheld_and_queued(
+    run: dict[str, object], queue: tuple[object, ...], annual: dict[str, object]
+) -> None:
+    assert annual["status"] == "non_comparable"
+    assert annual["escalate"] is True
+    assert run["final_score"] is None
+    assert run["explainability"]["reason"] == "annual_return_mismatch"
+    assert [item.escalation_reason for item in queue] == ["annual_return_mismatch"]
+    assert queue[0].state == "pending_triage"
+    assert queue[0].details == annual
+
+
+@pytest.mark.usefixtures("native_pdf_text_adapter")
+@pytest.mark.parametrize(
+    "return_lines",
+    [
+        pytest.param(("Year ended 2024-02-30", "Net Return 1Y: 18.2%"), id="invalid-heading-date"),
+        pytest.param(("Net Return 1Y: 18.2% as of 2024-02-30",), id="invalid-claim-date"),
+        pytest.param(
+            ("Year ended 2023 | Year ended 2024", "Net Return 1Y: 18.2%"),
+            id="conflicting-dates-one-line",
+        ),
+        pytest.param(
+            ("Year ended 2023", "Year ended 2024", "Net Return 1Y: 18.2%"),
+            id="conflicting-dates-separate-lines",
+        ),
+        pytest.param(
+            ("As of 31 December 2024", "Net Return 1Y: 18.2%"), id="unsupported-day-month-year"
+        ),
+        pytest.param(("Year ended December 2024", "Net Return 1Y: 18.2%"), id="month-without-day"),
+        pytest.param(("As of 2024-6-30", "Net Return 1Y: 18.2%"), id="unpadded-numeric-date"),
+    ],
+)
+def test_ingest_pdf_annual_return_unresolved_period_queues_review(
+    tmp_path: Path, return_lines: tuple[str, ...]
+) -> None:
+    # The latest 12 months compound to the claim, so treating it as undated would pass it.
+    run, queue = _run_annual_return_case(tmp_path, return_lines, _monthly_rows_through_june_2025())
+    annual = run["performance"]["annual_return_comparison"]
+    assert annual["reason"] == "unresolved_deck_period_end"
+    assert annual["workbook_compounded_return"] is None
+    assert "workbook_reported_annual_return" not in annual
+    assert annual["workbook_window"] is None
+    _assert_withheld_and_queued(run, queue, annual)
+
+
+@pytest.mark.usefixtures("native_pdf_text_adapter")
+@pytest.mark.parametrize(
+    ("deck_date", "iso_date", "overrides", "window_end"),
+    [
+        pytest.param(
+            "June 28, 2024", "2024-06-28", {(2024, 6): 28}, "2024-06-30", id="submitted-june-28"
+        ),
+        pytest.param("June 28, 2024", "2024-06-28", {}, "2024-06-30", id="calendar-month-end-row"),
+        # Good Friday was the last weekday of March 2024, so the last trading day was the 28th.
+        pytest.param(
+            "March 28, 2024", "2024-03-28", {(2024, 3): 28}, "2024-03-31", id="market-holiday"
+        ),
+        pytest.param("June 14, 2024", "2024-06-14", {}, None, id="mid-month-is-not-equivalent"),
+    ],
+)
+def test_ingest_pdf_annual_return_aligns_business_day_month_end(
+    tmp_path: Path,
+    deck_date: str,
+    iso_date: str,
+    overrides: dict[tuple[int, int], int],
+    window_end: str | None,
+) -> None:
+    rows = _monthly_rows_through_june_2025(overrides)
+    compounded = 0.0
+    if window_end is not None:
+        last = next(i for i, row in enumerate(rows) if str(row[0])[:7] == iso_date[:7])
+        compounded = math.prod(1 + row[1] for row in rows[last - 11 : last + 1]) - 1
+    claim = compounded or 0.07
+    run, queue = _run_annual_return_case(
+        tmp_path, (f"As of {deck_date}", f"Net Return 1Y: {claim:.1%}"), rows
+    )
+    annual = run["performance"]["annual_return_comparison"]
+    assert annual["deck_period_end"] == iso_date
+    if window_end is None:
+        assert annual["reason"] == "workbook_period_end_unavailable"
+        assert annual["workbook_compounded_return"] is None
+        _assert_withheld_and_queued(run, queue, annual)
+        return
+    assert annual["status"] == "comparable"
+    assert annual["escalate"] is False
+    assert annual["workbook_window"]["end"] == window_end
+    assert annual["workbook_compounded_return"] == pytest.approx(compounded, abs=1e-8)
+    assert isinstance(run["final_score"], float)
+    assert queue == ()
+
+
+@pytest.mark.usefixtures("native_pdf_text_adapter")
+@pytest.mark.parametrize(
+    ("compact_date", "iso_date"), [("20241231", "2024-12-31"), ("20240628", "2024-06-28")]
+)
+def test_ingest_pdf_annual_return_keeps_basis_for_compact_annual_dates(
+    tmp_path: Path, compact_date: str, iso_date: str
+) -> None:
+    rows: list[tuple[object, float, str, str]] = [
+        (date(2024, month, 28), value, "monthly", "net")
+        for month, value in enumerate((0.012, -0.004, 0.009), start=1)
+    ]
+    rows.append((compact_date, 0.07, "annual", "gross"))
+    run, queue = _run_annual_return_case(tmp_path, (f"Net Return 1Y: 7.0% as of {iso_date}",), rows)
+    annual = run["performance"]["annual_return_comparison"]
+    assert annual["reason"] == "gross_vs_net_mismatch"
+    assert annual["workbook_basis"] == "gross"
+    assert annual["workbook_annual_period_end"] == iso_date
+    assert annual["workbook_annual_evidence"]["row"] == 5
+    assert annual["workbook_annual_evidence"]["return_basis"] == "gross"
+    _assert_withheld_and_queued(run, queue, annual)
