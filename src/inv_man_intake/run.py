@@ -53,6 +53,7 @@ from inv_man_intake.emit.fact_file import (
     build_period_return_facts,
     fee_evidence_lookup_key,
     management_fee_variable_id,
+    normalize_evidence_excerpt,
     parse_percent_rate,
 )
 from inv_man_intake.emit.identity_map import IdentityResolver, filter_identity_map_to_native_id
@@ -408,7 +409,11 @@ def _management_fee_variable_ids(
         if fee_doc is None:
             continue
         step_value = fee_field.get("step")
-        step = step_value if isinstance(step_value, int) and step_value >= 0 else None
+        step = (
+            step_value
+            if isinstance(step_value, int) and not isinstance(step_value, bool) and step_value >= 0
+            else None
+        )
         variable_ids[lookup_key] = management_fee_variable_id(
             entity_ref=entity_ref,
             file_hash=fee_doc.file_hash,
@@ -550,14 +555,14 @@ def _build_run_result(artifacts: V1SmokeArtifacts, *, run_id: str) -> RunResult:
                     bound_variable_id = fee_variable_ids.get(lookup_key)
                     if bound_variable_id is not None:
                         evidence_fact_ref = bound_variable_id
-                fee_snippet = fee_field.get("snippet")
+                fee_excerpt = normalize_evidence_excerpt(fee_field.get("snippet"))
                 fee_evidence = next(
                     (
                         item
                         for item in evidence_objects
                         if item.get("fact_ref") == evidence_fact_ref
                         and item.get("source_id") == primary_doc.file_hash
-                        and item.get("excerpt") == fee_snippet
+                        and item.get("excerpt") == fee_excerpt
                     ),
                     None,
                 )

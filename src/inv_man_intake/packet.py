@@ -18,6 +18,10 @@ from inv_man_intake.extraction.doc_type import (
     classify_doc_type,
     contains_delimited_term,
 )
+from inv_man_intake.extraction.management_fee_identity import (
+    management_fee_dedup_key,
+    management_fee_schedule_step,
+)
 from inv_man_intake.extraction.providers.base import (
     ExtractedDocumentResult,
     ExtractionProvider,
@@ -52,6 +56,18 @@ class PacketDocumentProfile:
 
 
 @dataclass(frozen=True)
+class ManagementFeeStep:
+    """One tier of a document's stepped management fee, with its source evidence."""
+
+    document_id: str
+    step: int
+    rate: str
+    label: str
+    source_page: int
+    snippet: str | None
+
+
+@dataclass(frozen=True)
 class ManagerProfile:
     """Unified packet output consumed by the operator app and CLI."""
 
@@ -68,6 +84,9 @@ class ManagerProfile:
     reconciliation: CrossCheckReport
     graphics_artifacts: tuple[ExportArtifact, ...] = ()
     graphics_skipped: tuple[tuple[str, str], ...] = ()
+    # Packet document order, then step order. Empty when every fee is a single rate,
+    # which ``terms`` already carries in full.
+    management_fee_steps: tuple[ManagementFeeStep, ...] = ()
 
     @property
     def escalations(self) -> tuple[str, ...]:
@@ -149,6 +168,7 @@ def ingest_packet(
         reconciliation=reconciliation,
         graphics_artifacts=tuple(entry.artifact for entry in graphics.artifacts),
         graphics_skipped=tuple((entry.item_ref, entry.reason_code) for entry in graphics.skipped),
+        management_fee_steps=_collect_management_fee_steps(extractions),
     )
 
 
@@ -257,6 +277,32 @@ def _collect_fields(
             if field.key.startswith(prefix):
                 collected.setdefault(field.key, field.value)
     return collected
+
+
+def _collect_management_fee_steps(
+    results: Sequence[ExtractedDocumentResult],
+) -> tuple[ManagementFeeStep, ...]:
+    collected: list[ManagementFeeStep] = []
+    for result in results:
+        steps: dict[str, ManagementFeeStep] = {}
+        for field in result.fields:
+            schedule_step = management_fee_schedule_step(field)
+            if schedule_step is None:
+                continue
+            step, label = schedule_step
+            steps.setdefault(
+                management_fee_dedup_key(field),
+                ManagementFeeStep(
+                    document_id=field.source_doc_id,
+                    step=step,
+                    rate=field.value,
+                    label=label,
+                    source_page=field.source_page,
+                    snippet=field.snippet,
+                ),
+            )
+        collected.extend(sorted(steps.values(), key=lambda item: item.step))
+    return tuple(collected)
 
 
 def _graphics_manifest(files: Sequence[PacketFile]) -> ExportManifest:
