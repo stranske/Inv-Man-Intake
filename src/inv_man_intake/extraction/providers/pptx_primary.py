@@ -61,7 +61,9 @@ def _pptx_content_digest(content: bytes) -> str:
 
 
 def _classifier_visible_from_slides(slides: Sequence[OrderedPptxSlide]) -> str:
-    return "\n".join(line for slide in slides for line in slide.logical_lines if line.strip())
+    return "\n".join(
+        line for slide in slides if not slide.hidden for line in slide.logical_lines if line.strip()
+    )
 
 
 def _management_fee_schedule_from_slide(
@@ -118,6 +120,7 @@ class OrderedPptxSlide:
     rels_path: str
     text: str
     logical_lines: tuple[str, ...]
+    hidden: bool = False
 
 
 def slide_rels_path(part_path: str) -> str:
@@ -200,8 +203,9 @@ class PptxPrimaryExtractionProvider:
 
         fields: list[ExtractedField] = []
         seen_keys: set[str] = set()
-        suppress_single_management_fee = _deck_suppresses_single_management_fee(slides)
-        for slide in slides:
+        visible_slides = tuple(slide for slide in slides if not slide.hidden)
+        suppress_single_management_fee = _deck_suppresses_single_management_fee(visible_slides)
+        for slide in visible_slides:
             schedule_entries = _management_fee_schedule_from_slide(slide)
             if schedule_entries is not None:
                 location = SourceLocation(
@@ -282,6 +286,8 @@ class PptxPrimaryExtractionProvider:
         rows: list[MonthlyReturnRow] = []
         unsupported: list[str] = []
         for slide in slides:
+            if slide.hidden:
+                continue
             for raw_line in slide.logical_lines:
                 line = raw_line.strip()
                 if not line.startswith(_MONTHLY_RETURN_PREFIX):
@@ -339,6 +345,15 @@ class PptxPrimaryExtractionProvider:
         remember_classifier_visible_pptx_text(content, text)
         return text
 
+    @staticmethod
+    def _is_hidden_slide(root: ET.Element) -> bool:
+        """Return True when Open XML ``<p:sld show="...">`` marks the slide hidden."""
+
+        show = root.get("show")
+        if show is None:
+            return False
+        return show.strip().lower() in {"0", "false"}
+
     @classmethod
     def ordered_slides(cls, content: bytes) -> tuple[OrderedPptxSlide, ...]:
         """Read PowerPoint slides once in displayed presentation order."""
@@ -364,6 +379,7 @@ class PptxPrimaryExtractionProvider:
                         rels_path=slide_rels_path(part_path),
                         text="\n".join(run for run in runs if run.strip()),
                         logical_lines=tuple(cls._logical_lines_from_root(root)),
+                        hidden=cls._is_hidden_slide(root),
                     )
                 )
         return tuple(slides)
@@ -464,3 +480,9 @@ def visible_text_from_pptx(content: bytes) -> str:
     """Return slide text used for field parsing without persisting deck bytes or text."""
 
     return PptxPrimaryExtractionProvider.visible_text(content)
+
+
+def visible_text_from_pptx_slides(slides: Sequence[OrderedPptxSlide]) -> str:
+    """Return visible slide text from pre-resolved ordered slides, skipping hidden slides."""
+
+    return _classifier_visible_from_slides(slides)

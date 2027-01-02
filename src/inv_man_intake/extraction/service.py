@@ -260,9 +260,7 @@ def visible_text_from_pdf(content: bytes) -> str:
 def _pdf_primary_visible_text(content: bytes) -> str:
     from inv_man_intake.extraction.providers.pdf_primary import PdfPrimaryExtractionProvider
 
-    if not PdfPrimaryExtractionProvider._is_supported_pdf(content):
-        return ""
-    return PdfPrimaryExtractionProvider._extract_literal_text(content)
+    return PdfPrimaryExtractionProvider.visible_text(content)
 
 
 def visible_text_from_pptx(content: bytes) -> str:
@@ -273,6 +271,16 @@ def visible_text_from_pptx(content: bytes) -> str:
     )
 
     return _visible_text_from_pptx(content)
+
+
+def visible_text_from_pptx_slides(slides: Sequence[OrderedPptxSlide]) -> str:
+    """Visible PPTX text from pre-resolved ordered slides (excluding hidden slides)."""
+
+    from inv_man_intake.extraction.providers.pptx_primary import (
+        visible_text_from_pptx_slides as _visible_text_from_pptx_slides,
+    )
+
+    return _visible_text_from_pptx_slides(slides)
 
 
 def extraction_service_extractor(
@@ -328,4 +336,5 @@ __all__ = [
     "read_pptx_ordered_slides",
     "visible_text_from_pdf",
     "visible_text_from_pptx",
+    "visible_text_from_pptx_slides",
 ]

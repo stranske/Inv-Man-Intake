@@ -2055,9 +2055,9 @@ def _primary_doc_type_content(
     filename_cue = (Path(file_name).name,) if file_name else ()
     if filename.endswith(".pptx"):
         if ordered_slides is not None:
-            visible = "\n".join(
-                line for slide in ordered_slides for line in slide.logical_lines if line.strip()
-            )
+            from inv_man_intake.extraction.service import visible_text_from_pptx_slides
+
+            visible = visible_text_from_pptx_slides(ordered_slides)
         else:
             from inv_man_intake.extraction.service import visible_text_from_pptx
 

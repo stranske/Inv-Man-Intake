@@ -1254,6 +1254,74 @@ def test_headless_pptx_visible_ddq_title_selects_ddq_threshold_profile(
     assert summary["escalation_reason"] == "low_key_field_coverage"
 
 
+def test_headless_pptx_hidden_ddq_slide_leaves_threshold_profile_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(v1_smoke, "extract_and_classify_visual_artifacts", lambda **_: ())
+    source = _FIXTURE_EXTRACTION / "harborline_strategy_review.pptx"
+    hidden_deck = tmp_path / "harborline_strategy_review_hidden.pptx"
+    hidden_slide = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<p:sld show="0" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+        "<p:cSld><p:spTree><p:sp><p:txBody><a:bodyPr/>"
+        "<a:p><a:r><a:t>Due Diligence Questionnaire</a:t></a:r></a:p>"
+        "</p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+    )
+    with ZipFile(source) as original, ZipFile(hidden_deck, "w") as updated:
+        for info in original.infolist():
+            data = original.read(info.filename)
+            if info.filename == "ppt/presentation.xml":
+                data = data.replace(
+                    b"</p:sldIdLst>",
+                    b'<p:sldId id="258" r:id="rId3"/></p:sldIdLst>',
+                )
+            elif info.filename == "ppt/_rels/presentation.xml.rels":
+                data = data.replace(
+                    b"</Relationships>",
+                    b'<Relationship Id="rId3" '
+                    b'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" '
+                    b'Target="slides/slide3.xml"/></Relationships>',
+                )
+            updated.writestr(info, data)
+        updated.writestr("ppt/slides/slide3.xml", hidden_slide)
+
+    def _run_deck(name: str, deck_source: Path) -> Path:
+        payload = json.loads(Path(_BUNDLE).read_text(encoding="utf-8"))
+        payload["files"] = [
+            {
+                "file_name": "harborline_strategy_review.pptx",
+                "role": "primary",
+                "source_ref": "email:pptx-primary",
+            },
+            *[
+                entry
+                for entry in payload["files"]
+                if entry["file_name"] == "summit_arc_track_record.xlsx"
+            ],
+        ]
+        bundle_root = tmp_path / f"{name}-bundle"
+        bundle_root.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(deck_source, bundle_root / "harborline_strategy_review.pptx")
+        shutil.copyfile(
+            _production_fixture("summit_arc_track_record.xlsx"),
+            bundle_root / "summit_arc_track_record.xlsx",
+        )
+        bundle_path = bundle_root / f"{name}.json"
+        bundle_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        out_dir = tmp_path / f"{name}-out"
+        assert main([str(bundle_path), "--out", str(out_dir)]) == 0
+        return out_dir
+
+    baseline_out = _run_deck("baseline", source)
+    hidden_out = _run_deck("hidden", hidden_deck)
+
+    for artifact in ("threshold-summary.json", "validation-queue.json"):
+        baseline_payload = json.loads((baseline_out / artifact).read_text(encoding="utf-8"))
+        hidden_payload = json.loads((hidden_out / artifact).read_text(encoding="utf-8"))
+        assert hidden_payload == baseline_payload
+
+
 def _write_harborline_deck_with_management_fee_line(target: Path, fee_line: str) -> None:
     source = _FIXTURE_EXTRACTION / "harborline_strategy_review.pptx"
     with ZipFile(source) as original, ZipFile(target, "w") as updated:

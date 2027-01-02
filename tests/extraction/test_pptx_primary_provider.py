@@ -302,6 +302,131 @@ def test_visible_text_joins_split_runs_for_classifier_cues() -> None:
     assert classify_doc_type(visible) is DocumentType.DDQ
 
 
+@pytest.mark.parametrize("show_attr", ['show="0"', 'show="false"'])
+def test_visible_text_and_extract_ignore_hidden_slides(show_attr: str) -> None:
+    from inv_man_intake.extraction.service import visible_text_from_pptx_slides
+
+    hidden_slide = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<p:sld {show_attr} xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+        "<p:cSld><p:spTree><p:sp><p:txBody><a:bodyPr/>"
+        "<a:p><a:r><a:t>Due Diligence Questionnaire</a:t></a:r></a:p>"
+        "<a:p><a:r><a:t>Management Fee: 9.99%</a:t></a:r></a:p>"
+        "</p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+    )
+    visible_slide = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<p:sld show="1" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+        "<p:cSld><p:spTree><p:sp><p:txBody><a:bodyPr/>"
+        "<a:p><a:r><a:t>Portfolio Overview</a:t></a:r></a:p>"
+        "<a:p><a:r><a:t>Management Fee: 1.25%</a:t></a:r></a:p>"
+        "</p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+    )
+    presentation = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId2"/></p:sldIdLst>'
+        "</p:presentation>"
+    )
+    rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" '
+        'Target="slides/slide1.xml"/>'
+        '<Relationship Id="rId2" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" '
+        'Target="slides/slide2.xml"/>'
+        "</Relationships>"
+    )
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("ppt/presentation.xml", presentation)
+        archive.writestr("ppt/_rels/presentation.xml.rels", rels)
+        archive.writestr("ppt/slides/slide1.xml", hidden_slide)
+        archive.writestr("ppt/slides/slide2.xml", visible_slide)
+    content = buffer.getvalue()
+
+    ordered = PptxPrimaryExtractionProvider.ordered_slides(content)
+    assert [(slide.position, slide.hidden) for slide in ordered] == [(1, True), (2, False)]
+
+    visible = visible_text_from_pptx(content)
+    assert visible == visible_text_from_pptx_slides(ordered)
+    assert "Due Diligence Questionnaire" not in visible
+    assert "Portfolio Overview" in visible
+    assert classify_doc_type(visible) is DocumentType.UNKNOWN
+
+    extracted = PptxPrimaryExtractionProvider().extract("doc_hidden_slide", content)
+    fields = {field.key: field for field in extracted.fields}
+    assert fields["terms.management_fee"].value == "1.25%"
+    assert fields["terms.management_fee"].source_page == 2
+
+
+@pytest.mark.parametrize("show_attr", ['show="0"', 'show="false"'])
+def test_hidden_slide_excludes_monthly_returns_and_fee_schedule_suppression(show_attr: str) -> None:
+    hidden_slide = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<p:sld {show_attr} xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+        "<p:cSld><p:spTree><p:sp><p:txBody><a:bodyPr/>"
+        "<a:p><a:r><a:t>MONTHLY_RETURN as_of=2024-01-31 value=0.05 frequency=monthly</a:t></a:r></a:p>"
+        "<a:p><a:r><a:t>MONTHLY_RETURN as_of=2024-01-31 value=2% frequency=monthly</a:t></a:r></a:p>"
+        "<a:p><a:r><a:t>"
+        "Management Fee: 2.00% during the Commitment Period and 1.50% thereafter"
+        "</a:t></a:r></a:p>"
+        "</p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+    )
+    visible_slide = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+        "<p:cSld><p:spTree><p:sp><p:txBody><a:bodyPr/>"
+        "<a:p><a:r><a:t>MONTHLY_RETURN as_of=2024-02-29 value=0.01 frequency=monthly</a:t></a:r></a:p>"
+        "<a:p><a:r><a:t>Management Fee: 1.25%</a:t></a:r></a:p>"
+        "</p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+    )
+    presentation = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId2"/></p:sldIdLst>'
+        "</p:presentation>"
+    )
+    rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" '
+        'Target="slides/slide1.xml"/>'
+        '<Relationship Id="rId2" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" '
+        'Target="slides/slide2.xml"/>'
+        "</Relationships>"
+    )
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("ppt/presentation.xml", presentation)
+        archive.writestr("ppt/_rels/presentation.xml.rels", rels)
+        archive.writestr("ppt/slides/slide1.xml", hidden_slide)
+        archive.writestr("ppt/slides/slide2.xml", visible_slide)
+    content = buffer.getvalue()
+
+    provider = PptxPrimaryExtractionProvider()
+    returns = read_pptx_monthly_return_rows("doc_hidden_returns", content)
+    assert returns is not None
+    assert [(row.as_of, row.value, row.source_page) for row in returns.rows] == [
+        ("2024-02-29", 0.01, 2)
+    ]
+    assert returns.unsupported_lines == ()
+
+    extracted = provider.extract("doc_hidden_returns", content)
+    fee_fields = [field for field in extracted.fields if field.key == "terms.management_fee"]
+    assert [(field.value, field.source_page) for field in fee_fields] == [("1.25%", 2)]
+
+
 def test_pptx_primary_provider_rejects_bare_zip_without_presentation_part() -> None:
     provider = PptxPrimaryExtractionProvider()
     buffer = io.BytesIO()
