@@ -33,10 +33,11 @@ EXPECTED_V1_LAUNCH_ASSET_CLASSES = (
     "credit_relative_value",
     "activist",
 )
-_SCORING_WEIGHTS_RUNBOOK = (
-    Path(__file__).resolve().parents[2] / "docs" / "runbooks" / "scoring_weights.md"
-)
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_SCORING_WEIGHTS_RUNBOOK = _REPO_ROOT / "docs" / "runbooks" / "scoring_weights.md"
+_PLAN_V1_DOC = _REPO_ROOT / "docs" / "INV_MAN_INTAKE_PLAN_V1.md"
 _BACKTICK_RE = re.compile(r"`([^`]+)`")
+_RATIONALE_TOKEN_RE = re.compile(r"`([a-z_]+)`|\((\d+\.\d+)(?: each)?\)")
 
 
 def _write_weight_file(
@@ -441,24 +442,73 @@ def _parse_runbook_launch_classes(text: str) -> tuple[str, ...]:
     raise AssertionError(f"Line starting with {prefix!r} not found in {_SCORING_WEIGHTS_RUNBOOK}")
 
 
-def _parse_runbook_rationale_classes(text: str) -> tuple[str, ...]:
+def _parse_runbook_rationale_entries(text: str) -> dict[str, str]:
     section = _extract_markdown_section(text, "## Default rationale (v1)")
-    return tuple(re.findall(r"^- `([a-z0-9_]+)`:", section, re.MULTILINE))
-
-
-def _parse_runbook_aliases(text: str) -> dict[str, str]:
-    section = _extract_markdown_section(text, "## Accepted inbound aliases")
-    aliases: dict[str, str] = {}
+    entries: dict[str, str] = {}
     for line in section.splitlines():
-        if not line.startswith("- ") or "->" not in line:
+        match = re.match(r"^- `([a-z0-9_]+)`:\s*(.+)$", line)
+        if match:
+            asset_class, body = match.groups()
+            assert asset_class not in entries, f"Duplicate rationale entry for {asset_class}"
+            entries[asset_class] = body
+    return entries
+
+
+def _parse_runbook_rationale_classes(text: str) -> tuple[str, ...]:
+    return tuple(_parse_runbook_rationale_entries(text))
+
+
+def _parse_alias_entries(entries: list[str]) -> dict[str, str]:
+    aliases: dict[str, str] = {}
+    for entry in entries:
+        if "->" not in entry:
             continue
-        lhs, rhs = line[2:].split("->", maxsplit=1)
+        lhs, rhs = entry.split("->", maxsplit=1)
         targets = _BACKTICK_RE.findall(rhs)
-        assert len(targets) == 1, f"Expected one canonical target on alias line: {line!r}"
+        assert len(targets) == 1, f"Expected one canonical target on alias line: {entry!r}"
         canonical = targets[0]
         for alias in _BACKTICK_RE.findall(lhs):
             aliases[alias] = canonical
     return aliases
+
+
+def _parse_runbook_aliases(text: str) -> dict[str, str]:
+    section = _extract_markdown_section(text, "## Accepted inbound aliases")
+    entries = [line[2:] for line in section.splitlines() if line.startswith("- ")]
+    return _parse_alias_entries(entries)
+
+
+def _parse_indented_bullets(text: str, header_prefix: str) -> list[str]:
+    lines = text.splitlines()
+    for idx, line in enumerate(lines):
+        if line.strip().startswith(header_prefix):
+            items: list[str] = []
+            for child in lines[idx + 1 :]:
+                if child.startswith("  - "):
+                    items.append(child[4:])
+                elif child.strip():
+                    break
+            return items
+    raise AssertionError(f"Header starting with {header_prefix!r} not found")
+
+
+def _parse_rationale_component_weights(body: str) -> tuple[tuple[str, ...], dict[str, float]]:
+    ordered_components: list[str] = []
+    pending_components: list[str] = []
+    weights: dict[str, float] = {}
+    for component, weight_text in _RATIONALE_TOKEN_RE.findall(body):
+        if component:
+            assert component in COMPONENT_NAMES, f"Unexpected component {component!r} in rationale"
+            ordered_components.append(component)
+            pending_components.append(component)
+        else:
+            assert pending_components, f"Weight ({weight_text}) without preceding component"
+            weight_value = float(weight_text)
+            for name in pending_components:
+                weights[name] = weight_value
+            pending_components.clear()
+    assert not pending_components, f"Components missing numeric weights: {pending_components}"
+    return tuple(ordered_components), weights
 
 
 def test_scoring_weights_runbook_lists_all_launch_asset_classes() -> None:
@@ -482,3 +532,52 @@ def test_scoring_weights_runbook_aliases_match_registry() -> None:
     assert documented_aliases["multi_strategy"] == "multi_strat"
     assert "multi_strategy" not in _parse_runbook_launch_classes(runbook_text)
     assert "multi_strategy" not in _parse_runbook_rationale_classes(runbook_text)
+
+
+def test_scoring_weights_runbook_rationales_agree_with_toml_weights() -> None:
+    """Each launch class rationale in the runbook must match its TOML weights and ordering."""
+    runbook_text = _SCORING_WEIGHTS_RUNBOOK.read_text(encoding="utf-8")
+    rationale_entries = _parse_runbook_rationale_entries(runbook_text)
+    registry = load_weight_registry()
+
+    assert tuple(rationale_entries) == LAUNCH_ASSET_CLASSES
+    for asset_class, body in rationale_entries.items():
+        ordered_components, documented_weights = _parse_rationale_component_weights(body)
+        toml_weights = registry[asset_class].weights
+
+        assert len(ordered_components) == len(COMPONENT_NAMES)
+        assert set(documented_weights) == set(COMPONENT_NAMES)
+        for component in COMPONENT_NAMES:
+            assert documented_weights[component] == pytest.approx(toml_weights[component])
+
+        ordered_values = [toml_weights[component] for component in ordered_components]
+        assert ordered_values == sorted(ordered_values, reverse=True), (
+            f"{asset_class} rationale component order {ordered_components} does not match "
+            f"descending TOML weights {dict(toml_weights)}"
+        )
+
+
+def test_scoring_weights_runbook_matches_v1_plan_keys_and_aliases() -> None:
+    """Runbook keys and aliases must match docs/INV_MAN_INTAKE_PLAN_V1.md, with multi_strategy only as an alias."""
+    runbook_text = _SCORING_WEIGHTS_RUNBOOK.read_text(encoding="utf-8")
+    plan_text = _PLAN_V1_DOC.read_text(encoding="utf-8")
+
+    plan_keys = tuple(
+        _BACKTICK_RE.findall(item)[0]
+        for item in _parse_indented_bullets(
+            plan_text, "- Canonical launch asset-class keys for v1 scoring:"
+        )
+    )
+    plan_aliases = _parse_alias_entries(
+        _parse_indented_bullets(
+            plan_text, "- Accepted inbound aliases (normalized before scoring):"
+        )
+    )
+
+    assert _parse_runbook_launch_classes(runbook_text) == plan_keys == LAUNCH_ASSET_CLASSES
+    assert _parse_runbook_aliases(runbook_text) == plan_aliases == dict(ASSET_CLASS_ALIASES)
+
+    alias_section = _extract_markdown_section(runbook_text, "## Accepted inbound aliases")
+    non_alias_text = runbook_text.replace(alias_section, "")
+    assert "multi_strategy" not in non_alias_text
+    assert "real_assets" not in runbook_text
