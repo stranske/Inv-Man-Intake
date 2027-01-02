@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from io import BytesIO
 from pathlib import Path
 
@@ -117,6 +119,79 @@ def _assert_annual_run(out_dir: Path) -> None:
 @pytest.mark.usefixtures("local_pdf_extraction")
 def test_december_reports_give_three_calendar_year_net_returns(tmp_path: Path) -> None:
     _assert_annual_run(tmp_path)
+
+
+@pytest.mark.usefixtures("local_pdf_extraction")
+@pytest.mark.parametrize(
+    "frequency_order", [("M", "A"), ("A", "M")], ids=["monthly-first", "annual-first"]
+)
+def test_durable_ingest_reads_both_return_frequencies_from_the_same_report(
+    tmp_path: Path, frequency_order: tuple[str, str]
+) -> None:
+    bundle = json.loads(_BUNDLE.read_text(encoding="utf-8"))
+    entry = bundle["files"][-1]
+    filename = entry["file_name"]
+    shutil.copyfile(_FIXTURES / filename, tmp_path / filename)
+    registry_db = tmp_path / "registry.sqlite"
+    store_root = tmp_path / "document-store"
+    version_date = bundle["metadata"]["version_date"]
+    expected_returns = {"M": 0.06, "A": 17.85}
+
+    facts = []
+    for day, frequency in enumerate(frequency_order, start=23):
+        bundle_path = tmp_path / f"bundle-{frequency}.json"
+        bundle_path.write_text(
+            json.dumps(
+                {
+                    **bundle,
+                    "package_id": f"december-{frequency}",
+                    "metadata": {
+                        **bundle["metadata"],
+                        "received_at": f"2026-12-{day}T00:00:00Z",
+                    },
+                    "files": [
+                        {
+                            **entry,
+                            "return_frequency": frequency,
+                            "source_ref": f"mail:december-{frequency}",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = run_pipeline(
+            bundle_path,
+            output_dir=tmp_path / frequency,
+            registry_db=registry_db,
+            document_store_root=store_root,
+        )
+        assert result.inputs["document_ids"] == [f"december-{frequency}:doc:0"]
+        (fact,) = [item for item in result.facts if item["ontology_key"] == "perf.period_return"]
+        assert fact["frequency"] == frequency
+        assert fact["period_end"] == "2025-12-31"
+        reported = expected_returns[frequency]
+        assert fact["as_reported_value"] == reported
+        facts.append(fact)
+
+    assert facts[0]["document_id"] == facts[1]["document_id"]
+    assert facts[0]["variable_id"] != facts[1]["variable_id"]
+    source_hash = facts[0]["evidence"]["source_id"]
+    with closing(sqlite3.connect(registry_db)) as connection:
+        documents = connection.execute(
+            "SELECT document_id, file_hash, version_date, received_at, source_ref "
+            "FROM documents ORDER BY received_at"
+        ).fetchall()
+    assert documents == [
+        (
+            f"december-{frequency}:doc:0",
+            source_hash,
+            version_date,
+            f"2026-12-{day}T00:00:00+00:00",
+            f"mail:december-{frequency}",
+        )
+        for day, frequency in enumerate(frequency_order, start=23)
+    ]
 
 
 @pytest.mark.usefixtures("local_pdf_extraction")
