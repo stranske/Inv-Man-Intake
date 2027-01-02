@@ -1987,7 +1987,8 @@ _PDF_ANNUAL_RETURN_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
 )
 _DECK_PERIOD_END_RE = re.compile(
     r"\b(?:(?:performance|returns?)[ \t]+)?"
-    r"(?:as[ \t]+of|(?:period|year|12[ \t]+months)[ \t]+end(?:ed|ing)?)[ \t]*:?[ \t]*"
+    r"(?:as[ \t]+of|(?:period|(?:calendar[ \t]+)?year|12[ \t]+months|12-month[ \t]+period)"
+    r"[ \t]+end(?:ed|ing)?)[ \t]*:?[ \t]*"
     r"(\d{4}-\d{2}-\d{2}|[A-Za-z]+[ \t]+\d{1,2},?[ \t]+\d{4}|\d{4})\b",
     re.IGNORECASE,
 )
