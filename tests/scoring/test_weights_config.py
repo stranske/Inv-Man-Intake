@@ -468,6 +468,7 @@ def _parse_alias_entries(entries: list[str]) -> dict[str, str]:
         assert len(targets) == 1, f"Expected one canonical target on alias line: {entry!r}"
         canonical = targets[0]
         for alias in _BACKTICK_RE.findall(lhs):
+            assert alias not in aliases, f"Duplicate alias entry for {alias!r}"
             aliases[alias] = canonical
     return aliases
 
