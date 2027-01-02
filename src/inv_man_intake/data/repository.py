@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from typing import Any, TypeVar
 
+from inv_man_intake.data.migrations.core_schema import upgrade_document_registration_schema
 from inv_man_intake.data.migrations.document_intake_lineage import (
     ensure_document_intake_lineage_columns,
 )
@@ -110,6 +111,7 @@ class CoreRepository:
             self._connection.execute("ALTER TABLE funds ADD COLUMN aliases_json TEXT")
         ensure_document_intake_lineage_columns(self._connection)
         self._maybe_commit()
+        upgrade_document_registration_schema(self._connection)
 
     def create_firm(self, firm: Firm) -> None:
         self._connection.execute(
