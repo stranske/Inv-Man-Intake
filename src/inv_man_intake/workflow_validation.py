@@ -6,7 +6,9 @@ import contextlib
 import hashlib
 import json
 import os
+import stat
 import tempfile
+import threading
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
@@ -314,9 +316,36 @@ def write_validation_queue(path: Path, items: Iterable[ValidationQueueItem]) -> 
     _atomic_write_text(path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
 
 
+_UMASK_LOCK = threading.Lock()
+
+
+def _current_umask() -> int:
+    """Return the process umask without racing other threads."""
+    try:
+        for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
+            if line.startswith("Umask:"):
+                return int(line.split(":", 1)[1].strip(), 8)
+    except OSError:
+        pass
+    with _UMASK_LOCK:
+        previous = os.umask(0o077)
+        os.umask(previous)
+    return previous
+
+
+def _target_file_mode(path: Path) -> int:
+    """Preserve an existing file's mode bits, or apply the current umask for a new file."""
+    try:
+        existing_stat = os.stat(path)
+    except FileNotFoundError:
+        return 0o666 & ~_current_umask()
+    return stat.S_IMODE(existing_stat.st_mode) & 0o777
+
+
 def _atomic_write_text(path: Path, content: str) -> None:
     """Write text to a sibling temporary file, fsync, and atomically replace ``path``."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    target_mode = _target_file_mode(path) if hasattr(os, "fchmod") else None
     fd, tmp_name = tempfile.mkstemp(
         dir=path.parent,
         prefix=f".{path.name}.",
@@ -325,6 +354,8 @@ def _atomic_write_text(path: Path, content: str) -> None:
     tmp_path = Path(tmp_name)
     closed = False
     try:
+        if target_mode is not None:
+            os.fchmod(fd, target_mode)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             closed = True
             handle.write(content)

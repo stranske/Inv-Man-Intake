@@ -15,8 +15,10 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import json
 import os
+import stat
 import sys
 import threading
 from collections.abc import Iterator, Sequence
@@ -332,7 +334,7 @@ def _commit_item_mutation(
     original_item: ValidationQueueItem,
     new_item: ValidationQueueItem,
 ) -> None:
-    with _review_queue_lock(review_path) as target_path:
+    with _review_queue_lock(source_path=source_path, review_path=review_path) as target_path:
         _reject_review_targets_source(source_path=source_path, review_path=target_path)
         current_bytes, current_items = _read_review_snapshot(target_path)
         if current_bytes == snapshot_bytes:
@@ -356,12 +358,26 @@ def _commit_item_mutation(
         write_validation_queue(target_path, updated)
 
 
+def _lock_path_for(resolved_review: Path) -> Path:
+    return resolved_review.parent / f".{resolved_review.name}.lock"
+
+
 @contextlib.contextmanager
-def _review_queue_lock(review_path: Path) -> Iterator[Path]:
+def _review_queue_lock(*, source_path: Path, review_path: Path) -> Iterator[Path]:
     resolved = review_path.resolve()
+    lock_path = _lock_path_for(resolved)
+    _reject_path_targets_source(
+        source_path=source_path,
+        target_path=resolved,
+        message="review path must not resolve to the source validation queue file",
+    )
+    _reject_path_targets_source(
+        source_path=source_path,
+        target_path=lock_path,
+        message="review lock path must not resolve to the source validation queue file",
+    )
     resolved.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = resolved.parent / f".{resolved.name}.lock"
-    with _process_path_lock(resolved), _file_lock(lock_path):
+    with _process_path_lock(resolved), _file_lock(lock_path, target_path=resolved):
         yield resolved
 
 
@@ -395,10 +411,39 @@ def _process_path_lock(lock_key: Path) -> Iterator[None]:
                 _PROCESS_LOCKS.pop(lock_key, None)
 
 
+def _sync_lock_mode(fd: int, *, target_path: Path) -> None:
+    """Keep a lock file we own at least as openable as the review file it coordinates."""
+    if not hasattr(os, "fchmod"):  # pragma: no cover
+        return
+    try:
+        target_rw = stat.S_IMODE(os.stat(target_path).st_mode) & 0o666
+        fd_mode = stat.S_IMODE(os.fstat(fd).st_mode) & 0o777
+    except OSError:
+        return
+    desired_mode = fd_mode | target_rw
+    if desired_mode != fd_mode:
+        with contextlib.suppress(OSError):
+            os.fchmod(fd, desired_mode)
+
+
+def _open_posix_lock_fd(lock_path: Path, *, target_path: Path) -> int | None:
+    """Open or create a POSIX lock file without breaking multi-user contention."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | nofollow, 0o666)
+    except PermissionError:
+        try:
+            return os.open(lock_path, os.O_RDONLY | nofollow)
+        except FileNotFoundError:
+            return None
+    _sync_lock_mode(fd, target_path=target_path)
+    return fd
+
+
 @contextlib.contextmanager
-def _file_lock(lock_path: Path) -> Iterator[None]:
+def _file_lock(lock_path: Path, *, target_path: Path) -> Iterator[None]:
     if sys.platform == "win32":  # pragma: no cover
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
         try:
             os.lseek(fd, 0, os.SEEK_SET)
             msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
@@ -414,12 +459,19 @@ def _file_lock(lock_path: Path) -> Iterator[None]:
                 lock_path.unlink()
         return
 
+    missing_after_eperm = 0
     while True:
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        fd = _open_posix_lock_fd(lock_path, target_path=target_path)
+        if fd is None:
+            missing_after_eperm += 1
+            if missing_after_eperm > 3 or not os.access(lock_path.parent, os.W_OK):
+                raise PermissionError(errno.EACCES, "Permission denied", str(lock_path))
+            continue
+        missing_after_eperm = 0
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             try:
-                path_stat = os.stat(lock_path)
+                path_stat = os.lstat(lock_path)
             except FileNotFoundError:
                 os.close(fd)
                 continue
@@ -466,15 +518,37 @@ def _require_review_aligned_with_source(
             raise ValueError("review file does not match the source validation queue")
 
 
-def _reject_review_targets_source(*, source_path: Path, review_path: Path) -> None:
+def _reject_path_targets_source(
+    *,
+    source_path: Path,
+    target_path: Path,
+    message: str,
+) -> None:
     try:
-        same_path = source_path.resolve() == review_path.resolve()
+        same_path = source_path.resolve() == target_path.resolve()
     except OSError as exc:
         raise ValueError(f"cannot resolve queue paths: {exc}") from exc
     if same_path:
-        raise ValueError("review path must not resolve to the source validation queue file")
-    if source_path.is_file() and review_path.is_file() and source_path.samefile(review_path):
-        raise ValueError("review path must not resolve to the source validation queue file")
+        raise ValueError(message)
+    if source_path.exists() and target_path.exists() and source_path.samefile(target_path):
+        raise ValueError(message)
+
+
+def _reject_review_targets_source(*, source_path: Path, review_path: Path) -> None:
+    _reject_path_targets_source(
+        source_path=source_path,
+        target_path=review_path,
+        message="review path must not resolve to the source validation queue file",
+    )
+    try:
+        lock_path = _lock_path_for(review_path.resolve())
+    except OSError as exc:
+        raise ValueError(f"cannot resolve queue paths: {exc}") from exc
+    _reject_path_targets_source(
+        source_path=source_path,
+        target_path=lock_path,
+        message="review lock path must not resolve to the source validation queue file",
+    )
 
 
 def _item_by_id(items: Sequence[ValidationQueueItem], item_id: str) -> ValidationQueueItem:

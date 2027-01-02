@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 import threading
@@ -1068,3 +1069,195 @@ def test_queue_cli_transition_enospc_returns_error_and_preserves_prior_review(
         "review-queue.json",
         "validation-queue.json",
     ]
+
+
+def test_queue_cli_rejects_lock_path_colliding_with_source_queue(tmp_path: Path) -> None:
+    """A derived review lock path that identifies the source queue must be rejected."""
+    item_1 = create_queue_item(
+        item_id="validation:lock-1",
+        package_id="pkg-lock",
+        escalation_reason="operator_confirmation_required",
+    )
+
+    # 1. Source queue named after the review file's lock path.
+    direct_dir = tmp_path / "direct"
+    direct_source = direct_dir / ".review.json.lock"
+    direct_review = direct_dir / "review.json"
+    write_validation_queue(direct_source, [item_1])
+    direct_source_bytes = direct_source.read_bytes()
+
+    direct_claim = _run_queue(
+        [
+            "claim",
+            "--queue",
+            str(direct_source),
+            "--review",
+            str(direct_review),
+            "--item-id",
+            item_1.item_id,
+            "--analyst-id",
+            "analyst-1",
+        ]
+    )
+    assert direct_claim.returncode == 1
+    assert "lock path" in direct_claim.stderr
+    assert direct_source.exists()
+    assert direct_source.read_bytes() == direct_source_bytes
+    assert not direct_review.exists()
+
+    # 2. Hardlink at the derived lock path pointing to the source queue.
+    hl_dir = tmp_path / "hardlink"
+    hl_source = hl_dir / "validation-queue.json"
+    hl_review = hl_dir / "review.json"
+    write_validation_queue(hl_source, [item_1])
+    hl_source_bytes = hl_source.read_bytes()
+    os.link(hl_source, hl_dir / ".review.json.lock")
+
+    hl_claim = _run_queue(
+        [
+            "claim",
+            "--queue",
+            str(hl_source),
+            "--review",
+            str(hl_review),
+            "--item-id",
+            item_1.item_id,
+            "--analyst-id",
+            "analyst-1",
+        ]
+    )
+    assert hl_claim.returncode == 1
+    assert "lock path" in hl_claim.stderr
+    assert hl_source.read_bytes() == hl_source_bytes
+    assert not hl_review.exists()
+
+    # 3. Symlink at the derived lock path pointing to the source queue during transition.
+    sym_dir = tmp_path / "symlink"
+    sym_source = sym_dir / "validation-queue.json"
+    sym_review = sym_dir / "review.json"
+    write_validation_queue(sym_source, [item_1])
+    sym_source_bytes = sym_source.read_bytes()
+    assert (
+        _run_queue(
+            [
+                "claim",
+                "--queue",
+                str(sym_source),
+                "--review",
+                str(sym_review),
+                "--item-id",
+                item_1.item_id,
+                "--analyst-id",
+                "analyst-1",
+            ]
+        ).returncode
+        == 0
+    )
+    (sym_dir / ".review.json.lock").symlink_to(sym_source)
+    sym_transition = _run_queue(
+        [
+            "transition",
+            "--queue",
+            str(sym_source),
+            "--review",
+            str(sym_review),
+            "--item-id",
+            item_1.item_id,
+            "--analyst-id",
+            "analyst-1",
+            "--to-state",
+            "completed",
+        ]
+    )
+    assert sym_transition.returncode == 1
+    assert "lock path" in sym_transition.stderr
+    assert sym_source.read_bytes() == sym_source_bytes
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes and flock")
+def test_queue_cli_lock_and_review_support_shared_permissions_and_readonly_stale_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lock files respect shared permissions and fall back to O_RDONLY on read-only stale locks."""
+    from inv_man_intake.cli import queue as queue_cli
+
+    source_path, review_path, item_1_id, item_2_id = _write_two_item_source_queue(tmp_path)
+    lock_path = review_path.parent / f".{review_path.name}.lock"
+    observed_lock_modes: list[int] = []
+    orig_write = queue_cli.write_validation_queue
+
+    def record_lock_mode(path: Path, items: Any) -> None:
+        observed_lock_modes.append(stat.S_IMODE(lock_path.stat().st_mode))
+        orig_write(path, items)
+
+    monkeypatch.setattr(queue_cli, "write_validation_queue", record_lock_mode)
+
+    old_umask = os.umask(0o002)
+    try:
+        assert (
+            queue_cli.main(
+                [
+                    "claim",
+                    "--queue",
+                    str(source_path),
+                    "--review",
+                    str(review_path),
+                    "--item-id",
+                    item_1_id,
+                    "--analyst-id",
+                    "analyst-1",
+                ]
+            )
+            == 0
+        )
+        assert observed_lock_modes[-1] == 0o664
+        assert stat.S_IMODE(review_path.stat().st_mode) == 0o664
+
+        # Under a stricter umask, updating a group-writable review preserves 0664 on both lock and review.
+        os.umask(0o022)
+        assert (
+            queue_cli.main(
+                [
+                    "transition",
+                    "--queue",
+                    str(source_path),
+                    "--review",
+                    str(review_path),
+                    "--item-id",
+                    item_1_id,
+                    "--analyst-id",
+                    "analyst-1",
+                    "--to-state",
+                    "completed",
+                ]
+            )
+            == 0
+        )
+        assert observed_lock_modes[-1] == 0o664
+        assert stat.S_IMODE(review_path.stat().st_mode) == 0o664
+    finally:
+        os.umask(old_umask)
+        monkeypatch.undo()
+
+    # A stale read-only lock file (cannot be opened O_RDWR) must not block a subsequent claim.
+    lock_path.write_bytes(b"")
+    os.chmod(lock_path, 0o444)
+    assert (
+        queue_cli.main(
+            [
+                "claim",
+                "--queue",
+                str(source_path),
+                "--review",
+                str(review_path),
+                "--item-id",
+                item_2_id,
+                "--analyst-id",
+                "analyst-2",
+            ]
+        )
+        == 0
+    )
+    assert not lock_path.exists()
+    by_id = {item.item_id: item for item in load_validation_queue(review_path)}
+    assert by_id[item_2_id].owner_id == "analyst-2"

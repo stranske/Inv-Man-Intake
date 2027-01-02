@@ -6,6 +6,8 @@ import errno
 import io
 import json
 import os
+import stat
+import sys
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
@@ -544,3 +546,37 @@ def test_queue_writer_preserves_prior_review_and_cleans_temp_on_replace_failure(
     assert file.read_bytes() == original_bytes
     assert load_validation_queue(file) == (claimed,)
     assert list(tmp_path.iterdir()) == [file]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file mode bits")
+def test_queue_writer_preserves_existing_permissions_and_applies_umask(tmp_path: Path) -> None:
+    """Atomic saves must follow umask for new files and preserve existing file modes."""
+    item = create_queue_item(
+        item_id=queue_replay_key("pkg", "low_coverage"),
+        package_id="pkg",
+        escalation_reason="low_coverage",
+    )
+    claimed = claim_for_analyst_triage(item, analyst_id="analyst-1")
+    completed = transition_state(
+        claimed,
+        actor_id="analyst-1",
+        actor_role="analyst",
+        to_state="completed",
+    )
+    file = tmp_path / "review-queue.json"
+
+    old_umask = os.umask(0o002)
+    try:
+        write_validation_queue(file, [item])
+        assert stat.S_IMODE(file.stat().st_mode) == 0o664
+
+        os.umask(0o077)
+        write_validation_queue(file, [claimed])
+        assert stat.S_IMODE(file.stat().st_mode) == 0o664
+
+        os.chmod(file, 0o600)
+        os.umask(0o002)
+        write_validation_queue(file, [completed])
+        assert stat.S_IMODE(file.stat().st_mode) == 0o600
+    finally:
+        os.umask(old_umask)
