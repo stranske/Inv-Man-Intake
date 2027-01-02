@@ -43,6 +43,7 @@ def test_core_migration_docs_match_tables_relationships_and_indexes() -> None:
 
     assert "`funds.firm_id` -> `firms.firm_id`" in doc_text
     assert "`documents.fund_id` -> `funds.fund_id`" in doc_text
+    assert "`(fund_id, file_hash, version_date)`" in doc_text
     assert "Separate packages can register the same file version" in doc_text
     assert "`(fund_id, file_hash, version_date)` is not unique" in doc_text
     assert "Migration 0004 removes the former unique constraint" in doc_text
