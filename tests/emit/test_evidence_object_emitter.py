@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import io
 import json
+import zipfile
 from pathlib import Path
 from typing import Any
+from xml.sax.saxutils import escape
 
 import pytest
 from jsonschema import Draft202012Validator
 from tests.conftest import stage_headless_reference_bundle
 
 from inv_man_intake.emit.evidence_objects import build_evidence_objects
+from inv_man_intake.emit.fact_file import build_management_fee_fact, management_fee_variable_id
 from inv_man_intake.emit.validate_evidence import Report, _load_emitted_evidence, validate_envelope
 from inv_man_intake.emit.validate_evidence import main as validate_run_contract
 from inv_man_intake.extraction.providers.pptx_primary import PptxPrimaryExtractionProvider
@@ -202,6 +206,219 @@ def _evidence_objects_by_id(output_dir: Path) -> dict[str, dict[str, Any]]:
         payload = json.loads(path.read_text(encoding="utf-8"))
         by_id[str(payload["evidence_id"])] = payload
     return by_id
+
+
+def _build_pptx_bytes(slides: list[tuple[str, ...]]) -> bytes:
+    slide_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide"
+    slide_ids: list[str] = []
+    rels: list[str] = []
+    slide_xmls: list[tuple[str, str]] = []
+    for index, lines in enumerate(slides, start=1):
+        rel_id = f"rId{index}"
+        slide_ids.append(f'<p:sldId id="{255 + index}" r:id="{rel_id}"/>')
+        rels.append(
+            f'<Relationship Id="{rel_id}" Type="{slide_type}" Target="slides/slide{index}.xml"/>'
+        )
+        paragraphs = "".join(f"<a:p><a:r><a:t>{escape(line)}</a:t></a:r></a:p>" for line in lines)
+        slide_xmls.append(
+            (
+                f"ppt/slides/slide{index}.xml",
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+                'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+                f"<p:cSld><p:spTree><p:sp><p:txBody><a:bodyPr/>{paragraphs}</p:txBody></p:sp>"
+                "</p:spTree></p:cSld></p:sld>",
+            )
+        )
+
+    presentation = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        f"<p:sldIdLst>{''.join(slide_ids)}</p:sldIdLst></p:presentation>"
+    )
+    rels_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        f"{''.join(rels)}</Relationships>"
+    )
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("ppt/presentation.xml", presentation)
+        archive.writestr("ppt/_rels/presentation.xml.rels", rels_xml)
+        for path, xml in slide_xmls:
+            archive.writestr(path, xml)
+    return buffer.getvalue()
+
+
+def _stage_pptx_fee_bundle(tmp_path: Path, *, fee_line: str, package_id: str) -> Path:
+    bundle_dir = tmp_path / "bundle"
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    deck_name = "stepped_fee_deck.pptx"
+    (bundle_dir / deck_name).write_bytes(
+        _build_pptx_bytes(
+            [
+                (
+                    "Strategy asset class: Special Situations Credit",
+                    fee_line,
+                    "Net return 1y: 8.4%",
+                ),
+                ("AUM: $1.2bn",),
+            ]
+        )
+    )
+    bundle_path = bundle_dir / "bundle.json"
+    bundle_path.write_text(
+        json.dumps(
+            {
+                "package_id": package_id,
+                "metadata": {
+                    "firm_id": "firm_summit_arc",
+                    "firm_name": "Summit Arc Partners",
+                    "fund_id": "fund_summit_arc_special_situations",
+                    "fund_name": "Summit Arc Special Situations",
+                    "source_channel": "email",
+                    "received_at": "2026-03-05T12:00:00Z",
+                    "version_date": "2026-03-04",
+                    "file_count": 1,
+                },
+                "files": [
+                    {
+                        "file_name": deck_name,
+                        "role": "investment_presentation",
+                        "content_type": (
+                            "application/vnd.openxmlformats-officedocument"
+                            ".presentationml.presentation"
+                        ),
+                    }
+                ],
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return bundle_path
+
+
+def test_long_management_fee_excerpt_preserves_both_tiers_and_evidence_links(
+    tmp_path: Path,
+) -> None:
+    """Finding 1: a fee tier whose excerpt exceeds 2,000 chars must not be silently dropped."""
+    long_clause = " ".join(f"clause{idx}" for idx in range(320))
+    fee_line = (
+        f"Management Fee: 1.75% during the Commitment Period {long_clause} and 1.25% thereafter"
+    )
+    assert len(fee_line) > 2000
+
+    bundle_path = _stage_pptx_fee_bundle(
+        tmp_path,
+        fee_line=fee_line,
+        package_id="pkg_long_fee_excerpt",
+    )
+    output_dir = tmp_path / "out"
+    run_pipeline(bundle_path, output_dir=output_dir)
+
+    run_payload = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
+    facts_payload = json.loads((output_dir / "facts.json").read_text(encoding="utf-8"))
+    fee_facts = [
+        fact
+        for fact in facts_payload["facts"]
+        if fact["ontology_key"] == "fees.management_fee_rate"
+    ]
+    assert len(fee_facts) == 2
+    by_step = {fact["step"]: fact for fact in fee_facts}
+    assert set(by_step) == {0, 1}
+    assert by_step[0]["value"] == 0.0175
+    assert by_step[1]["value"] == 0.0125
+    assert len(by_step[0]["evidence"]["excerpt"]) == 2000
+
+    evidence_by_id = _evidence_objects_by_id(output_dir)
+    validator = _evidence_validator()
+    fact_ids = {fact["variable_id"] for fact in fee_facts}
+    for fact in fee_facts:
+        embedded = fact["evidence"]
+        validator.validate(embedded)
+        ev_id = str(embedded["evidence_id"])
+        assert ev_id in run_payload["evidence_refs"]
+        standalone = evidence_by_id[ev_id]
+        validator.validate(standalone)
+        assert standalone == embedded
+        assert standalone["fact_ref"] == fact["variable_id"]
+
+    # No standalone var: fact_ref may point to a missing variable_id.
+    for standalone in evidence_by_id.values():
+        if str(standalone["fact_ref"]).startswith("var:"):
+            assert standalone["fact_ref"] in fact_ids
+
+
+def test_non_ascii_management_fee_excerpt_shares_one_evidence_id(tmp_path: Path) -> None:
+    """Finding 2: non-ASCII fee excerpts must hash identically in standalone and embedded records."""
+    fee_line = "Management Fee: 1.75% during the société commitment period and 1.25% thereafter"
+    bundle_path = _stage_pptx_fee_bundle(
+        tmp_path,
+        fee_line=fee_line,
+        package_id="pkg_unicode_fee_excerpt",
+    )
+    output_dir = tmp_path / "out"
+    run_pipeline(bundle_path, output_dir=output_dir)
+
+    run_payload = json.loads((output_dir / "run.json").read_text(encoding="utf-8"))
+    facts_payload = json.loads((output_dir / "facts.json").read_text(encoding="utf-8"))
+    fee_facts = [
+        fact
+        for fact in facts_payload["facts"]
+        if fact["ontology_key"] == "fees.management_fee_rate"
+    ]
+    assert len(fee_facts) == 2
+
+    evidence_by_id = _evidence_objects_by_id(output_dir)
+    step0 = next(fact for fact in fee_facts if fact["step"] == 0)
+    assert "société" in step0["evidence"]["excerpt"]
+
+    for fact in fee_facts:
+        embedded_id = str(fact["evidence"]["evidence_id"])
+        assert embedded_id in run_payload["evidence_refs"]
+        assert embedded_id in evidence_by_id
+        assert evidence_by_id[embedded_id] == fact["evidence"]
+
+
+def test_build_evidence_objects_and_embedded_evidence_agree_on_unicode_and_long_excerpts() -> None:
+    """Unit check: standalone and embedded evidence builders produce identical IDs and excerpts."""
+    file_hash = "c" * 64
+    entity_ref = "fund:unicode_example"
+    var_id = management_fee_variable_id(entity_ref=entity_ref, file_hash=file_hash, step=0)
+    snippet = "1.75% during the société commitment period " + ("x" * 2100)
+    field = {
+        "key": "terms.management_fee",
+        "value": "1.75%",
+        "source_doc_id": "doc_unicode",
+        "source_page": 2,
+        "method": "pptx-primary",
+        "snippet": snippet,
+        "confidence": 0.82,
+        "step": 0,
+        "step_label": "during the société commitment period",
+    }
+    lookup_key = ("terms.management_fee", "doc_unicode", 0, snippet)
+    (standalone,) = build_evidence_objects(
+        [field],
+        document_hashes={"doc_unicode": file_hash},
+        fee_variable_ids={lookup_key: var_id},
+    )
+    fact = build_management_fee_fact(
+        field=field,
+        evidence=standalone,
+        entity_ref=entity_ref,
+        as_of="2026-03-04",
+        file_hash=file_hash,
+        file_name="deck.pptx",
+    )
+    assert fact is not None
+    assert len(standalone["excerpt"]) == 2000
+    assert fact["evidence"] == standalone
+    assert fact["evidence"]["evidence_id"] == standalone["evidence_id"]
 
 
 @_NEEDS_EXTRACTION
