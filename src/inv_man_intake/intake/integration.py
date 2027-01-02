@@ -186,17 +186,23 @@ def register_intake_bundle(
 
     persisted_documents: tuple[DocumentVersionRecord, ...] = ()
     if core_repository is not None and document_store is not None:
-        persisted_documents = _persist_accepted_bundle(
-            core_repository=core_repository,
-            document_store=document_store,
-            content_resolver=content_resolver or deterministic_fixture_content,
-            package_id=record.package_id,
-            firm_id=record.firm_id,
-            fund_id=record.fund_id,
-            document_ids=record.document_ids,
-            metadata=metadata,
-            file_entries=file_entries,
-        )
+        try:
+            persisted_documents = _persist_accepted_bundle(
+                core_repository=core_repository,
+                document_store=document_store,
+                content_resolver=content_resolver or deterministic_fixture_content,
+                package_id=record.package_id,
+                firm_id=record.firm_id,
+                fund_id=record.fund_id,
+                document_ids=record.document_ids,
+                metadata=metadata,
+                file_entries=file_entries,
+            )
+        except BaseException:
+            # Nothing from this package was committed, so a corrected retry must not be
+            # rejected as a duplicate.
+            service.withdraw_package(record.package_id)
+            raise
 
     return IntakeRegistrationResult(
         accepted=True,
@@ -362,70 +368,66 @@ def _persist_accepted_bundle(
     metadata: dict[str, Any],
     file_entries: list[dict[str, Any]],
 ) -> tuple[DocumentVersionRecord, ...]:
+    """Persist every document of a package, or none of them."""
     core_repository.ensure_core_schema()
     received_at = _as_non_empty_str(metadata.get("received_at"))
     source_channel = _as_non_empty_str(metadata.get("source_channel"))
     version_date = _version_date(metadata, received_at)
 
-    resolved_fund_id = fund_id
+    # Resolve content before taking the write lock: resolvers run caller code and file I/O.
+    contents = [content_resolver(entry, package_id) for entry in file_entries]
 
-    version_records: list[DocumentVersionRecord] = []
-    for document_id, entry in zip(document_ids, file_entries, strict=True):
-        file_name = _as_non_empty_str(entry.get("file_name"))
-        intake_source_ref = _as_non_empty_str(entry.get("source_ref")) or None
-        received_page_hint = _optional_received_page_hint(entry.get("received_page_hint"))
-        existing_document = core_repository.get_document(document_id)
-        if existing_document is not None:
-            intake_source_ref, received_page_hint = _merge_document_lineage(
-                existing=existing_document,
-                source_ref=intake_source_ref,
-                received_page_hint=received_page_hint,
-            )
-        document_key = _document_key(fund_id=resolved_fund_id, document_id=document_id)
-        content = content_resolver(entry, package_id)
-        if existing_document is not None:
-            # Validate provenance BEFORE the store write so a rejected re-ingest leaves no orphan
-            # version (#697). create_fingerprint is the same hash source document_store.put uses,
-            # so the prospective file_hash matches what would be stored.
+    def _persist() -> tuple[DocumentVersionRecord, ...]:
+        # Validate every file before the first store write: the store cannot roll back, so a
+        # rejected package must not leave orphan versions (#697).
+        pending: list[tuple[Document, bool]] = []
+        for document_id, entry, content in zip(document_ids, file_entries, contents, strict=True):
+            source_ref = _as_non_empty_str(entry.get("source_ref")) or None
+            received_page_hint = _optional_received_page_hint(entry.get("received_page_hint"))
+            existing = core_repository.get_document(document_id)
+            if existing is not None:
+                source_ref, received_page_hint = _merge_document_lineage(
+                    existing=existing,
+                    source_ref=source_ref,
+                    received_page_hint=received_page_hint,
+                )
+            # Same hash source as document_store.put, so this is the hash that will be stored.
             fingerprint = create_fingerprint(content=content, received_at=received_at)
-            prospective = Document(
+            document = Document(
                 document_id=document_id,
-                fund_id=resolved_fund_id,
-                file_name=file_name,
+                fund_id=fund_id,
+                file_name=_as_non_empty_str(entry.get("file_name")),
                 file_hash=fingerprint.sha256,
                 received_at=fingerprint.received_at,
                 version_date=version_date,
                 source_channel=source_channel,
                 created_at=received_at,
-                source_ref=intake_source_ref,
+                source_ref=source_ref,
                 received_page_hint=received_page_hint,
             )
-            _ensure_document_invariants(existing=existing_document, incoming=prospective)
-        version = document_store.put(
-            document_key=document_key,
-            file_name=file_name,
-            content=content,
-            received_at=received_at,
-        )
-        document = Document(
-            document_id=document_id,
-            fund_id=resolved_fund_id,
-            file_name=file_name,
-            file_hash=version.file_hash,
-            received_at=version.received_at,
-            version_date=version_date,
-            source_channel=source_channel,
-            created_at=received_at,
-            source_ref=intake_source_ref,
-            received_page_hint=received_page_hint,
-        )
-        if existing_document is None:
-            core_repository.create_document(document)
-        else:
-            core_repository.update_document(document)
-        version_records.append(version)
+            if existing is not None:
+                _ensure_document_invariants(existing=existing, incoming=document)
+            pending.append((document, existing is not None))
 
-    return tuple(version_records)
+        version_records: list[DocumentVersionRecord] = []
+        for (document, is_update), content in zip(pending, contents, strict=True):
+            version = document_store.put(
+                document_key=_document_key(fund_id=fund_id, document_id=document.document_id),
+                file_name=document.file_name,
+                content=content,
+                received_at=received_at,
+            )
+            stored = replace(document, file_hash=version.file_hash, received_at=version.received_at)
+            if is_update:
+                core_repository.update_document(stored)
+            else:
+                core_repository.create_document(stored)
+            version_records.append(version)
+        return tuple(version_records)
+
+    # One write transaction covers the lineage reads and all writes, so no other registration
+    # can commit between them and a failure on any file rolls back the whole package.
+    return core_repository.run_write_serialized(_persist)
 
 
 def _as_non_empty_str(value: Any) -> str:

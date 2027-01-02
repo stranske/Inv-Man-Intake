@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 
 import pytest
 
@@ -237,6 +238,36 @@ def test_update_unknown_fund_or_document_raises() -> None:
                 "2026-03-01T09:10:00Z",
             )
         )
+
+
+@pytest.mark.parametrize(
+    ("source_ref", "page_hint"),
+    [("email:other", 3), ("email:first", 4), (None, 3), ("email:first", None)],
+)
+def test_update_document_fills_but_never_replaces_lineage(
+    source_ref: str | None, page_hint: int | None
+) -> None:
+    repo = _repo()
+    repo.create_firm(Firm("firm_1", "Alpha", None, "2026-03-01T09:00:00Z"))
+    repo.create_fund(Fund("fund_1", "firm_1", "Alpha Fund", None, None, "2026-03-01T09:00:00Z"))
+    legacy = Document(
+        "doc_1",
+        "fund_1",
+        "alpha.pdf",
+        "hash_1",
+        "2026-03-01T09:10:00Z",
+        "2026-03-01",
+        "email",
+        "2026-03-01T09:10:00Z",
+    )
+    repo.create_document(legacy)
+    filled = replace(legacy, source_ref="email:first", received_page_hint=3)
+    repo.update_document(filled)
+
+    with pytest.raises(ValueError, match="document_id='doc_1' collision"):
+        repo.update_document(replace(filled, source_ref=source_ref, received_page_hint=page_hint))
+
+    assert repo.get_document("doc_1") == filled
 
 
 def test_list_provenance_rows_returns_empty_when_table_missing() -> None:

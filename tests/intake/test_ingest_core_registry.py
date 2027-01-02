@@ -9,9 +9,9 @@ from pathlib import Path
 import pytest
 
 from inv_man_intake.data.repository import CoreRepository
-from inv_man_intake.intake.integration import register_intake_bundle_file
+from inv_man_intake.intake.integration import register_intake_bundle, register_intake_bundle_file
 from inv_man_intake.intake.service import IngestionService
-from inv_man_intake.storage.document_store import InMemoryDocumentStore
+from inv_man_intake.storage.document_store import DocumentVersionRecord, InMemoryDocumentStore
 
 _FIXTURE_ROOT = Path("tests/fixtures/intake")
 
@@ -705,3 +705,144 @@ def test_rejected_reingest_leaves_document_store_unchanged(tmp_path: Path) -> No
 
     # No orphan version may be left by the rejected re-ingest.
     assert len(store.list_versions(document_key)) == 1
+
+
+def _lineage_bundle(package_id: str, *files: dict[str, object]) -> dict[str, object]:
+    return {
+        "package_id": package_id,
+        "metadata": {
+            "firm_id": "firm_lineage_race",
+            "fund_id": "fund_lineage_race",
+            "firm_name": "Lineage Race Firm",
+            "fund_name": "Lineage Race Fund",
+            "received_at": "2026-03-01T09:00:00Z",
+            "source_channel": "email",
+        },
+        "files": [{"role": "investment_deck", **entry} for entry in files],
+    }
+
+
+def test_overlapping_registration_cannot_replace_committed_lineage(tmp_path: Path) -> None:
+    """A registration that commits while another resolves content keeps its lineage (#1299)."""
+    db_path = tmp_path / "registry.sqlite"
+    store = InMemoryDocumentStore()
+    outer_connection = sqlite3.connect(db_path)
+    inner_connection = sqlite3.connect(db_path)
+    try:
+        outer = CoreRepository(outer_connection)
+        inner = CoreRepository(inner_connection)
+        entry: dict[str, object] = {"file_name": "deck.pdf", "document_id": "legacy_doc"}
+
+        def _content(_entry: dict[str, object], _package_id: str) -> bytes:
+            return b"same deck bytes"
+
+        legacy = register_intake_bundle(
+            _lineage_bundle("pkg_legacy", entry), IngestionService(), outer, store, _content
+        )
+        assert legacy.accepted is True
+
+        def _content_after_rival_commits(_entry: dict[str, object], _package_id: str) -> bytes:
+            rival = register_intake_bundle(
+                _lineage_bundle(
+                    "pkg_rival", {**entry, "source_ref": "email:rival", "received_page_hint": 3}
+                ),
+                IngestionService(),
+                inner,
+                store,
+                _content,
+            )
+            assert rival.accepted is True
+            return b"same deck bytes"
+
+        with pytest.raises(ValueError, match="document_id='legacy_doc' collision: source_ref"):
+            register_intake_bundle(
+                _lineage_bundle(
+                    "pkg_late", {**entry, "source_ref": "email:late", "received_page_hint": 9}
+                ),
+                IngestionService(),
+                outer,
+                store,
+                _content_after_rival_commits,
+            )
+
+        document = outer.get_document("legacy_doc")
+        assert document is not None
+        assert (document.source_ref, document.received_page_hint) == ("email:rival", 3)
+    finally:
+        inner_connection.close()
+        outer_connection.close()
+
+
+def test_conflict_on_later_file_rolls_back_package_and_allows_retry() -> None:
+    """A rejected package leaves no document, version or service record behind (#1299)."""
+    repository, store = _registry()
+    service = IngestionService()
+    first_file: dict[str, object] = {"file_name": "new.pdf", "document_id": "new_doc"}
+    shared: dict[str, object] = {"file_name": "shared.pdf", "document_id": "shared_doc"}
+
+    def _content(entry: dict[str, object], _package_id: str) -> bytes:
+        return str(entry["file_name"]).encode()
+
+    seeded = register_intake_bundle(
+        _lineage_bundle("pkg_seed", {**shared, "source_ref": "email:seed"}),
+        IngestionService(),
+        repository,
+        store,
+        _content,
+    )
+    assert seeded.accepted is True
+
+    with pytest.raises(ValueError, match="document_id='shared_doc' collision: source_ref"):
+        register_intake_bundle(
+            _lineage_bundle("pkg_two", first_file, {**shared, "source_ref": "email:other"}),
+            service,
+            repository,
+            store,
+            _content,
+        )
+
+    assert repository.get_document("new_doc") is None
+    assert store.list_versions("fund_lineage_race/new_doc") == ()
+    for lookup in (
+        lambda: service.get_record("pkg_two"),
+        lambda: service.get_events("pkg_two"),
+        lambda: service.get_record_by_document("new_doc"),
+    ):
+        with pytest.raises(KeyError):
+            lookup()
+
+    retry = register_intake_bundle(
+        _lineage_bundle("pkg_two", first_file, {**shared, "source_ref": "email:seed"}),
+        service,
+        repository,
+        store,
+        _content,
+    )
+    assert retry.accepted is True
+    assert repository.get_document("new_doc") is not None
+
+
+def test_store_failure_on_later_file_rolls_back_registry_rows() -> None:
+    """An error after the first row is written must not commit that row (#1299)."""
+
+    class _FailingStore(InMemoryDocumentStore):
+        def put(
+            self, document_key: str, file_name: str, content: bytes, received_at: str
+        ) -> DocumentVersionRecord:
+            if file_name == "second.pdf":
+                raise OSError("disk full")
+            return super().put(document_key, file_name, content, received_at)
+
+    repository, store = _registry()
+    service = IngestionService()
+    bundle = _lineage_bundle(
+        "pkg_disk",
+        {"file_name": "first.pdf", "document_id": "first_doc"},
+        {"file_name": "second.pdf", "document_id": "second_doc"},
+    )
+
+    with pytest.raises(OSError, match="disk full"):
+        register_intake_bundle(bundle, service, repository, _FailingStore())
+
+    assert repository.get_document("first_doc") is None
+    assert register_intake_bundle(bundle, service, repository, store).accepted is True
