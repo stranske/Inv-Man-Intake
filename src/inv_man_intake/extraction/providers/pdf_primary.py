@@ -21,20 +21,11 @@ _DELIMITER_BYTES = frozenset(b"()<>[]{}/%")
 _INDIRECT_OBJ_RE = re.compile(
     rb"(?:^|[\x00\t\n\x0c\r ])(\d+)\s+(\d+)\s+obj(?=[\x00\t\n\x0c\r <>/\[\(%])"
 )
-_DIRECT_LENGTH_RE = re.compile(rb"/Length\s+(\d+)(?!\s+\d+\s+R\b)")
-_REF_RE = re.compile(rb"(\d+)\s+\d+\s+R\b")
 _EXACT_REF_RE = re.compile(rb"^\s*(\d+)\s+\d+\s+R\s*$")
-_INT_PARAM_RE_CACHE: dict[bytes, re.Pattern[bytes]] = {}
-_TYPE_PAGE_RE = re.compile(rb"/Type\s*/Page(?![A-Za-z0-9_])")
-_TYPE_PAGES_RE = re.compile(rb"/Type\s*/Pages(?![A-Za-z0-9_])")
-_TYPE_CATALOG_RE = re.compile(rb"/Type\s*/Catalog(?![A-Za-z0-9_])")
-_TYPE_OBJSTM_RE = re.compile(rb"/Type\s*/ObjStm(?![A-Za-z0-9_])")
-_SUBTYPE_FORM_RE = re.compile(rb"/Subtype\s*/Form(?![A-Za-z0-9_])")
-_NON_CONTENT_STREAM_RE = re.compile(
-    rb"/(?:Type\s*/(?:Metadata|XRef|ObjStm|EmbeddedFile)"
-    rb"|Subtype\s*/(?:XML|Image|Type1C|CIDFontType0C)"
-    rb"|Length[123]\b)(?![A-Za-z0-9_])"
-)
+_DIRECT_INT_RE = re.compile(rb"^\s*(\d+)\s*$")
+_NON_CONTENT_TYPES = frozenset({b"Metadata", b"XRef", b"ObjStm", b"EmbeddedFile"})
+_NON_CONTENT_SUBTYPES = frozenset({b"XML", b"Image", b"Type1C", b"CIDFontType0C"})
+_NON_CONTENT_LENGTH_KEYS = frozenset({b"Length1", b"Length2", b"Length3"})
 _MAX_DECOMPRESSED_STREAM_BYTES = 20 * 1024 * 1024
 _TJ_SPACE_THRESHOLD = -150.0
 _INVISIBLE_TEXT_RENDER_MODES = frozenset({3, 7})
@@ -50,13 +41,79 @@ class _PdfObject:
     raw_stream: bytes | None
 
 
-def _int_param(data: bytes, key: bytes) -> int | None:
-    pattern = _INT_PARAM_RE_CACHE.get(key)
-    if pattern is None:
-        pattern = re.compile(b"/" + re.escape(key) + rb"\s+(\d+)(?!\s+\d+\s+R\b)")
-        _INT_PARAM_RE_CACHE[key] = pattern
-    match = pattern.search(data)
+def _dict_name(entries: dict[bytes, bytes], key: bytes) -> bytes | None:
+    raw = entries.get(key)
+    if raw is None:
+        return None
+    pos = _skip_ws_and_comments(raw, 0)
+    if pos >= len(raw) or raw[pos] != 0x2F:
+        return None
+    end = _scan_name(raw, pos)
+    return raw[pos + 1 : end]
+
+
+def _dict_int(entries: dict[bytes, bytes], key: bytes) -> int | None:
+    raw = entries.get(key)
+    if raw is None:
+        return None
+    pos = _skip_ws_and_comments(raw, 0)
+    end = pos
+    length = len(raw)
+    while end < length and raw[end] not in _WHITESPACE_BYTES and raw[end] not in _DELIMITER_BYTES:
+        end += 1
+    token = raw[pos:end]
+    if not token.isdigit():
+        return None
+    tail = _skip_ws_and_comments(raw, end)
+    if tail < length:
+        return None
+    match = _DIRECT_INT_RE.match(token)
     return int(match.group(1)) if match is not None else None
+
+
+def _is_non_content_stream_dict(entries: dict[bytes, bytes]) -> bool:
+    if _dict_name(entries, b"Type") in _NON_CONTENT_TYPES:
+        return True
+    if _dict_name(entries, b"Subtype") in _NON_CONTENT_SUBTYPES:
+        return True
+    return any(key in entries for key in _NON_CONTENT_LENGTH_KEYS)
+
+
+def _extract_indirect_refs(data: bytes) -> list[int]:
+    """Extract indirect object reference numbers while skipping PDF comments and strings."""
+
+    refs: list[int] = []
+    pos = 0
+    length = len(data)
+    while pos < length:
+        pos = _skip_ws_and_comments(data, pos)
+        if pos >= length:
+            break
+        byte = data[pos]
+        if byte == 0x5B or byte == 0x5D:  # '[' or ']'
+            pos += 1
+            continue
+        if byte == 0x28:
+            pos = _scan_literal_string(data, pos)
+            continue
+        if data[pos : pos + 2] == b"<<":
+            pos = _scan_dictionary(data, pos)
+            continue
+        if byte == 0x3C:
+            pos = _scan_hex_string(data, pos)
+            continue
+        if byte == 0x2F:
+            pos = _scan_name(data, pos)
+            continue
+        end = _scan_value(data, pos)
+        if end <= pos:
+            pos += 1
+            continue
+        ref_match = _EXACT_REF_RE.match(data[pos:end])
+        if ref_match is not None:
+            refs.append(int(ref_match.group(1)))
+        pos = end
+    return refs
 
 
 def _skip_ws_and_comments(data: bytes, pos: int) -> int:
@@ -355,7 +412,10 @@ def _decode_stream(
                 data = out + tail
             except zlib.error:
                 return None
-            predictor = _int_param(decode_parms_bytes or dict_bytes, b"Predictor")
+            decode_parms_entries = (
+                _parse_top_level_dict(decode_parms_bytes) if decode_parms_bytes else entries
+            )
+            predictor = _dict_int(decode_parms_entries, b"Predictor")
             if predictor is not None and predictor != 1:
                 return None
         else:
@@ -368,11 +428,12 @@ def _unpack_object_stream(obj: _PdfObject, objects: dict[int, _PdfObject]) -> No
 
     if obj.raw_stream is None:
         return
-    count = _int_param(obj.dictionary, b"N")
-    first = _int_param(obj.dictionary, b"First")
+    obj_entries = _parse_top_level_dict(obj.dictionary)
+    count = _dict_int(obj_entries, b"N")
+    first = _dict_int(obj_entries, b"First")
     if count is None or first is None or count <= 0 or first < 0:
         return
-    decoded = _decode_stream(obj.dictionary, obj.raw_stream)
+    decoded = _decode_stream(obj.dictionary, obj.raw_stream, objects=objects)
     if decoded is None or first > len(decoded):
         return
     header_tokens = decoded[:first].split()
@@ -447,9 +508,9 @@ def _parse_pdf_objects(content: bytes) -> dict[int, _PdfObject]:
                     continue
                 raw_stream: bytes | None = None
                 endstream_end: int | None = None
-                length_match = _DIRECT_LENGTH_RE.search(dict_bytes)
-                if length_match is not None:
-                    declared_len = int(length_match.group(1))
+                dict_entries = _parse_top_level_dict(dict_bytes)
+                declared_len = _dict_int(dict_entries, b"Length")
+                if declared_len is not None:
                     candidate_end = stream_start + declared_len
                     if candidate_end <= length:
                         check_pos = candidate_end
@@ -478,7 +539,7 @@ def _parse_pdf_objects(content: bytes) -> dict[int, _PdfObject]:
                     raw_stream=raw_stream,
                 )
                 objects[obj_num] = pdf_obj
-                if _TYPE_OBJSTM_RE.search(dict_bytes):
+                if _dict_name(dict_entries, b"Type") == b"ObjStm":
                     _unpack_object_stream(pdf_obj, objects)
                 next_pos = _skip_ws_and_comments(content, endstream_end)
                 if content[next_pos : next_pos + 6] == b"endobj":
@@ -547,7 +608,7 @@ def _form_xobjects_from_dict(dict_bytes: bytes, objects: dict[int, _PdfObject]) 
         if (
             target is not None
             and target.raw_stream is not None
-            and _SUBTYPE_FORM_RE.search(target.dictionary)
+            and _dict_name(_parse_top_level_dict(target.dictionary), b"Subtype") == b"Form"
         ):
             forms[name] = target.obj_num
     return forms
@@ -573,8 +634,11 @@ def _collect_page_object_numbers(objects: dict[int, _PdfObject]) -> list[int]:
 
     catalog_root: int | None = None
     for obj in objects.values():
-        if obj.dictionary and _TYPE_CATALOG_RE.search(obj.dictionary):
-            pages_raw = _parse_top_level_dict(obj.dictionary).get(b"Pages")
+        if not obj.dictionary:
+            continue
+        entries = _parse_top_level_dict(obj.dictionary)
+        if _dict_name(entries, b"Type") == b"Catalog":
+            pages_raw = entries.get(b"Pages")
             if pages_raw is not None:
                 ref_match = _EXACT_REF_RE.match(pages_raw)
                 if ref_match is not None:
@@ -591,17 +655,19 @@ def _collect_page_object_numbers(objects: dict[int, _PdfObject]) -> list[int]:
         node = objects.get(node_num)
         if node is None or not node.dictionary:
             return
-        if _TYPE_PAGE_RE.search(node.dictionary):
+        node_entries = _parse_top_level_dict(node.dictionary)
+        node_type = _dict_name(node_entries, b"Type")
+        if node_type == b"Page":
             ordered_pages.append(node_num)
             return
-        if _TYPE_PAGES_RE.search(node.dictionary):
-            kids_raw = _parse_top_level_dict(node.dictionary).get(b"Kids")
+        if node_type == b"Pages":
+            kids_raw = node_entries.get(b"Kids")
             if kids_raw is None:
                 return
             kids_target = _resolve_ref(kids_raw, objects)
             kids_bytes = kids_target.body if kids_target is not None else kids_raw
-            for ref_match in _REF_RE.finditer(kids_bytes):
-                walk(int(ref_match.group(1)))
+            for kid_num in _extract_indirect_refs(kids_bytes):
+                walk(kid_num)
 
     if catalog_root is not None:
         walk(catalog_root)
@@ -612,7 +678,7 @@ def _collect_page_object_numbers(objects: dict[int, _PdfObject]) -> list[int]:
     return [
         obj.obj_num
         for obj in objects.values()
-        if obj.dictionary and _TYPE_PAGE_RE.search(obj.dictionary)
+        if obj.dictionary and _dict_name(_parse_top_level_dict(obj.dictionary), b"Type") == b"Page"
     ]
 
 
@@ -640,9 +706,9 @@ def _page_content_streams(
                     if target.raw_stream is not None:
                         stream_nums.append(target.obj_num)
                     elif target.body.startswith(b"["):
-                        stream_nums.extend(int(m.group(1)) for m in _REF_RE.finditer(target.body))
+                        stream_nums.extend(_extract_indirect_refs(target.body))
             elif contents_raw.strip().startswith(b"["):
-                stream_nums.extend(int(m.group(1)) for m in _REF_RE.finditer(contents_raw))
+                stream_nums.extend(_extract_indirect_refs(contents_raw))
 
             decoded_parts: list[bytes] = []
             for stream_num in stream_nums:
@@ -667,7 +733,7 @@ def _page_content_streams(
     for obj in objects.values():
         if obj.raw_stream is None:
             continue
-        if _NON_CONTENT_STREAM_RE.search(obj.dictionary):
+        if _is_non_content_stream_dict(_parse_top_level_dict(obj.dictionary)):
             continue
         decoded = _decode_stream(
             obj.dictionary,

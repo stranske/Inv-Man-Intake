@@ -193,6 +193,48 @@ def test_visible_text_from_pdf_falls_back_to_pdf_primary_without_doc_lineage(mon
     assert "strategy asset class" in visible.casefold()
 
 
+def test_visible_text_from_pdf_fallback_ignores_comment_and_decodes_compressed_stream(
+    monkeypatch,
+) -> None:
+    import io
+
+    from reportlab.pdfgen import canvas
+
+    from inv_man_intake.extraction import service as extraction_service
+    from inv_man_intake.extraction.doc_type import DocumentType, classify_doc_type
+    from inv_man_intake.extraction.providers import doc_lineage_adapter
+
+    class _Unavailable:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            raise ModuleNotFoundError("No module named 'doc_lineage'", name="doc_lineage")
+
+    monkeypatch.setattr(doc_lineage_adapter, "DocLineageExtractionProvider", _Unavailable)
+
+    conforming = (
+        _REPO_ROOT
+        / "tests"
+        / "fixtures"
+        / "extraction"
+        / "summit_arc_investment_update_conforming.pdf"
+    ).read_bytes()
+    commented = conforming.replace(b"ET\n", b"ET\n% (ddq)\n", 1)
+    baseline_visible = extraction_service.visible_text_from_pdf(conforming)
+    commented_visible = extraction_service.visible_text_from_pdf(commented)
+    assert commented_visible == baseline_visible
+    assert classify_doc_type(commented_visible) is DocumentType.UNKNOWN
+
+    stream = io.BytesIO()
+    pdf = canvas.Canvas(stream, pageCompression=1, invariant=1)
+    pdf.drawString(72, 720, "Due Diligence Questionnaire")
+    pdf.drawString(72, 700, "Management Fee: 1.25%")
+    pdf.save()
+    compressed_bytes = stream.getvalue()
+    assert b"/FlateDecode" in compressed_bytes
+    compressed_visible = extraction_service.visible_text_from_pdf(compressed_bytes)
+    assert "Due Diligence Questionnaire" in compressed_visible
+    assert classify_doc_type(compressed_visible) is DocumentType.DDQ
+
+
 class _StaticProvider:
     def __init__(self, name: str = "static-provider") -> None:
         self._name = name

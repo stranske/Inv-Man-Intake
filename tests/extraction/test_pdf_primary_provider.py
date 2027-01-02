@@ -413,3 +413,40 @@ def test_pdf_primary_visible_text_form_xobjects_inherit_resources_and_render_mod
     visible = PdfPrimaryExtractionProvider.visible_text(repeated_pdf)
     assert visible == "Due Diligence Questionnaire"
     assert classify_doc_type(visible) is DocumentType.DDQ
+
+
+def test_pdf_primary_visible_text_ignores_commented_refs_and_spoofed_dict_strings() -> None:
+    import zlib
+
+    from inv_man_intake.extraction.doc_type import DocumentType, classify_doc_type
+
+    visible_stream = b"BT /F1 12 Tf 72 720 Td (Portfolio Overview) Tj ET"
+    hidden_stream = b"BT /F1 12 Tf 72 720 Td (Due Diligence Questionnaire) Tj ET"
+    compressed_visible = zlib.compress(visible_stream)
+
+    pdf = (
+        b"%PDF-1.4\n"
+        b"10 0 obj << /Subject (/Type /Catalog) /Pages 97 0 R "
+        b"/Title (/Type /Page) /Contents 99 0 R >> endobj\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R % 98 0 R\n] /Count 1 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 0 R /Contents [4 0 R % 99 0 R\n] >> endobj\n"
+        b"4 0 obj <<\n"
+        b"% /Predictor 12\n"
+        b"% /Length 1\n"
+        b"/Filter /FlateDecode /Length "
+        + str(len(compressed_visible)).encode("ascii")
+        + b" >>\nstream\n"
+        + compressed_visible
+        + b"\nendstream\nendobj\n"
+        b"97 0 obj << /Type /Pages /Kids [98 0 R] /Count 1 >> endobj\n"
+        b"98 0 obj << /Type /Page /Parent 97 0 R /Contents 99 0 R >> endobj\n"
+        b"99 0 obj << /Length "
+        + str(len(hidden_stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + hidden_stream
+        + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    visible = PdfPrimaryExtractionProvider.visible_text(pdf)
+    assert visible == "Portfolio Overview"
+    assert classify_doc_type(visible) is DocumentType.UNKNOWN
