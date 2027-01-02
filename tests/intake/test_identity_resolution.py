@@ -844,6 +844,45 @@ def test_spellings_of_one_lei_keep_sharing_a_fund_ref() -> None:
     assert _published_refs(repository, *lower)[1] == "fund:lei_5493001kjtiigc8y1r12"
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("bare_fund_id", ["LEI_5493001KJTIIGC8Y1R12", "LEI:5493001KJTIIGC8Y1R12"])
+def test_registry_ids_share_one_ref_with_or_without_namespace(
+    bare_fund_id: str, reverse: bool
+) -> None:
+    """Every LEI or CIK spelling gets the standard ref, whichever registered first."""
+    pairs = [
+        ("CIK 0001067983", bare_fund_id),
+        ("manager:cik_0001067983", "fund:lei_5493001KJTIIGC8Y1R12"),
+        ("manager:CIK_0001067983", "fund:lei_5493001kjtiigc8y1r12"),
+    ]
+    if reverse:
+        pairs.reverse()
+    repository, _ = _registry()
+    for pair in pairs:
+        _register_pair(repository, *pair)
+
+    assert {_published_refs(repository, *pair) for pair in pairs} == {
+        ("manager:cik_0001067983", "fund:lei_5493001kjtiigc8y1r12")
+    }
+
+
+def test_id_that_only_slugs_to_a_registry_key_does_not_take_its_ref() -> None:
+    """Dropping a non-ASCII letter must not turn an ID into someone's LEI or CRD."""
+    lookalike = ("CRD 12é", "LEI_5493001KJTIIGC8Y1R12é")
+    registered = ("manager:crd_12", "fund:lei_5493001KJTIIGC8Y1R12")
+    repository, _ = _registry()
+    _register_pair(repository, *lookalike)
+    _register_pair(repository, *registered)
+
+    assert _published_refs(repository, *registered) == (
+        "manager:crd_12",
+        "fund:lei_5493001kjtiigc8y1r12",
+    )
+    lookalike_refs = _published_refs(repository, *lookalike)
+    assert lookalike_refs[0].startswith("manager:crd_12.u_")
+    assert lookalike_refs[1].startswith("fund:lei_5493001kjtiigc8y1r12.u_")
+
+
 @pytest.mark.parametrize("scenario", ["qualified_ref_claim", "bare_ref_claim"])
 def test_colliding_explicit_ids_stay_distinct_through_runs_and_replay(
     tmp_path: Path, scenario: str

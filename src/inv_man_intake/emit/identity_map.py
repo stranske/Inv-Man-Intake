@@ -54,6 +54,12 @@ def _earns_bare_ascii_key(*, local_type: str, native_id: str, ascii_key: str) ->
     return lossless == ascii_key
 
 
+def _slug_drops_letters(native_id: str) -> bool:
+    """True when slugging ``native_id`` loses a letter or digit, not just punctuation."""
+    value = unicodedata.normalize("NFKC", native_id).casefold()
+    return any(char.isalnum() and not char.isascii() for char in value)
+
+
 def _already_canonical(namespace: str, native_id: str) -> str | None:
     value = unicodedata.normalize("NFKC", native_id).casefold().strip()
     prefix = f"{namespace}:"
@@ -108,27 +114,24 @@ def _assign_ascii_keys(
     """
     assigned: dict[str, str] = {}
     used: set[str] = set()
-    registry_claimed: set[str] = set()
     for native_id in native_ids:
         canonical = _already_canonical(namespace, native_id)
         if canonical is not None:
             base = canonical.removeprefix(f"{namespace}:")
-            if _REGISTRY_ANCHORED_KEY.fullmatch(base):
-                if base in registry_claimed:
-                    # Another spelling of the same registry ID is the same legal entity.
-                    assigned[native_id] = base
-                    continue
-                if base not in used:
-                    registry_claimed.add(base)
-            key = base
+            bare = True
         else:
             base = _ascii_slug_key(_lossless_native_slug(local_type, native_id))
             base = base or f"id_{_digest_part(native_id)}"
-            key = base
-            if not _earns_bare_ascii_key(
-                local_type=local_type, native_id=native_id, ascii_key=base
-            ):
-                key = _qualify(base, native_id)
+            bare = _earns_bare_ascii_key(local_type=local_type, native_id=native_id, ascii_key=base)
+        if bare and _REGISTRY_ANCHORED_KEY.fullmatch(base):
+            if not _slug_drops_letters(native_id):
+                # Every spelling of a registry ID is the same legal entity, with or
+                # without the namespace, so all of them share the bare key.
+                used.add(base)
+                assigned[native_id] = base
+                continue
+            bare = False
+        key = base if bare else _qualify(base, native_id)
         while key in used:
             key = _qualify(key, native_id)
         used.add(key)
