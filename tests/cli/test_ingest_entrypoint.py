@@ -6286,6 +6286,12 @@ def native_pdf_text_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
             id="stated-year",
         ),
         pytest.param(
+            "complete-with-annual",
+            date(2024, 12, 31),
+            ("Net Return 1Y: {claim:.1%} for 2024",),
+            id="stated-year-with-conflicting-annual-row",
+        ),
+        pytest.param(
             "complete",
             date(2024, 12, 31),
             ("Net Return 1Y: {claim:.1%} for 2024-12-31",),
@@ -6375,7 +6381,7 @@ def native_pdf_text_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize("matches", [False, True], ids=["mismatch", "aligned"])
 def test_ingest_pdf_annual_return_uses_matching_workbook_period(
     tmp_path: Path,
-    monthly_history: Literal["complete", "short", "later-complete"],
+    monthly_history: Literal["complete", "complete-with-annual", "short", "later-complete"],
     period_end: date | None,
     return_lines: tuple[str, ...],
     matches: bool,
@@ -6385,7 +6391,7 @@ def test_ingest_pdf_annual_return_uses_matching_workbook_period(
     from inv_man_intake.workflow_validation import load_validation_queue
 
     bundle_path = _write_external_layout_bundle(tmp_path / "bundle")
-    uses_reported_annual = monthly_history != "complete"
+    uses_reported_annual = monthly_history in {"short", "later-complete"}
     expected_return = 0.07 if uses_reported_annual else 1.00567**12 - 1
     claim = expected_return if matches else (0.184 if uses_reported_annual else 0.182)
     (bundle_path.parent / "summit_arc_investment_update.pdf").write_bytes(
@@ -6420,6 +6426,9 @@ def test_ingest_pdf_annual_return_uses_matching_workbook_period(
             as_of = date(period_end.year - 1 + year_offset, month_index + 1, 28)
             value = 0.00567 if offset < 12 else later_monthly_return
             sheet.append((as_of, value, "monthly", "net"))
+        if monthly_history == "complete-with-annual":
+            # Even a same-period annual row agrees with the inflated deck claim here.
+            sheet.append((period_end, 0.182, "annual", "net"))
     workbook.save(bundle_path.parent / "summit_arc_track_record.xlsx")
     workbook.close()
 
@@ -6460,6 +6469,7 @@ def test_ingest_pdf_annual_return_uses_matching_workbook_period(
         assert queue == ()
     else:
         assert run["final_score"] is None
+        assert run["status"] == "partial"
         assert run["explainability"] == {
             "status": "unavailable",
             "overall_score": None,
@@ -6467,4 +6477,5 @@ def test_ingest_pdf_annual_return_uses_matching_workbook_period(
         }
         assert [item.escalation_reason for item in queue] == ["annual_return_mismatch"]
         assert queue[0].state == "pending_triage"
+        assert queue[0].document_id == annual["document_source"]["document_id"]
         assert queue[0].details == annual
