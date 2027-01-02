@@ -105,6 +105,7 @@ from inv_man_intake.performance.metrics import compute_metrics
 from inv_man_intake.performance.normalize import (
     NormalizedPerformancePayload,
     detect_missing_months,
+    normalize_date_input,
     normalize_monthly_workbook_metadata,
     normalize_payload,
     normalize_series,
@@ -1985,16 +1986,17 @@ _PDF_ANNUAL_RETURN_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         ),
     ),
 )
+_DECK_NUMERIC_PERIOD_END = r"\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4}|\d{4}"
 _DECK_PERIOD_END_RE = re.compile(
     r"\b(?:(?:performance|returns?)[ \t]+)?"
     r"(?:as[ \t]+of|(?:period|(?:calendar[ \t]+)?year|12[ \t]+months|12-month[ \t]+period)"
     r"[ \t]+end(?:ed|ing)?)[ \t]*:?[ \t]*"
-    r"(\d{4}-\d{2}-\d{2}|[A-Za-z]+[ \t]+\d{1,2},?[ \t]+\d{4}|\d{4})\b",
+    rf"({_DECK_NUMERIC_PERIOD_END}|[A-Za-z]+[ \t]+\d{{1,2}},?[ \t]+\d{{4}})(?![/-])\b",
     re.IGNORECASE,
 )
 _DECK_RETURN_FOR_PERIOD_RE = re.compile(
     r"\b(?:for[ \t]+(?:(?:the[ \t]+)?(?:calendar[ \t]+)?year[ \t]+)?|CY)"
-    r"(\d{4}(?:-\d{2}-\d{2})?)(?![\d-])\b",
+    rf"({_DECK_NUMERIC_PERIOD_END})(?![/-])\b",
     re.IGNORECASE,
 )
 _DECK_NET_RETURN_LABEL_RE = re.compile(r"\bnet[ \t]+return[ \t]+1y\b", re.IGNORECASE)
@@ -2061,8 +2063,8 @@ def _parse_deck_period_end(value: str) -> date | None:
     if value.isdigit():
         value = f"{value}-12-31"
     try:
-        if "-" in value:
-            return date.fromisoformat(value)
+        if "-" in value or "/" in value:
+            return normalize_date_input(value)
         month_format = "%b" if len(value.split()[0]) == 3 else "%B"
         return datetime.strptime(value.replace(",", ""), f"{month_format} %d %Y").date()
     except ValueError:
