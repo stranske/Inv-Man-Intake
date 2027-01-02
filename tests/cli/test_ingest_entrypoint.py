@@ -6541,17 +6541,16 @@ def test_ingest_pdf_annual_return_uses_matching_workbook_period(
     assert main([str(bundle_path), "--out", str(output)]) == 0
     run = json.loads((output / "run.json").read_text(encoding="utf-8"))
     annual = run["performance"]["annual_return_comparison"]
-    assert annual["escalate"] is not matches
+    assert annual["escalate"] is (not matches), annual
     assert annual["status"] == "comparable"
     assert annual["reason"] == (None if matches else "annual_return_mismatch")
     assert annual["deck_return"] == pytest.approx(round(claim, 3))
     assert annual["absolute_difference"] == pytest.approx(
         abs(round(claim, 3) - expected_return), abs=1e-8
     )
+    assert annual.get("deck_period_end") == (period_end.isoformat() if period_end else None)
     if period_end is None:
         assert "deck_period_end" not in annual
-    else:
-        assert annual["deck_period_end"] == period_end.isoformat()
     if uses_reported_annual:
         assert len(run["performance"]["monthly"]) == (
             15 if monthly_history == "later-complete" else 3
@@ -6615,6 +6614,50 @@ def _run_annual_return_case(
     assert main([str(bundle_path), "--out", str(output)]) == 0
     run = json.loads((output / "run.json").read_text(encoding="utf-8"))
     return run, load_validation_queue(output / "validation-queue.json")
+
+
+@pytest.mark.usefixtures("native_pdf_text_adapter")
+@pytest.mark.parametrize(
+    ("claim", "deck_period_end", "mismatch"),
+    [
+        pytest.param("18.4%", None, True, id="undated-mismatch"),
+        pytest.param("7.0% for 2023", "2023-12-31", False, id="stated-year-aligned"),
+    ],
+)
+def test_ingest_pdf_annual_last_trading_day(
+    tmp_path: Path, claim: str, deck_period_end: str | None, mismatch: bool
+) -> None:
+    run, queue = _run_annual_return_case(
+        tmp_path,
+        (f"Net Return 1Y: {claim}",),
+        (
+            (date(2023, 10, 31), 0.012, "monthly", "net"),
+            (date(2023, 11, 30), -0.004, "monthly", "net"),
+            (date(2023, 12, 29), 0.009, "monthly", "net"),
+            (date(2023, 12, 29), 0.07, "annual", "net"),
+        ),
+    )
+    annual = run["performance"]["annual_return_comparison"]
+    assert annual["escalate"] is mismatch, annual
+    assert annual["status"] == "comparable"
+    assert annual.get("deck_period_end") == deck_period_end
+    assert annual["workbook_reported_annual_return"] == pytest.approx(0.07)
+    assert annual["workbook_annual_period_end"] == "2023-12-29"
+    assert annual["workbook_basis"] == "net"
+    assert annual["workbook_annual_evidence"]["sheet"] == "Sheet"
+    assert annual["workbook_annual_evidence"]["row"] == 5
+    assert annual["workbook_annual_evidence"]["return_basis"] == "net"
+    if mismatch:
+        assert annual["reason"] == "annual_return_mismatch"
+        assert run["final_score"] is None
+        assert run["explainability"]["reason"] == "annual_return_mismatch"
+        assert [item.escalation_reason for item in queue] == ["annual_return_mismatch"]
+        assert queue[0].state == "pending_triage"
+        assert queue[0].details == annual
+    else:
+        assert annual["reason"] is None
+        assert isinstance(run["final_score"], float)
+        assert queue == ()
 
 
 def _monthly_rows_through_june_2025(

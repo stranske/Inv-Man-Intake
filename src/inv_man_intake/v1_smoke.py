@@ -2367,9 +2367,19 @@ def _compare_pdf_annual_return(
         # For an undated claim, only a reported annual return in the workbook's
         # latest monthly year is eligible as a fallback.
         annual_end = period_end or date(monthly_points[-1].as_of.year, 12, 31)
-        # Keep the submitted date so a fiscal-year return cannot match a calendar-year claim.
         annual_points = workbook_annual_series.points if workbook_annual_series else ()
         annual_point = next((point for point in annual_points if point.as_of == annual_end), None)
+        if annual_point is None:
+            # Only month-end and the last trading day are equivalent for annual rows.
+            comparable_end = _monthly_window_end(annual_end, ())
+            annual_point = next(
+                (
+                    point
+                    for point in annual_points
+                    if _monthly_window_end(point.as_of, ()) == comparable_end
+                ),
+                None,
+            )
         if annual_point is None:
             details["reason"] = window_reason
             if len(window) == _ANNUAL_WINDOW_MONTHS:
@@ -2382,12 +2392,11 @@ def _compare_pdf_annual_return(
             return details
         workbook_return = annual_point.value
         workbook_basis = _workbook_window_basis((annual_point,), workbook_annual_metadata)
-        details["workbook_annual_period_end"] = annual_end.isoformat()
+        submitted_end = annual_point.as_of.isoformat()
+        details["workbook_annual_period_end"] = submitted_end
         details["workbook_reported_annual_return"] = round(workbook_return, 8)
         if workbook_annual_metadata:
-            details["workbook_annual_evidence"] = workbook_annual_metadata.get(
-                annual_end.isoformat()
-            )
+            details["workbook_annual_evidence"] = workbook_annual_metadata.get(submitted_end)
     details["workbook_basis"] = workbook_basis
     if window_reason is None:
         details["workbook_window"] = _workbook_window_details(window)
