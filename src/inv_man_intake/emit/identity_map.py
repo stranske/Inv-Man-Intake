@@ -17,8 +17,8 @@ from inv_man_intake.intake.integration import normalize_entity_name
 
 _PUBLISHER = "stranske/Inv-Man-Intake"
 _CANONICAL_KEY = re.compile(r"[a-z0-9][a-z0-9_.:-]*")
-# An LEI must end in its two check digits, with or without a separator, so that a
-# name such as "Lei Internationalization" is not read as one.
+# Shape only: a name such as "LeicesterGrowthFund2024" also fits the LEI branch, so
+# match through ``_match_registry_id``, which verifies the check digits.
 _REGISTRY_ID = re.compile(
     r"lei_?(?P<lei>[a-z0-9]{18}[0-9]{2})|cik_?(?P<cik>[0-9]{1,10})|crd_(?P<crd>[0-9]+)"
 )
@@ -71,6 +71,15 @@ def _already_canonical(namespace: str, native_id: str) -> str | None:
     return None
 
 
+def _match_registry_id(slug: str) -> re.Match[str] | None:
+    """Match a registry ID, accepting an LEI only if its ISO 7064 MOD 97-10 check passes."""
+    match = _REGISTRY_ID.fullmatch(slug)
+    if match is None or not match["lei"]:
+        return match
+    number = int("".join(str(int(char, 36)) for char in match["lei"]))
+    return match if number % 97 == 1 else None
+
+
 def _registry_key(namespace: str, local_type: str, native_id: str) -> str | None:
     """Return the one standard key for any spelling of an LEI, CIK or CRD ID.
 
@@ -82,7 +91,7 @@ def _registry_key(namespace: str, local_type: str, native_id: str) -> str | None
         if slug.startswith(prefix):
             slug = slug.removeprefix(prefix)
             break
-    match = _REGISTRY_ID.fullmatch(slug)
+    match = _match_registry_id(slug)
     if match is None:
         return None
     if match["cik"]:
@@ -94,7 +103,7 @@ def _registry_key(namespace: str, local_type: str, native_id: str) -> str | None
 
 def _lei_registry_ids(key: str) -> dict[str, str] | None:
     """Read the LEI from an assigned key, so every spelling publishes the same one."""
-    match = _REGISTRY_ID.fullmatch(key)
+    match = _match_registry_id(key)
     return {"lei": match["lei"].upper()} if match and match["lei"] else None
 
 

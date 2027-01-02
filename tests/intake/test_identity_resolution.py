@@ -919,6 +919,45 @@ def test_name_starting_with_lei_is_not_an_lei(fund_id: str, expected_ref: str) -
     assert entry["confidence"] == 0.82
 
 
+def test_one_word_name_starting_with_lei_is_not_an_lei() -> None:
+    """A 23-letter name must not publish a made-up LEI with full confidence."""
+    from inv_man_intake.emit.identity_map import build_identity_maps
+
+    name = "leicesterpropertyfundsx"
+    assert len(name) == 23
+    repository, _ = _registry()
+    _register_pair(repository, "firm_a", name)
+
+    _, fund_map = build_identity_maps(repository, published_at=_IDENTITY_PUBLISHED_AT)
+    (entry,) = fund_map["entries"]
+    assert entry["canonical_id"] == f"fund:{name}"
+    assert "registry_ids" not in entry
+
+
+@pytest.mark.parametrize(
+    ("fund_id", "expected_ref"),
+    [
+        # Minted by intake from the fund name "LeicesterGrowthFund2024".
+        ("fund_leicestergrowthfund2024", "fund:leicestergrowthfund2024"),
+        ("fund:leicestergrowthfund2024", "fund:leicestergrowthfund2024"),
+        # A real LEI with its last check digit mistyped.
+        ("fund:lei_5493001kjtiigc8y1r13", "fund:lei_5493001kjtiigc8y1r13"),
+    ],
+)
+def test_lei_shape_with_wrong_check_digits_is_not_an_lei(fund_id: str, expected_ref: str) -> None:
+    """Ending in two digits, such as a year, does not make a name an LEI."""
+    from inv_man_intake.emit.identity_map import build_identity_maps
+
+    repository, _ = _registry()
+    _register_pair(repository, "firm_a", fund_id)
+
+    _, fund_map = build_identity_maps(repository, published_at=_IDENTITY_PUBLISHED_AT)
+    (entry,) = fund_map["entries"]
+    assert entry["canonical_id"] == expected_ref
+    assert "registry_ids" not in entry
+    assert entry["confidence"] == 0.82
+
+
 def test_id_that_only_slugs_to_a_registry_key_does_not_take_its_ref() -> None:
     """Dropping a non-ASCII letter must not turn an ID into someone's LEI or CRD."""
     lookalike = ("CRD 12é", "LEI_5493001KJTIIGC8Y1R12é")
