@@ -92,7 +92,11 @@ def build_management_fee_fact(
 
     if step is None:
         step_value = field.get("step")
-        step = step_value if isinstance(step_value, int) and step_value >= 0 else None
+        step = (
+            step_value
+            if isinstance(step_value, int) and not isinstance(step_value, bool) and step_value >= 0
+            else None
+        )
     if step_label is None:
         raw_label = field.get("step_label")
         step_label = raw_label.strip() if isinstance(raw_label, str) and raw_label.strip() else None
@@ -371,11 +375,17 @@ def fee_evidence_lookup_key(field: Mapping[str, Any]) -> FeeEvidenceLookupKey | 
     """Stable key for binding a fee field to its exported evidence identifiers."""
     if field.get("key") != MANAGEMENT_FEE_FIELD_KEY:
         return None
-    source_doc_id = field.get("source_doc_id")
+    location = field.get("location")
+    location_map = location if isinstance(location, Mapping) else {}
+    source_doc_id = field.get("source_doc_id") or location_map.get("source_doc_id")
     if not isinstance(source_doc_id, str) or not source_doc_id.strip():
         raise ValueError("management fee field has no non-empty source document id")
     step_value = field.get("step")
-    step = step_value if isinstance(step_value, int) and step_value >= 0 else None
+    step = (
+        step_value
+        if isinstance(step_value, int) and not isinstance(step_value, bool) and step_value >= 0
+        else None
+    )
     return (MANAGEMENT_FEE_FIELD_KEY, source_doc_id, step, field.get("snippet"))
 
 

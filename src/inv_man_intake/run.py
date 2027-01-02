@@ -409,7 +409,11 @@ def _management_fee_variable_ids(
         if fee_doc is None:
             continue
         step_value = fee_field.get("step")
-        step = step_value if isinstance(step_value, int) and step_value >= 0 else None
+        step = (
+            step_value
+            if isinstance(step_value, int) and not isinstance(step_value, bool) and step_value >= 0
+            else None
+        )
         variable_ids[lookup_key] = management_fee_variable_id(
             entity_ref=entity_ref,
             file_hash=fee_doc.file_hash,

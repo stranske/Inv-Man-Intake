@@ -13,14 +13,22 @@ import pytest
 from jsonschema import Draft202012Validator
 from tests.conftest import stage_headless_reference_bundle
 
-from inv_man_intake.emit.evidence_objects import build_evidence_objects
-from inv_man_intake.emit.fact_file import build_management_fee_fact, management_fee_variable_id
+from inv_man_intake.emit.evidence_objects import (
+    build_evidence_objects,
+    evidence_object_filename,
+)
+from inv_man_intake.emit.fact_file import (
+    build_management_fee_fact,
+    fee_evidence_lookup_key,
+    management_fee_variable_id,
+)
 from inv_man_intake.emit.validate_evidence import Report, _load_emitted_evidence, validate_envelope
 from inv_man_intake.emit.validate_evidence import main as validate_run_contract
 from inv_man_intake.extraction.providers.pptx_primary import PptxPrimaryExtractionProvider
 from inv_man_intake.run import _source_location_payload, run_pipeline
 
 _EVIDENCE_SCHEMA_PATH = Path("docs/contracts/schemas/evidence-object-v1.schema.json")
+_TRACKED_VARIABLE_SCHEMA_PATH = Path("docs/contracts/schemas/tracked-variable-v1.schema.json")
 _NEEDS_EXTRACTION = pytest.mark.usefixtures("production_extraction_extra")
 
 
@@ -97,6 +105,32 @@ def _validate(envelope: dict[str, Any], evidence_objects: list[dict[str, Any]] |
 
 def _evidence_validator() -> Draft202012Validator:
     return Draft202012Validator(json.loads(_EVIDENCE_SCHEMA_PATH.read_text(encoding="utf-8")))
+
+
+def _tracked_variable_validator() -> Draft202012Validator:
+    tv_schema = json.loads(_TRACKED_VARIABLE_SCHEMA_PATH.read_text(encoding="utf-8"))
+    ev_schema = json.loads(_EVIDENCE_SCHEMA_PATH.read_text(encoding="utf-8"))
+    tv_schema["properties"]["evidence"] = ev_schema
+    return Draft202012Validator(tv_schema)
+
+
+def _assert_run_contract_valid(output_dir: Path, tmp_path: Path) -> None:
+    registry = tmp_path / "registry.json"
+    _write_registry(registry)
+    exit_code = validate_run_contract(
+        [
+            str(output_dir / "run.json"),
+            "--manifest",
+            str(output_dir / "manifest.json"),
+            "--registry",
+            str(registry),
+            "--schema-dir",
+            "docs/contracts/schemas",
+            "--repo",
+            "stranske/Inv-Man-Intake",
+        ]
+    )
+    assert exit_code == 0
 
 
 def _paged_field(source_page: int, *, key: str = "terms.management_fee") -> dict[str, Any]:
@@ -336,12 +370,21 @@ def test_long_management_fee_excerpt_preserves_both_tiers_and_evidence_links(
 
     evidence_by_id = _evidence_objects_by_id(output_dir)
     validator = _evidence_validator()
+    fact_validator = _tracked_variable_validator()
+    manifest = json.loads((output_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest_evidence = {
+        item["name"] for item in manifest["artifacts"] if item.get("kind") == "evidence"
+    }
     fact_ids = {fact["variable_id"] for fact in fee_facts}
     for fact in fee_facts:
+        fact_validator.validate(fact)
         embedded = fact["evidence"]
         validator.validate(embedded)
         ev_id = str(embedded["evidence_id"])
         assert ev_id in run_payload["evidence_refs"]
+        expected_filename = evidence_object_filename(embedded)
+        assert (output_dir / expected_filename).is_file()
+        assert expected_filename in manifest_evidence
         standalone = evidence_by_id[ev_id]
         validator.validate(standalone)
         assert standalone == embedded
@@ -351,6 +394,8 @@ def test_long_management_fee_excerpt_preserves_both_tiers_and_evidence_links(
     for standalone in evidence_by_id.values():
         if str(standalone["fact_ref"]).startswith("var:"):
             assert standalone["fact_ref"] in fact_ids
+
+    _assert_run_contract_valid(output_dir, tmp_path)
 
 
 def test_non_ascii_management_fee_excerpt_shares_one_evidence_id(tmp_path: Path) -> None:
@@ -374,14 +419,25 @@ def test_non_ascii_management_fee_excerpt_shares_one_evidence_id(tmp_path: Path)
     assert len(fee_facts) == 2
 
     evidence_by_id = _evidence_objects_by_id(output_dir)
+    fact_validator = _tracked_variable_validator()
+    manifest = json.loads((output_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest_evidence = {
+        item["name"] for item in manifest["artifacts"] if item.get("kind") == "evidence"
+    }
     step0 = next(fact for fact in fee_facts if fact["step"] == 0)
     assert "société" in step0["evidence"]["excerpt"]
 
     for fact in fee_facts:
+        fact_validator.validate(fact)
         embedded_id = str(fact["evidence"]["evidence_id"])
         assert embedded_id in run_payload["evidence_refs"]
         assert embedded_id in evidence_by_id
         assert evidence_by_id[embedded_id] == fact["evidence"]
+        expected_filename = evidence_object_filename(fact["evidence"])
+        assert (output_dir / expected_filename).is_file()
+        assert expected_filename in manifest_evidence
+
+    _assert_run_contract_valid(output_dir, tmp_path)
 
 
 def test_build_evidence_objects_and_embedded_evidence_agree_on_unicode_and_long_excerpts() -> None:
@@ -401,7 +457,8 @@ def test_build_evidence_objects_and_embedded_evidence_agree_on_unicode_and_long_
         "step": 0,
         "step_label": "during the société commitment period",
     }
-    lookup_key = ("terms.management_fee", "doc_unicode", 0, snippet)
+    lookup_key = fee_evidence_lookup_key(field)
+    assert lookup_key == ("terms.management_fee", "doc_unicode", 0, snippet)
     (standalone,) = build_evidence_objects(
         [field],
         document_hashes={"doc_unicode": file_hash},
@@ -419,6 +476,71 @@ def test_build_evidence_objects_and_embedded_evidence_agree_on_unicode_and_long_
     assert len(standalone["excerpt"]) == 2000
     assert fact["evidence"] == standalone
     assert fact["evidence"]["evidence_id"] == standalone["evidence_id"]
+
+    # Direct callers passing an un-truncated Unicode excerpt to build_management_fee_fact
+    # must still get the exact same schema-bounded excerpt and evidence_id.
+    fact_from_raw_excerpt = build_management_fee_fact(
+        field=field,
+        evidence={
+            "method": standalone["method"],
+            "excerpt": snippet,
+            "confidence": standalone["confidence"],
+            "locator": standalone["locator"],
+        },
+        entity_ref=entity_ref,
+        as_of="2026-03-04",
+        file_hash=file_hash,
+        file_name="deck.pptx",
+    )
+    assert fact_from_raw_excerpt is not None
+    assert fact_from_raw_excerpt["evidence"] == standalone
+    assert fact_from_raw_excerpt["evidence"]["evidence_id"] == standalone["evidence_id"]
+
+
+def test_fee_evidence_lookup_key_supports_location_source_doc_id_and_rejects_bool_step() -> None:
+    """fee_evidence_lookup_key matches build_evidence_objects location fallback and ignores bool steps."""
+    file_hash = "d" * 64
+    var_id = management_fee_variable_id(
+        entity_ref="fund:location_fallback",
+        file_hash=file_hash,
+        step=None,
+    )
+    field: dict[str, Any] = {
+        "key": "terms.management_fee",
+        "value": "1.50%",
+        "source_page": 1,
+        "method": "pptx-primary",
+        "snippet": "Management fee: 1.50%",
+        "confidence": 0.9,
+        "step": True,
+        "location": {"source_doc_id": "doc_from_location", "source_page": 1},
+    }
+    lookup_key = fee_evidence_lookup_key(field)
+    assert lookup_key == (
+        "terms.management_fee",
+        "doc_from_location",
+        None,
+        "Management fee: 1.50%",
+    )
+
+    (standalone,) = build_evidence_objects(
+        [field],
+        document_hashes={"doc_from_location": file_hash},
+        fee_variable_ids={lookup_key: var_id},
+    )
+    assert standalone["fact_ref"] == var_id
+    fact = build_management_fee_fact(
+        field=field,
+        evidence=standalone,
+        entity_ref="fund:location_fallback",
+        as_of="2026-03-04",
+        file_hash=file_hash,
+        file_name="deck.pptx",
+    )
+    assert fact is not None
+    assert "step" not in fact
+    assert fact["variable_id"] == var_id
+    assert fact["evidence"] == standalone
 
 
 @_NEEDS_EXTRACTION
