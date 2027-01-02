@@ -41,6 +41,239 @@ class _PdfObject:
     raw_stream: bytes | None
 
 
+@dataclass(frozen=True)
+class _ToUnicodeCMap:
+    """Parsed PDF ``/ToUnicode`` CMap for decoding CID/subset-font character codes."""
+
+    codespace_ranges: tuple[tuple[int, int, int], ...]
+    fallback_lengths: tuple[int, ...]
+    mapping: dict[bytes, str]
+    ranges: tuple[tuple[int, int, int, bytes], ...]
+
+    def _lookup(self, code: bytes) -> str | None:
+        direct = self.mapping.get(code)
+        if direct is not None:
+            return direct
+        code_len = len(code)
+        code_int = int.from_bytes(code, "big")
+        for r_len, lo_int, hi_int, dst_start in self.ranges:
+            if r_len == code_len and lo_int <= code_int <= hi_int:
+                offset = code_int - lo_int
+                if len(dst_start) == 1:
+                    val = dst_start[0] + offset
+                    return chr(val) if 0 <= val <= 0x10FFFF else ""
+                if len(dst_start) >= 2:
+                    prefix = dst_start[:-2]
+                    if len(prefix) % 2 == 1:
+                        prefix = b"\x00" + prefix
+                    last_unit = int.from_bytes(dst_start[-2:], "big") + offset
+                    if 0 <= last_unit <= 0xFFFF:
+                        return (prefix + last_unit.to_bytes(2, "big")).decode(
+                            "utf-16-be", errors="ignore"
+                        )
+                return ""
+        return None
+
+    def decode(self, raw: bytes) -> str:
+        out: list[str] = []
+        pos = 0
+        length = len(raw)
+        while pos < length:
+            if self.codespace_ranges:
+                matched_len = 0
+                for byte_len, lo_int, hi_int in self.codespace_ranges:
+                    if pos + byte_len > length:
+                        continue
+                    code = raw[pos : pos + byte_len]
+                    code_int = int.from_bytes(code, "big")
+                    if lo_int <= code_int <= hi_int:
+                        matched_len = byte_len
+                        decoded = self._lookup(code)
+                        if decoded:
+                            out.append(decoded)
+                        break
+                pos += matched_len if matched_len > 0 else 1
+                continue
+
+            matched = False
+            for byte_len in self.fallback_lengths:
+                if pos + byte_len > length:
+                    continue
+                decoded = self._lookup(raw[pos : pos + byte_len])
+                if decoded is not None:
+                    if decoded:
+                        out.append(decoded)
+                    pos += byte_len
+                    matched = True
+                    break
+            if not matched:
+                pos += 1
+        return "".join(out)
+
+
+def _decode_cmap_utf16(raw: bytes) -> str:
+    if not raw:
+        return ""
+    if len(raw) == 1:
+        return chr(raw[0])
+    if len(raw) % 2 == 1:
+        raw = b"\x00" + raw
+    return raw.decode("utf-16-be", errors="ignore")
+
+
+def _parse_hex_token_bytes(raw: bytes) -> bytes | None:
+    cleaned = re.sub(rb"[\x00\t\n\x0c\r ]+", b"", raw)
+    if not cleaned:
+        return b""
+    if len(cleaned) % 2 == 1:
+        cleaned += b"0"
+    try:
+        return bytes.fromhex(cleaned.decode("ascii"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+
+def _tokenize_cmap(data: bytes) -> list[tuple[str, object]]:
+    """Tokenize a ``/ToUnicode`` CMap stream into hex strings, hex arrays, and keywords."""
+
+    tokens: list[tuple[str, object]] = []
+    pos = 0
+    length = len(data)
+    while pos < length:
+        pos = _skip_ws_and_comments(data, pos)
+        if pos >= length:
+            break
+        byte = data[pos]
+        if byte == 0x28:
+            pos = _scan_literal_string(data, pos)
+        elif data[pos : pos + 2] == b"<<":
+            pos = _scan_dictionary(data, pos)
+        elif byte == 0x3C:
+            end = _scan_hex_string(data, pos)
+            inner = data[pos + 1 : end - 1] if end > pos + 1 and data[end - 1] == 0x3E else b""
+            parsed = _parse_hex_token_bytes(inner)
+            if parsed is not None:
+                tokens.append(("hex", parsed))
+            pos = end
+        elif byte == 0x5B:
+            end = _scan_array(data, pos)
+            inner_bytes = data[pos + 1 : end - 1] if end > pos + 1 else b""
+            hex_items = [
+                item_val
+                for item_kind, item_val in _tokenize_cmap(inner_bytes)
+                if item_kind == "hex" and isinstance(item_val, bytes)
+            ]
+            tokens.append(("array", hex_items))
+            pos = end
+        elif byte == 0x2F:
+            pos = _scan_name(data, pos)
+        elif byte in (0x29, 0x3E, 0x5D, 0x7B, 0x7D):
+            pos += 1
+        else:
+            end = pos
+            while (
+                end < length
+                and data[end] not in _WHITESPACE_BYTES
+                and data[end] not in _DELIMITER_BYTES
+            ):
+                end += 1
+            tokens.append(("word", data[pos:end]))
+            pos = end
+    return tokens
+
+
+def _parse_tounicode_cmap(data: bytes) -> _ToUnicodeCMap | None:
+    """Parse ``begincodespacerange``, ``beginbfchar``, and ``beginbfrange`` sections."""
+
+    tokens = _tokenize_cmap(data)
+    codespace_ranges: list[tuple[int, int, int]] = []
+    mapping: dict[bytes, str] = {}
+    ranges: list[tuple[int, int, int, bytes]] = []
+
+    idx = 0
+    count = len(tokens)
+    while idx < count:
+        kind, value = tokens[idx]
+        if kind != "word":
+            idx += 1
+            continue
+        if value == b"begincodespacerange":
+            idx += 1
+            while idx < count and tokens[idx] != ("word", b"endcodespacerange"):
+                if idx + 1 < count and tokens[idx][0] == "hex" and tokens[idx + 1][0] == "hex":
+                    lo_b = tokens[idx][1]
+                    hi_b = tokens[idx + 1][1]
+                    if (
+                        isinstance(lo_b, bytes)
+                        and isinstance(hi_b, bytes)
+                        and lo_b
+                        and len(lo_b) == len(hi_b)
+                    ):
+                        lo_int = int.from_bytes(lo_b, "big")
+                        hi_int = int.from_bytes(hi_b, "big")
+                        if lo_int <= hi_int:
+                            codespace_ranges.append((len(lo_b), lo_int, hi_int))
+                    idx += 2
+                else:
+                    idx += 1
+        elif value == b"beginbfchar":
+            idx += 1
+            while idx < count and tokens[idx] != ("word", b"endbfchar"):
+                if idx + 1 < count and tokens[idx][0] == "hex" and tokens[idx + 1][0] == "hex":
+                    src_b = tokens[idx][1]
+                    dst_b = tokens[idx + 1][1]
+                    if isinstance(src_b, bytes) and isinstance(dst_b, bytes) and src_b:
+                        mapping[src_b] = _decode_cmap_utf16(dst_b)
+                    idx += 2
+                else:
+                    idx += 1
+        elif value == b"beginbfrange":
+            idx += 1
+            while idx < count and tokens[idx] != ("word", b"endbfrange"):
+                if idx + 2 < count and tokens[idx][0] == "hex" and tokens[idx + 1][0] == "hex":
+                    lo_b = tokens[idx][1]
+                    hi_b = tokens[idx + 1][1]
+                    target_kind, target_val = tokens[idx + 2]
+                    if (
+                        isinstance(lo_b, bytes)
+                        and isinstance(hi_b, bytes)
+                        and lo_b
+                        and len(lo_b) == len(hi_b)
+                    ):
+                        byte_len = len(lo_b)
+                        lo_int = int.from_bytes(lo_b, "big")
+                        hi_int = int.from_bytes(hi_b, "big")
+                        if lo_int <= hi_int:
+                            if target_kind == "hex" and isinstance(target_val, bytes):
+                                ranges.append((byte_len, lo_int, hi_int, target_val))
+                            elif target_kind == "array" and isinstance(target_val, list):
+                                for offset, dst_b in enumerate(target_val):
+                                    code_int = lo_int + offset
+                                    if code_int > hi_int:
+                                        break
+                                    if isinstance(dst_b, bytes):
+                                        mapping[code_int.to_bytes(byte_len, "big")] = (
+                                            _decode_cmap_utf16(dst_b)
+                                        )
+                    idx += 3
+                else:
+                    idx += 1
+        idx += 1
+
+    if not mapping and not ranges:
+        return None
+    codespace_ranges.sort(key=lambda item: item[0])
+    fallback_lengths = tuple(
+        sorted({len(k) for k in mapping} | {r[0] for r in ranges}, reverse=True)
+    )
+    return _ToUnicodeCMap(
+        codespace_ranges=tuple(codespace_ranges),
+        fallback_lengths=fallback_lengths,
+        mapping=mapping,
+        ranges=tuple(ranges),
+    )
+
+
 def _decode_pdf_name(raw: bytes) -> bytes:
     """Decode PDF ``#XX`` hex escapes in a name token (ISO 32000-1 §7.3.5)."""
 
@@ -798,12 +1031,85 @@ def _page_form_xobjects(page_obj: _PdfObject, objects: dict[int, _PdfObject]) ->
     return {}
 
 
+def _font_cmaps_from_dict(
+    dict_bytes: bytes,
+    objects: dict[int, _PdfObject],
+    *,
+    decode_compressed: bool = True,
+    cmap_cache: dict[int, _ToUnicodeCMap | None],
+) -> dict[bytes, _ToUnicodeCMap]:
+    entries = _parse_top_level_dict(dict_bytes)
+    resources_raw = entries.get(b"Resources")
+    if resources_raw is None:
+        return {}
+    resources_dict = _resolve_dict_bytes(resources_raw, objects)
+    if not resources_dict:
+        return {}
+    font_raw = _parse_top_level_dict(resources_dict).get(b"Font")
+    if font_raw is None:
+        return {}
+    font_dict = _resolve_dict_bytes(font_raw, objects)
+    if not font_dict:
+        return {}
+    cmaps: dict[bytes, _ToUnicodeCMap] = {}
+    for font_name, font_ref_raw in _parse_top_level_dict(font_dict).items():
+        font_entry_dict = _resolve_dict_bytes(font_ref_raw, objects)
+        if not font_entry_dict:
+            continue
+        tu_raw = _parse_top_level_dict(font_entry_dict).get(b"ToUnicode")
+        if tu_raw is None:
+            continue
+        tu_obj = _resolve_ref(tu_raw, objects)
+        if tu_obj is None or tu_obj.raw_stream is None:
+            continue
+        if tu_obj.obj_num not in cmap_cache:
+            decoded = _decode_stream(
+                tu_obj.dictionary,
+                tu_obj.raw_stream,
+                decode_compressed=decode_compressed,
+                objects=objects,
+            )
+            cmap_cache[tu_obj.obj_num] = (
+                _parse_tounicode_cmap(decoded) if decoded is not None else None
+            )
+        cmap = cmap_cache[tu_obj.obj_num]
+        if cmap is not None:
+            cmaps[font_name] = cmap
+    return cmaps
+
+
+def _page_font_cmaps(
+    page_obj: _PdfObject,
+    objects: dict[int, _PdfObject],
+    *,
+    decode_compressed: bool = True,
+    cmap_cache: dict[int, _ToUnicodeCMap | None],
+) -> dict[bytes, _ToUnicodeCMap]:
+    """Resolve ``/ToUnicode`` font CMaps on a page, inheriting ``/Resources`` up ``/Parent``."""
+
+    current: _PdfObject | None = page_obj
+    visited: set[int] = set()
+    while current is not None and current.obj_num not in visited:
+        visited.add(current.obj_num)
+        entries = _parse_top_level_dict(current.dictionary)
+        if b"Resources" in entries:
+            return _font_cmaps_from_dict(
+                current.dictionary,
+                objects,
+                decode_compressed=decode_compressed,
+                cmap_cache=cmap_cache,
+            )
+        parent_raw = entries.get(b"Parent")
+        current = _resolve_ref(parent_raw, objects) if parent_raw is not None else None
+    return {}
+
+
 def _collect_page_object_numbers(
     objects: dict[int, _PdfObject],
     *,
     root_obj_num: int | None = None,
-) -> list[int]:
-    """Return ``/Type /Page`` object numbers in ``/Pages`` tree order when available."""
+) -> tuple[list[int], bool]:
+    """Return ``(page_obj_nums, has_page_tree)`` in ``/Pages`` tree order when available."""
 
     catalog_root: int | None = None
     if root_obj_num is not None:
@@ -853,16 +1159,19 @@ def _collect_page_object_numbers(
                 walk(kid_num)
 
     if catalog_root is not None:
-        walk(catalog_root)
+        root_node = objects.get(catalog_root)
+        if root_node is not None and root_node.dictionary:
+            root_type = _dict_name(_parse_top_level_dict(root_node.dictionary), b"Type")
+            if root_type in (b"Pages", b"Page"):
+                walk(catalog_root)
+                return ordered_pages, True
 
-    if ordered_pages:
-        return ordered_pages
-
-    return [
+    direct_pages = [
         obj.obj_num
         for obj in objects.values()
         if obj.dictionary and _dict_name(_parse_top_level_dict(obj.dictionary), b"Type") == b"Page"
     ]
+    return direct_pages, bool(direct_pages)
 
 
 def _page_content_streams(
@@ -870,12 +1179,14 @@ def _page_content_streams(
     *,
     decode_compressed: bool = True,
     root_obj_num: int | None = None,
-) -> tuple[list[tuple[bytes, dict[bytes, int]]], bool]:
-    """Return ``([(stream_bytes, form_xobjects), ...], has_page_tree)``."""
+    cmap_cache: dict[int, _ToUnicodeCMap | None] | None = None,
+) -> tuple[list[tuple[bytes, dict[bytes, int], dict[bytes, _ToUnicodeCMap]]], bool]:
+    """Return ``([(stream_bytes, form_xobjects, font_cmaps), ...], has_page_tree)``."""
 
-    page_nums = _collect_page_object_numbers(objects, root_obj_num=root_obj_num)
-    if page_nums:
-        pages: list[tuple[bytes, dict[bytes, int]]] = []
+    resolved_cache = cmap_cache if cmap_cache is not None else {}
+    page_nums, has_page_tree = _collect_page_object_numbers(objects, root_obj_num=root_obj_num)
+    if has_page_tree:
+        pages: list[tuple[bytes, dict[bytes, int], dict[bytes, _ToUnicodeCMap]]] = []
         for page_num in page_nums:
             page_obj = objects[page_num]
             entries = _parse_top_level_dict(page_obj.dictionary)
@@ -909,11 +1220,17 @@ def _page_content_streams(
                     decoded_parts.append(decoded)
             if decoded_parts:
                 forms = _page_form_xobjects(page_obj, objects)
-                pages.append((b"\n".join(decoded_parts), forms))
+                fonts = _page_font_cmaps(
+                    page_obj,
+                    objects,
+                    decode_compressed=decode_compressed,
+                    cmap_cache=resolved_cache,
+                )
+                pages.append((b"\n".join(decoded_parts), forms, fonts))
         return pages, True
 
     # Fallback only for minimal synthetic PDF fixtures that omit a /Type /Page tree.
-    fallback_streams: list[tuple[bytes, dict[bytes, int]]] = []
+    fallback_streams: list[tuple[bytes, dict[bytes, int], dict[bytes, _ToUnicodeCMap]]] = []
     for obj in objects.values():
         if obj.raw_stream is None:
             continue
@@ -926,7 +1243,7 @@ def _page_content_streams(
             objects=objects,
         )
         if decoded is not None:
-            fallback_streams.append((decoded, {}))
+            fallback_streams.append((decoded, {}, {}))
     return fallback_streams, False
 
 
@@ -976,15 +1293,15 @@ def _decode_pdf_bytes_as_text(raw: bytes) -> str:
     return raw.decode("latin-1")
 
 
-def _decode_hex_string(raw: bytes) -> str:
-    cleaned = re.sub(rb"[\x00\t\n\x0c\r ]+", b"", raw)
-    if len(cleaned) % 2 == 1:
-        cleaned += b"0"
-    try:
-        decoded = bytes.fromhex(cleaned.decode("ascii"))
-    except (ValueError, UnicodeDecodeError):
-        return ""
-    return _decode_pdf_bytes_as_text(decoded)
+def _decode_text_bytes(raw: bytes, cmap: _ToUnicodeCMap | None = None) -> str:
+    if cmap is not None:
+        return cmap.decode(raw)
+    return _decode_pdf_bytes_as_text(raw)
+
+
+def _decode_hex_bytes(raw: bytes) -> bytes:
+    parsed = _parse_hex_token_bytes(raw)
+    return parsed if parsed is not None else b""
 
 
 def _skip_inline_image(stream: bytes, pos: int) -> int:
@@ -1061,7 +1378,7 @@ def _tokenize_content_stream(stream: bytes) -> list[_Token]:
         if byte == 0x28:  # '(' literal string
             end = _scan_literal_string(stream, pos)
             inner = stream[pos + 1 : end - 1] if end > pos + 1 and stream[end - 1] == 0x29 else b""
-            tokens.append(("str", _decode_pdf_bytes_as_text(_unescape_pdf_literal_bytes(inner))))
+            tokens.append(("bytes", _unescape_pdf_literal_bytes(inner)))
             pos = end
         elif stream[pos : pos + 2] == b"<<":
             pos = _scan_dictionary(stream, pos)
@@ -1069,7 +1386,7 @@ def _tokenize_content_stream(stream: bytes) -> list[_Token]:
         elif byte == 0x3C:  # '<' hex string
             end = _scan_hex_string(stream, pos)
             inner = stream[pos + 1 : end - 1] if end > pos + 1 and stream[end - 1] == 0x3E else b""
-            tokens.append(("str", _decode_hex_string(inner)))
+            tokens.append(("bytes", _decode_hex_bytes(inner)))
             pos = end
         elif byte == 0x5B:  # '[' array
             end = _scan_array(stream, pos)
@@ -1104,11 +1421,11 @@ def _tokenize_content_stream(stream: bytes) -> list[_Token]:
     return tokens
 
 
-def _join_tj_array(elements: list[_Token]) -> str:
+def _join_tj_array(elements: list[_Token], cmap: _ToUnicodeCMap | None = None) -> str:
     parts: list[str] = []
     for kind, value in elements:
-        if kind == "str" and isinstance(value, str):
-            parts.append(value)
+        if kind == "bytes" and isinstance(value, bytes):
+            parts.append(_decode_text_bytes(value, cmap))
         elif (
             kind == "num"
             and isinstance(value, float)
@@ -1127,20 +1444,29 @@ def _extract_rendered_text_from_stream(
     objects: dict[int, _PdfObject],
     form_xobjects: dict[bytes, int],
     visited_forms: frozenset[int],
+    font_cmaps: dict[bytes, _ToUnicodeCMap] | None = None,
+    initial_font: bytes | None = None,
     initial_render_mode: int = 0,
     decode_compressed: bool = True,
+    cmap_cache: dict[int, _ToUnicodeCMap | None] | None = None,
 ) -> str:
     """Evaluate PDF text objects (``BT ... ET``) and visible text-showing operators."""
 
     tokens = _tokenize_content_stream(stream)
+    resolved_fonts = font_cmaps if font_cmaps is not None else {}
+    resolved_cache = cmap_cache if cmap_cache is not None else {}
     lines: list[str] = []
     current_line: list[str] = []
     operands: list[_Token] = []
     in_text = False
     render_mode = initial_render_mode
-    gstate_stack: list[int] = []
+    current_font = initial_font
+    gstate_stack: list[tuple[int, bytes | None]] = []
     last_tm_x: float | None = None
     last_tm_y: float | None = None
+
+    def active_cmap() -> _ToUnicodeCMap | None:
+        return resolved_fonts.get(current_font) if current_font is not None else None
 
     def flush_line() -> None:
         if current_line:
@@ -1165,10 +1491,10 @@ def _extract_rendered_text_from_stream(
 
         op = value
         if op == b"q":
-            gstate_stack.append(render_mode)
+            gstate_stack.append((render_mode, current_font))
         elif op == b"Q":
             if gstate_stack:
-                render_mode = gstate_stack.pop()
+                render_mode, current_font = gstate_stack.pop()
         elif op == b"BT":
             in_text = True
             last_tm_x = None
@@ -1178,6 +1504,13 @@ def _extract_rendered_text_from_stream(
             last_tm_x = None
             last_tm_y = None
             flush_line()
+        elif op == b"Tf":
+            if (
+                len(operands) >= 2
+                and operands[-2][0] == "name"
+                and isinstance(operands[-2][1], bytes)
+            ):
+                current_font = operands[-2][1]
         elif op == b"Tr":
             if operands and operands[-1][0] == "num" and isinstance(operands[-1][1], float):
                 render_mode = int(operands[-1][1])
@@ -1222,30 +1555,30 @@ def _extract_rendered_text_from_stream(
                 in_text
                 and render_mode not in _INVISIBLE_TEXT_RENDER_MODES
                 and operands
-                and operands[-1][0] == "str"
-                and isinstance(operands[-1][1], str)
+                and operands[-1][0] == "bytes"
+                and isinstance(operands[-1][1], bytes)
             ):
-                append_visible_text(operands[-1][1])
+                append_visible_text(_decode_text_bytes(operands[-1][1], active_cmap()))
         elif op == b"'":
             flush_line()
             if (
                 in_text
                 and render_mode not in _INVISIBLE_TEXT_RENDER_MODES
                 and operands
-                and operands[-1][0] == "str"
-                and isinstance(operands[-1][1], str)
+                and operands[-1][0] == "bytes"
+                and isinstance(operands[-1][1], bytes)
             ):
-                append_visible_text(operands[-1][1])
+                append_visible_text(_decode_text_bytes(operands[-1][1], active_cmap()))
         elif op == b'"':
             flush_line()
             if (
                 in_text
                 and render_mode not in _INVISIBLE_TEXT_RENDER_MODES
                 and len(operands) >= 3
-                and operands[-1][0] == "str"
-                and isinstance(operands[-1][1], str)
+                and operands[-1][0] == "bytes"
+                and isinstance(operands[-1][1], bytes)
             ):
-                append_visible_text(operands[-1][1])
+                append_visible_text(_decode_text_bytes(operands[-1][1], active_cmap()))
         elif op == b"TJ":
             if (
                 in_text
@@ -1254,7 +1587,7 @@ def _extract_rendered_text_from_stream(
                 and operands[-1][0] == "array"
                 and isinstance(operands[-1][1], list)
             ):
-                append_visible_text(_join_tj_array(operands[-1][1]))
+                append_visible_text(_join_tj_array(operands[-1][1], active_cmap()))
         elif (
             op == b"Do"
             and operands
@@ -1274,18 +1607,27 @@ def _extract_rendered_text_from_stream(
                     if decoded_form is not None:
                         flush_line()
                         form_entries = _parse_top_level_dict(form_obj.dictionary)
-                        nested_forms = (
-                            _form_xobjects_from_dict(form_obj.dictionary, objects)
-                            if b"Resources" in form_entries
-                            else form_xobjects
-                        )
+                        if b"Resources" in form_entries:
+                            nested_forms = _form_xobjects_from_dict(form_obj.dictionary, objects)
+                            nested_fonts = _font_cmaps_from_dict(
+                                form_obj.dictionary,
+                                objects,
+                                decode_compressed=decode_compressed,
+                                cmap_cache=resolved_cache,
+                            )
+                        else:
+                            nested_forms = form_xobjects
+                            nested_fonts = resolved_fonts
                         nested_text = _extract_rendered_text_from_stream(
                             decoded_form,
                             objects=objects,
                             form_xobjects=nested_forms,
                             visited_forms=visited_forms | {form_num},
+                            font_cmaps=nested_fonts,
+                            initial_font=current_font,
                             initial_render_mode=render_mode,
                             decode_compressed=decode_compressed,
+                            cmap_cache=resolved_cache,
                         )
                         if nested_text:
                             lines.append(nested_text)
@@ -1375,14 +1717,21 @@ class PdfPrimaryExtractionProvider:
         if not cls._is_supported_pdf(content):
             return ""
         objects, root_obj_num = _parse_pdf_document(content)
-        streams, _ = _page_content_streams(objects, root_obj_num=root_obj_num)
+        cmap_cache: dict[int, _ToUnicodeCMap | None] = {}
+        streams, _ = _page_content_streams(
+            objects,
+            root_obj_num=root_obj_num,
+            cmap_cache=cmap_cache,
+        )
         pages: list[str] = []
-        for stream_bytes, form_xobjects in streams:
+        for stream_bytes, form_xobjects, font_cmaps in streams:
             rendered = _extract_rendered_text_from_stream(
                 stream_bytes,
                 objects=objects,
                 form_xobjects=form_xobjects,
                 visited_forms=frozenset(),
+                font_cmaps=font_cmaps,
+                cmap_cache=cmap_cache,
             )
             if rendered.strip():
                 pages.append(rendered)
@@ -1393,19 +1742,23 @@ class PdfPrimaryExtractionProvider:
         if not cls._is_supported_pdf(content):
             return ""
         objects, root_obj_num = _parse_pdf_document(content)
+        cmap_cache: dict[int, _ToUnicodeCMap | None] = {}
         streams, has_page_tree = _page_content_streams(
             objects,
             decode_compressed=False,
             root_obj_num=root_obj_num,
+            cmap_cache=cmap_cache,
         )
         rendered_pages: list[str] = []
-        for stream_bytes, form_xobjects in streams:
+        for stream_bytes, form_xobjects, font_cmaps in streams:
             rendered = _extract_rendered_text_from_stream(
                 stream_bytes,
                 objects=objects,
                 form_xobjects=form_xobjects,
                 visited_forms=frozenset(),
+                font_cmaps=font_cmaps,
                 decode_compressed=False,
+                cmap_cache=cmap_cache,
             )
             if rendered.strip():
                 rendered_pages.append(rendered)
@@ -1414,10 +1767,12 @@ class PdfPrimaryExtractionProvider:
 
         # Compatibility fallback for minimal synthetic PDF streams without a /Page tree or BT/ET.
         chunks: list[str] = []
-        for stream_bytes, _ in streams:
+        for stream_bytes, _, _ in streams:
             for kind, value in _tokenize_content_stream(stream_bytes):
-                if kind == "str" and isinstance(value, str) and value.strip():
-                    chunks.append(value)
+                if kind == "bytes" and isinstance(value, bytes):
+                    decoded = _decode_pdf_bytes_as_text(value)
+                    if decoded.strip():
+                        chunks.append(decoded)
                 elif kind == "array" and isinstance(value, list):
                     joined = _join_tj_array(value)
                     if joined.strip():

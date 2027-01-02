@@ -647,3 +647,119 @@ def test_pdf_primary_visible_text_handles_indirect_length_with_literal_endstream
         PdfPrimaryExtractionProvider.visible_text(overridden_objstm_pdf)
         == "Quarterly Portfolio Review"
     )
+
+
+def test_pdf_primary_visible_text_decodes_tounicode_cmap_fonts_and_real_cid_pdfs() -> None:
+    import zlib
+
+    from inv_man_intake.extraction.doc_type import DocumentType, classify_doc_type
+
+    # Synthetic Type0/CID font with bfchar + scalar bfrange + array bfrange + q/Tf/Q + Form XObject
+    cmap_stream = (
+        b"/CIDInit /ProcSet findresource begin\n"
+        b"12 dict begin\n"
+        b"begincmap\n"
+        b"1 begincodespacerange\n"
+        b"<0000> <FFFF>\n"
+        b"endcodespacerange\n"
+        b"2 beginbfchar\n"
+        b"<0001> <0020>\n"
+        b"<0002> <0044>\n"
+        b"endbfchar\n"
+        b"2 beginbfrange\n"
+        b"<0010> <0012> [<0075> <0065> <0069>]\n"
+        b"<0020> <0039> <0061>\n"
+        b"endbfrange\n"
+        b"1 beginbfchar\n"
+        b"<0040> <0051>\n"
+        b"endbfchar\n"
+        b"endcmap\n"
+        b"end\nend\n"
+    )
+    cmap_compressed = zlib.compress(cmap_stream)
+    # Encode "Due Diligence Questionnaire" using the synthetic CMap codes:
+    # D=0002, u=0010, e=0011, ' '=0001, D=0002, i=0012, l=002B, i=0012, g=0026, e=0011,
+    # n=002D, c=0022, e=0011, ' '=0001, Q=0040, u=0010, e=0011, s=0032, t=0033, i=0012,
+    # o=002E, n=002D, n=002D, a=0020, i=0012, r=0031, e=0011
+    cid_title = (
+        b"<000200100011000100020012002B001200260011002D002200110001"
+        b"004000100011003200330012002E002D002D0020001200310011>"
+    )
+    page_stream = zlib.compress(
+        b"BT /F0 12 Tf 72 720 Td [" + cid_title + b"] TJ ET\n"
+        b"q /F0 12 Tf /Fm1 Do Q\n"
+        b"BT /F1 12 Tf 72 680 Td (Management Fee: 1.25%) Tj ET\n"
+    )
+    form_stream = b"BT 72 700 Td <000200100011> Tj ET"
+    cid_pdf = (
+        b"%PDF-1.4\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R "
+        b"/Resources << /Font << /F0 5 0 R /F1 7 0 R >> /XObject << /Fm1 8 0 R >> >> >> endobj\n"
+        b"4 0 obj << /Filter /FlateDecode /Length "
+        + str(len(page_stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + page_stream
+        + b"\nendstream\nendobj\n"
+        b"5 0 obj << /Type /Font /Subtype /Type0 /ToUnicode 6 0 R >> endobj\n"
+        b"6 0 obj << /Filter /FlateDecode /Length "
+        + str(len(cmap_compressed)).encode("ascii")
+        + b" >>\nstream\n"
+        + cmap_compressed
+        + b"\nendstream\nendobj\n"
+        b"7 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n"
+        b"8 0 obj << /Type /XObject /Subtype /Form /Length "
+        + str(len(form_stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + form_stream
+        + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    visible = PdfPrimaryExtractionProvider.visible_text(cid_pdf)
+    assert "Due Diligence Questionnaire" in visible
+    assert "Management Fee: 1.25%" in visible
+    assert "\x00" not in visible
+    assert classify_doc_type(visible) is DocumentType.DDQ
+
+    # Real committed CID/Type0 PDFs must decode cleanly via /ToUnicode instead of null-byte CIDs.
+    frtib_pdf = Path(
+        "tests/fixtures/real_documents/frtib_c_fund/frtib-ipr-2025-12.pdf"
+    ).read_bytes()
+    frtib_visible = PdfPrimaryExtractionProvider.visible_text(frtib_pdf)
+    assert "FEDERAL RETIREMENT THRIFT INVESTMENT BOARD" in frtib_visible
+    assert "MEMORANDUM FOR BOARD MEMBERS" in frtib_visible
+    assert "\x00" not in frtib_visible
+
+    nj_pdf = Path("tests/fixtures/real_documents/nj-doi-2025-01-23-bpea-ix.pdf").read_bytes()
+    nj_visible = PdfPrimaryExtractionProvider.visible_text(nj_pdf)
+    assert "New Jersey Is an Equal Opportunity Employer" in nj_visible
+    assert "DEPARTMENT OF THE TREASURY" in nj_visible
+    assert "\x00" not in nj_visible
+
+
+def test_pdf_primary_visible_text_respects_empty_catalog_page_tree_without_resurrecting_pages() -> (
+    None
+):
+    from inv_man_intake.extraction.doc_type import DocumentType, classify_doc_type
+
+    stale_stream = b"BT /F1 12 Tf 72 720 Td (Due Diligence Questionnaire) Tj ET"
+    pdf = (
+        b"%PDF-1.4\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n"
+        b"4 0 obj << /Length "
+        + str(len(stale_stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + stale_stream
+        + b"\nendstream\nendobj\n"
+        b"trailer << /Root 1 0 R >>\n"
+        b"%%EOF\n"
+        b"10 0 obj << /Type /Catalog /Pages 11 0 R >> endobj\n"
+        b"11 0 obj << /Type /Pages /Kids [] /Count 0 >> endobj\n"
+        b"trailer << /Root 10 0 R >>\n"
+        b"%%EOF\n"
+    )
+    visible = PdfPrimaryExtractionProvider.visible_text(pdf)
+    assert visible == ""
+    assert classify_doc_type(visible) is DocumentType.UNKNOWN
