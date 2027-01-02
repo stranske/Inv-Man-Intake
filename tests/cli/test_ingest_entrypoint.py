@@ -6293,6 +6293,12 @@ def native_pdf_text_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
         ),
         pytest.param(
             "complete",
+            date(2024, 12, 31),
+            ("Year ended 2024", "Net Return 1Y: {claim:.1%}"),
+            id="stated-year-in-heading",
+        ),
+        pytest.param(
+            "complete",
             date(2024, 6, 30),
             ("Year ended June 30, 2024", "Net Return 1Y: {claim:.1%}"),
             id="rolling-year",
@@ -6359,6 +6365,8 @@ def test_ingest_pdf_annual_return_uses_matching_workbook_period(
         first_month = 10 if monthly_history == "later-complete" else 1
         for month, value in enumerate((0.012, -0.004, 0.009), start=first_month):
             sheet.append((date(2024, month, 28), value, "monthly", "net"))
+        # An earlier annual row also matches the disputed claim.
+        sheet.append((date(2023, 12, 31), 0.184, "annual", "net"))
         sheet.append((annual_period_end, expected_return, "annual", "net"))
         if monthly_history == "later-complete" or period_end != date(2024, 12, 31):
             # The newer annual row matches the disputed claim and would hide the conflict.
@@ -6397,7 +6405,7 @@ def test_ingest_pdf_annual_return_uses_matching_workbook_period(
         )
         assert annual["workbook_reported_annual_return"] == pytest.approx(expected_return)
         assert annual["workbook_annual_period_end"] == annual_period_end.isoformat()
-        assert annual["workbook_annual_evidence"]["row"] == 5
+        assert annual["workbook_annual_evidence"]["row"] == 6
         assert annual["workbook_basis"] == "net"
         assert annual["workbook_compounded_return"] is None
         assert annual["workbook_window"] is None
