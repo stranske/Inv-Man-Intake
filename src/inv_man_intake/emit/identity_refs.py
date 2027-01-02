@@ -22,8 +22,16 @@ def entity_identity_refs(
     )
 
 
-def normalize_legacy_identity_refs(envelope: dict[str, Any]) -> dict[str, Any]:
-    """Return a canonical view of the original inv-man-ingest alias pair."""
+def normalize_legacy_identity_refs(
+    envelope: dict[str, Any],
+    *,
+    resolver: IdentityResolver | None = None,
+) -> dict[str, Any]:
+    """Return a canonical view of the original inv-man-ingest alias pair.
+
+    Without ``resolver`` the pair reads as if it were the only registration. Pass
+    the registry's resolver to tell apart IDs that collided with an earlier one.
+    """
     if (
         envelope.get("schema_version") != "run-contract/v1"
         or envelope.get("repo") != "stranske/Inv-Man-Intake"
@@ -40,5 +48,5 @@ def normalize_legacy_identity_refs(envelope: dict[str, Any]) -> dict[str, Any]:
     # whose slug itself starts with "fund_".
     if envelope.get("identity_refs") != [f"firm:{firm_id}", f"fund:{fund_id}"]:
         return envelope
-    resolver = IdentityResolver.for_legacy_native_pair(firm_id, fund_id)
-    return {**envelope, "identity_refs": list(resolver.entity_refs(firm_id, fund_id))}
+    refs = entity_identity_refs(firm_id, fund_id, resolver=resolver)
+    return {**envelope, "identity_refs": list(refs)}
