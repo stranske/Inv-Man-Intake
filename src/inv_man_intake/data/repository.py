@@ -290,11 +290,14 @@ class CoreRepository:
         return _document_from_row(row)
 
     def update_document(self, document: Document) -> None:
+        """Update a document; stored lineage may be filled in but never replaced or cleared."""
         cursor = self._connection.execute(
             (
                 "UPDATE documents SET fund_id = ?, file_name = ?, file_hash = ?, received_at = ?, "
                 "version_date = ?, source_channel = ?, source_ref = ?, received_page_hint = ? "
-                "WHERE document_id = ?"
+                "WHERE document_id = ? "
+                "AND (source_ref IS NULL OR source_ref IS ?) "
+                "AND (received_page_hint IS NULL OR received_page_hint IS ?)"
             ),
             (
                 document.fund_id,
@@ -306,10 +309,16 @@ class CoreRepository:
                 document.source_ref,
                 document.received_page_hint,
                 document.document_id,
+                document.source_ref,
+                document.received_page_hint,
             ),
         )
         if cursor.rowcount == 0:
-            raise KeyError(f"unknown document_id={document.document_id}")
+            if self.get_document(document.document_id) is None:
+                raise KeyError(f"unknown document_id={document.document_id}")
+            raise ValueError(
+                f"document_id={document.document_id!r} collision: stored lineage differs"
+            )
         self._maybe_commit()
 
     def list_document_versions(self, fund_id: str, file_name: str) -> tuple[Document, ...]:
